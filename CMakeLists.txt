@@ -22,7 +22,8 @@ add_subdirectory(arqulators)
 
 # The emulator
 add_library(arq_dc STATIC src/dc.c)
-target_include_directories(arq_dc PUBLIC src)
+# The AICA's ARM is Arqulators' ARM core
+target_include_directories(arq_dc PUBLIC src arqulators/cpu/arm)
 target_link_libraries(arq_dc PUBLIC m)
 target_compile_options(arq_dc PRIVATE -O3)
 
@@ -44,9 +45,14 @@ target_compile_options(sh4sst PRIVATE -Wno-unused-function)
 add_executable(hollytest tests/hollytest.c)
 target_include_directories(hollytest PRIVATE src)
 target_compile_options(hollytest PRIVATE -Wno-unused-function)
+# aicatest: the AICA's timers, interrupts and ARM
+add_executable(aicatest tests/aicatest.c)
+target_include_directories(aicatest PRIVATE src arqulators/cpu/arm)
+target_compile_options(aicatest PRIVATE -Wno-unused-function)
 enable_testing()
 add_test(NAME sh4test COMMAND sh4test)
 add_test(NAME hollytest COMMAND hollytest)
+add_test(NAME aicatest COMMAND aicatest)
 set(ARQ_DC_SST "" CACHE PATH "The SingleStepTests SH-4 set's folder, for ctest")
 if(ARQ_DC_SST)
 	add_test(NAME sh4sst COMMAND sh4sst -q ${ARQ_DC_SST})

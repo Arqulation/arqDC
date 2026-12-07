@@ -67,9 +67,19 @@ illegal parameter, the CPU's words gathered into 32 bytes, and the texture paths
 ch2 DMA's length, interrupt and registers after it, and a render's end. It needs nothing outside the
 repository.
 
+## aicatest
+
+The AICA's timers and interrupts, from Sega's AICA manual: the timers counting a step every 2 ^ TxCTL
+samples and raising their interrupts going from H'FF to 0, the one-sample interrupt, SCIRE and MCIRE,
+the main CPU's line from MCIEB, the levels from SCILV0-2 (sources 7-10 sharing bit 7) read in L and
+ended by M, the data interrupt as the only bit a write to SCIPD sets, and RP; the ARM's clock against
+the machine's; and the ARM running KallistiOS's timer (`sound/arm/crt0.s` and `aica.c`, hand-assembled):
+held in reset by ARMRST, then let go, it counts 4410 FIQs of timer A in a second, and stops when held
+again. It needs nothing outside the repository.
+
 ## The manuals
 
-Both are Renesas's, free from renesas.com:
+The SH-4's are Renesas's, free from renesas.com:
 
 - SH-4 Software Manual, REJ09B0318-0600 (Rev. 6.00, September 2006): the instructions, the exceptions,
   the FPU.
@@ -77,3 +87,7 @@ Both are Renesas's, free from renesas.com:
   modules, the store queues, the bus.
 
 The SH7091 in the Dreamcast, NAOMI and Atomiswave is an SH7750 with FSCA and FSRRA added.
+
+The AICA's is Sega's "AICA (FQ8005) Sound-block User's Manual" Ver. 1.00 (July 1997), an English
+transcription of which is on Sega Retro (segaretro.org, `AICA_E.pdf`): the register map, the timers,
+the interrupts, ARMRST, L and M (`docs/OPEN.md` 17 for where KallistiOS's drivers say otherwise).

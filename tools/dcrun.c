@@ -96,6 +96,14 @@ int main(int argc, char** argv) {
 			(unsigned) r->r[i + 2], i + 3, (unsigned) r->r[i + 3]);
 	}
 	printf("  last exception EXPEVT %03X, interrupt INTEVT %03X\n", (unsigned) dc->cpu.expevt, (unsigned) dc->cpu.intevt);
+	const struct AICA* A = &dc->aica;
+	if (A->regs[0x2C00] & 1) {
+		printf("the AICA's ARM: held in reset\n");
+	} else {
+		printf("the AICA's ARM: PC %08X CPSR %08X LR %08X SP %08X, interrupt level %u; %u accesses to nothing (the last %08X)\n",
+			(unsigned) (A->arm.r[15] - 4), (unsigned) A->arm.cpsr, (unsigned) A->arm.r[14], (unsigned) A->arm.r[13], (unsigned) A->level,
+			(unsigned) A->armStrays, (unsigned) A->armStrayAddress);
+	}
 	if (dc->serialLength) {
 		printf("serial port (the last %u bytes):\n%.*s\n", (unsigned) dc->serialLength, (int) dc->serialLength, dc->serial);
 	}

@@ -85,9 +85,9 @@ arqDC follows the manual in all of them:
 
 ## The machine, where no manual is public
 
-Sega's hardware manuals for Holly, the GD-ROM drive and the AICA aren't public. What is here comes from
-KallistiOS's drivers and the community's notes, with Flycast and MAME as places to look; what neither
-settles is listed, with what arqDC does.
+Sega's hardware manuals for Holly and the GD-ROM drive aren't public; the AICA's is, in an early
+version (tests/README.md). What is here comes from KallistiOS's drivers, the community's notes and that
+manual, with Flycast and MAME as places to look; what they don't settle is listed, with what arqDC does.
 
 11. **The SPG's lines in interlaced modes.** KallistiOS's video modes (`hardware/video.c`) give an
    interlaced mode and VGA the same SPG_LOAD (525 lines) and SPG_VBLANK (516 to 36), but the vblank-in
@@ -129,6 +129,24 @@ settles is listed, with what arqDC does.
    the TSP's and the video's end-of-render interrupts together (MAME times the ISP's from the scene). Which parameters take 64 bytes is KallistiOS's (`dc/pvr.h`) and
    the community's notes; type 3 and 6 parameter words raise SB_ISTERR bit 4, as those notes say.
 
+17. **The AICA's ARM, timers and interrupts.** Sega's AICA manual (Ver. 1.00, July 1997) and KallistiOS
+   disagree on ARMRST: the manual has 0 hold the ARM7DI in reset and 1 let it go, but KallistiOS's
+   `spu_disable()` sets bit 0 to stop it and `spu_enable()` clears it, and the BIOS does the same;
+   arqDC follows KallistiOS (as MAME and Flycast do). The manual gives no speed for the ARM or its share
+   of the sound memory: arqDC counts every bus access and internal cycle as one clock of 2.8224 MHz, 64
+   a sample, one for each channel's slot (MAME's figure too). The ARM is Arqulators' ARM7TDMI until
+   `cpu/arm` has its ARMv3 switch (docs/PLAN.md): ARMv4's instructions (Thumb, BX, the halfword
+   transfers, the long multiplies) run where the ARM7DI would take them as undefined. The interrupts:
+   the manual says L holds "the No. of the interrupt arriving" and M is written "when ARM7DI completes
+   interrupt processing"; KallistiOS's handler, at the FIQ vector, reads L's low 3 bits as the level
+   (SCILV0-2 give timer A level 2), clears timer A in SCIRE and writes 1 to M. arqDC gives the ARM's FIQ
+   the highest level among the pending and enabled sources (a level of 0 interrupts nothing), holds it
+   until M's bit 0 is written, then gives the next. The main CPU's interrupt is, in the manual, a pulse
+   on MCINTN; arqDC holds Holly's line on while any enabled MCIPD bit is pending. A timer written with a
+   new count starts its TxCTL period afresh. The manual's register map puts the clock at H'2E00 and
+   H'2E04; the main CPU reads it at H'00710000 (KallistiOS), and the ARM's side of it isn't mapped. With
+   no MIDI, MOEMP (the output FIFO empty) always reads 1.
+
 ## Not done yet
 
 - The MMU's translation (MMUCR.AT): addresses go through as if it were off, and the store queues always
@@ -145,5 +163,6 @@ settles is listed, with what arqDC does.
   written, nothing moves. The ch2 DMA moves, but the CPU's channel 2 doesn't raise its DMTE2 interrupt.
 - The tile accelerator follows its lists and raises their ends, but doesn't build the object lists or
   the parameters in video RAM yet; the YUV converter.
-- Rendering (milestone 3), the light gun latch, the AICA's ARM, channels, DSP and timers, discs, the
+- Rendering (milestone 3), the light gun latch, the AICA's channels, DSP, DMA and MIDI, discs, the
   flash's write commands, the modem (the BIOS reads H'00600004 once).
+- Maple: the BIOS starts its first Maple DMA once its sound driver runs, and waits for it to end.

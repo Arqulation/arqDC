@@ -3,12 +3,11 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 // The Dreamcast as far as it goes: the SH-4 with the boot ROM, the flash and the main RAM on its bus,
-// Holly's system block, the PowerVR2's registers with the video timing and the video RAM (holly/), and
-// the AICA's registers, clock and sound RAM (aica/), and the GD-ROM drive with its tray empty (gdrom/).
-// The tile accelerator, rendering, the DMA transfers, Maple, discs and the AICA's ARM and sound aren't
-// here yet: the addresses nothing
-// answers read as 0 and ignore writes, and the machine counts those accesses so the runner can show
-// where the BIOS goes looking.
+// Holly's system block, the PowerVR2's registers with the video timing, the video RAM, the ch2 DMA and
+// the tile accelerator's input (holly/), the AICA's registers, ARM, timers, clock and sound RAM (aica/),
+// and the GD-ROM drive with its tray empty (gdrom/). Rendering, the other DMA transfers, Maple, discs
+// and the AICA's sound aren't here yet: the addresses nothing answers read as 0 and ignore writes, and
+// the machine counts those accesses so the runner can show where the BIOS goes looking.
 
 #pragma once
 
@@ -52,7 +51,8 @@ struct DCUnmapped {
 struct DC {
 	struct SH4 cpu;
 	uint64_t frames;
-	uint64_t limit;     // the clock dcRunFrame() stops at, at the latest
+	uint64_t limit;      // the clock dcRunFrame() stops at, at the latest
+	uint64_t nextEvent;  // the earliest of Holly's and the AICA's next events
 	bool resetPending;  // SB_SFRES was written: the machine resets after the instruction
 	uint8_t cable;  // DC_CABLE_*: composite unless the frontend says otherwise
 	uint32_t serialLength;

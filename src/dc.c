@@ -39,11 +39,12 @@ static void dcUnmapped(struct DC* dc, uint32_t a, unsigned size, bool write) {
 static inline void sh4SetIrl(struct SH4* S, unsigned level);
 static inline void sh4StopBy(struct SH4* S, uint64_t clock);
 
-// The latest the CPU runs before the machine has something to do: Holly's next event, or the end of
-// the frame.
+// The latest the CPU runs before the machine has something to do: Holly's next event or the AICA's, or
+// the end of the frame.
 static void dcSchedule(struct DC* dc) {
-	uint64_t until = dc->holly.nextEvent < dc->limit ? dc->holly.nextEvent : dc->limit;
-	sh4StopBy(&dc->cpu, until);
+	uint64_t next = dc->holly.nextEvent < dc->aica.nextEvent ? dc->holly.nextEvent : dc->aica.nextEvent;
+	dc->nextEvent = next;
+	sh4StopBy(&dc->cpu, next < dc->limit ? next : dc->limit);
 }
 
 #define HOLLY_NOW(H) (DC_OF_HOLLY(H)->cpu.cycles)
@@ -52,16 +53,19 @@ static void dcSchedule(struct DC* dc) {
 #define HOLLY_SYSTEM_RESET(H) (DC_OF_HOLLY(H)->resetPending = true)
 #define HOLLY_CH2_DMA(H) dcCh2Dma(DC_OF_HOLLY(H))
 static void dcCh2Dma(struct DC* dc);
+#include "holly/holly.inc"
 #define AICA_NOW(A) (DC_OF_AICA(A)->cpu.cycles)
 #define AICA_HZ DC_CPU_HZ
+#define AICA_SCHEDULE(A) dcSchedule(DC_OF_AICA(A))
+#define AICA_MAIN_INT(A, on) hollyExternal(&DC_OF_AICA(A)->holly, HOLLY_INT_AICA, on)
 #include "aica/aica.inc"
-#include "holly/holly.inc"
 #define GDROM_INTRQ(G, asserted) hollyExternal(&DC_OF_GDROM(G)->holly, HOLLY_INT_GDROM, asserted)
 #include "gdrom/gdrom.inc"
 
 // Where a physical address (29 bits) lands in the machine's memory, or NULL for a register or what
 // isn't there. Area 0 (its upper half a copy of the lower) holds the boot ROM, the flash, the registers
-// and the sound RAM; area 1 the video RAM by its two paths; area 3 the RAM, mirrored.
+// and the sound RAM (which goes through the AICA, for its ARM to catch up first); area 1 the video RAM
+// by its two paths; area 3 the RAM, mirrored.
 static inline uint8_t* dcMemory(struct DC* dc, uint32_t a, bool write) {
 	switch (a >> 26) {
 	case 0:
@@ -71,9 +75,6 @@ static inline uint8_t* dcMemory(struct DC* dc, uint32_t a, bool write) {
 		}
 		if (a < 0x00220000) {
 			return write ? NULL : dc->flash + (a - 0x00200000);  // its write commands aren't here yet
-		}
-		if (a >= 0x00800000 && a < 0x01000000) {
-			return dc->aica.ram + (a & (AICA_RAM_SIZE - 1));
 		}
 		return NULL;
 	case 1: {
@@ -101,8 +102,12 @@ static bool dcIoRead(struct DC* dc, uint32_t a, uint32_t* v) {
 		if (w >= 0x005F8000 && w < 0x005FA000) {
 			return hollyPvrRead(&dc->holly, w - 0x005F8000, v);
 		}
+		if (w >= 0x00800000) {
+			*v = aicaRamRead(&dc->aica, w);
+			return true;
+		}
 		if (w >= 0x00700000 && w < 0x00708000) {
-			*v = aicaRegRead(&dc->aica, w, 4);
+			*v = aicaRead(&dc->aica, w);
 			return true;
 		}
 		if (w >= 0x00710000 && w < 0x0071000C) {
@@ -119,8 +124,12 @@ static bool dcIoWrite(struct DC* dc, uint32_t a, unsigned size, uint32_t v) {
 	switch (a >> 26) {
 	case 0: {
 		uint32_t w = a & 0x01FFFFFC;
+		if (w >= 0x00800000) {
+			aicaRamWrite(&dc->aica, a, size, v);
+			return true;
+		}
 		if (w >= 0x00700000 && w < 0x00708000) {
-			aicaRegWrite(&dc->aica, a & 0x01FFFFFF, size, v);
+			aicaWrite(&dc->aica, a, size, v);
 			return true;
 		}
 		if (w >= 0x005F7000 && w < 0x005F7100) {
@@ -315,8 +324,13 @@ void dcSetClock(struct DC* dc, uint32_t seconds) {
 // An instruction, then what the machine has to do by the clock it ends at.
 static inline void dcRun(struct DC* dc) {
 	sh4Step(&dc->cpu);
-	if (dc->cpu.cycles >= dc->holly.nextEvent) {
-		hollyEvents(&dc->holly);
+	if (dc->cpu.cycles >= dc->nextEvent) {
+		if (dc->cpu.cycles >= dc->holly.nextEvent) {
+			hollyEvents(&dc->holly);
+		}
+		if (dc->cpu.cycles >= dc->aica.nextEvent) {
+			aicaEvents(&dc->aica);
+		}
 	}
 	if (dc->resetPending) {
 		dcResetParts(dc);

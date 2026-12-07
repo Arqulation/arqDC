@@ -15,9 +15,10 @@ It is at the start. What there is:
 - **A machine around it**: the boot ROM, the flash and the main RAM; Holly's system block (its
   interrupt controller and registers), the PowerVR2's registers with the video timing (SPG) and the
   video RAM; the ch2 DMA, and the tile accelerator following its lists to their end-of-list interrupts;
-  the AICA's registers, clock and sound RAM; and the GD-ROM drive, with no disc. The BIOS sets
-  everything up and runs its main loop, sending the tile accelerator its lists and starting a render
-  every field, then waits on its sound driver: the AICA's ARM, rendering, Maple and discs are next.
+  the AICA's registers, clock and sound RAM, its ARM7DI (Arqulators' ARM core) with the timers and
+  interrupts; and the GD-ROM drive, with no disc. The BIOS sets everything up, starts its sound driver
+  on the ARM and runs its main loop, sending the tile accelerator its lists and starting a render every
+  field, until it waits on its first Maple DMA: Maple, rendering, the AICA's sound and discs are next.
 - **The libretro core**, which loads and runs that machine (a black picture, no sound, no discs yet), and
   **dcrun**, which runs it headless, says where the CPU got to and can save the framebuffer.
 
@@ -32,8 +33,9 @@ cmake -S . -B build
 cmake --build build
 ```
 
-This builds `arq_dc_libretro.so`, `dcrun`, the SH-4's tests `sh4test`, `sh4sst` and `fscatest`, and
-Holly's `hollytest`. `ctest` in the build folder runs `sh4test` and `hollytest`; `sh4sst` too when CMake
+This builds `arq_dc_libretro.so`, `dcrun`, the SH-4's tests `sh4test`, `sh4sst` and `fscatest`,
+Holly's `hollytest` and the AICA's `aicatest`. `ctest` in the build folder runs `sh4test`, `hollytest`
+and `aicatest`; `sh4sst` too when CMake
 was given `-DARQ_DC_SST=<folder>` with the SingleStepTests SH-4 set, and `fscatest` when given `-DARQ_DC_FSCA=<file>` with a console's
 table of FSCA's sines (`tests/README.md` says where each comes from).
 
@@ -53,8 +55,9 @@ A frame is a field of the video timing the BIOS sets (50 or 60 a second).
 
 arqDC is GPL-2.0-or-later (`LICENSE`). No other emulator's code is in it: Flycast is read for notes
 (`docs/notes/flycast.md`), and the code is written from the manuals and those notes. Where Sega's own
-manuals aren't public (Holly, the GD-ROM's commands, the AICA), it is written from KallistiOS's drivers
-(BSD-3-Clause) and the community's register notes, with Flycast and MAME read as places to look. The one exception is
+manuals aren't public (Holly, the GD-ROM's commands), it is written from KallistiOS's drivers
+(BSD-3-Clause) and the community's register notes, with Flycast and MAME read as places to look; the
+AICA from Sega's AICA manual (`tests/README.md`) and KallistiOS's sound drivers. The one exception is
 `src/sh4/sh4fipr.h`, the values of FIPR, FTRV, FSCA and FSRRA, which follows Stefanos Kornilios Mitsis
 Poiitidis's bit-exact models of the chip (`sh4_fpu_approx.h`, https://gist.github.com/skmp/4bd7b38149fc455978b5104201573236) and is MIT,
 under their notice (in the file). The Arqulators submodule is
