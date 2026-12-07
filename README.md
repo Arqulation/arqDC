@@ -16,11 +16,13 @@ It is at the start. What there is:
   interrupt controller and registers), the PowerVR2's registers with the video timing (SPG) and the
   video RAM; the ch2 DMA, and the tile accelerator following its lists to their end-of-list interrupts;
   the AICA's registers, clock and sound RAM, its ARM7DI (Arqulators' ARM core) with the timers and
-  interrupts; and the GD-ROM drive, with no disc. The BIOS sets everything up, starts its sound driver
-  on the ARM and runs its main loop, sending the tile accelerator its lists and starting a render every
-  field, until it waits on its first Maple DMA: Maple, rendering, the AICA's sound and discs are next.
-- **The libretro core**, which loads and runs that machine (a black picture, no sound, no discs yet), and
-  **dcrun**, which runs it headless, says where the CPU got to and can save the framebuffer.
+  interrupts; the Maple bus with a standard controller on each port the frontend asks for; and the
+  GD-ROM drive, with no disc. The BIOS sets everything up, starts its sound driver on the ARM and runs
+  its main loop, reading the controllers, sending the tile accelerator its lists and starting a render
+  every field: rendering, the AICA's sound and discs are next.
+- **The libretro core**, which loads and runs that machine with the RetroPads as controllers and shows
+  its framebuffer (black until the PowerVR2 renders; no sound or discs yet), and **dcrun**, which runs
+  it headless, says where the CPU got to and can save the framebuffer.
 
 `docs/PLAN.md` is the plan: what comes next and in what order. `docs/OPEN.md` lists the questions the
 manuals leave open and what was chosen for each.
@@ -34,8 +36,8 @@ cmake --build build
 ```
 
 This builds `arq_dc_libretro.so`, `dcrun`, the SH-4's tests `sh4test`, `sh4sst` and `fscatest`,
-Holly's `hollytest` and the AICA's `aicatest`. `ctest` in the build folder runs `sh4test`, `hollytest`
-and `aicatest`; `sh4sst` too when CMake
+Holly's `hollytest`, the AICA's `aicatest` and Maple's `mapletest`. `ctest` in the build folder runs
+`sh4test`, `hollytest`, `aicatest` and `mapletest`; `sh4sst` too when CMake
 was given `-DARQ_DC_SST=<folder>` with the SingleStepTests SH-4 set, and `fscatest` when given `-DARQ_DC_FSCA=<file>` with a console's
 table of FSCA's sines (`tests/README.md` says where each comes from).
 

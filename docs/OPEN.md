@@ -147,6 +147,20 @@ manual, with Flycast and MAME as places to look; what they don't settle is liste
    H'2E04; the main CPU reads it at H'00710000 (KallistiOS), and the ARM's side of it isn't mapped. With
    no MIDI, MOEMP (the output FIFO empty) always reads 1.
 
+18. **Maple.** The bus runs at 2 Mbps (Comstedt), so arqDC takes a word as 16 microseconds and a frame,
+   each way, as its words and one more for its start, end and check byte. The DMA sends the list and
+   writes the replies at its start, and SB_MDST goes back to 0 with the end interrupt when the bus would
+   be done. A device that doesn't answer costs the timeout in SB_MSYS's bits 16-31 (KallistiOS's
+   MAPLE_SPEED_TIMEOUT; the BIOS writes 50000 too), taken as 20 ns a count, 1 ms; the unit is a guess.
+   With SB_MDTSEL's bit 0 set, the DMA starts at each vblank-in (KallistiOS: "initiated at V-Blank");
+   SB_MSYS's other bits aren't known to change that. Writing 0 to SB_MDST doesn't stop a DMA under way,
+   SB_MDAPRO's range isn't checked, and the light gun's transfers send nothing. The standard controller's
+   identity (its name, the maker's line, area code H'FF, direction 0, 43.0 mA and 50.0 mA, the version
+   line) is DreamPicoPort's, a Maple device made for real consoles (MIT); its function data is
+   Comstedt's bits for the buttons a standard controller has (B, A, Start, the pad, Y, X, the two
+   analogue triggers and the stick). Sega's own Maple documents (in the Kochise dreamcast-docs
+   collection) would settle these.
+
 ## Not done yet
 
 - The MMU's translation (MMUCR.AT): addresses go through as if it were off, and the store queues always
@@ -165,4 +179,5 @@ manual, with Flycast and MAME as places to look; what they don't settle is liste
   the parameters in video RAM yet; the YUV converter.
 - Rendering (milestone 3), the light gun latch, the AICA's channels, DSP, DMA and MIDI, discs, the
   flash's write commands, the modem (the BIOS reads H'00600004 once).
-- Maple: the BIOS starts its first Maple DMA once its sound driver runs, and waits for it to end.
+- Maple's other devices (the memory card, the vibration pack, the keyboard, the mouse, the light gun's
+  latch): only the standard controller answers.

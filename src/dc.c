@@ -53,6 +53,8 @@ static void dcSchedule(struct DC* dc) {
 #define HOLLY_SYSTEM_RESET(H) (DC_OF_HOLLY(H)->resetPending = true)
 #define HOLLY_CH2_DMA(H) dcCh2Dma(DC_OF_HOLLY(H))
 static void dcCh2Dma(struct DC* dc);
+#define HOLLY_MAPLE_DMA(H) dcMapleDma(DC_OF_HOLLY(H))
+static uint64_t dcMapleDma(struct DC* dc);
 #include "holly/holly.inc"
 #define AICA_NOW(A) (DC_OF_AICA(A)->cpu.cycles)
 #define AICA_HZ DC_CPU_HZ
@@ -260,6 +262,18 @@ static void dcSqBurst(struct DC* dc, uint32_t a, const uint32_t* data) {
 	}
 }
 
+// The Maple DMA reads its list and writes the replies in RAM, by physical address. A device that
+// doesn't answer costs the time SB_MSYS's bits 16-31 give, taken as 20 ns each (docs/OPEN.md 18).
+#define DC_OF_MAPLE(M) ((struct DC*) ((char*) (M) - offsetof(struct DC, maple)))
+#define MAPLE_READ(M, a) dcRead(DC_OF_MAPLE(M), (a) & 0x1FFFFFFC, 4)
+#define MAPLE_WRITE(M, a, v) dcWrite(DC_OF_MAPLE(M), (a) & 0x1FFFFFFC, 4, v)
+#include "maple/maple.inc"
+
+static uint64_t dcMapleDma(struct DC* dc) {
+	uint64_t timeout = (HOLLY_SB(&dc->holly, SB_MSYS) >> 16) * 4ull;
+	return mapleDma(&dc->maple, HOLLY_SB(&dc->holly, SB_MDSTAR), timeout);
+}
+
 // P4 registers no module of the SH-4 has
 #define SH4_IO_READ(S, a, size) (dcUnmapped(DC_OF(S), a, size, false), 0u)
 #define SH4_IO_WRITE(S, a, size, v) dcUnmapped(DC_OF(S), a, size, true)
@@ -272,6 +286,7 @@ struct DC* dcCreate(void) {
 	struct DC* dc = calloc(1, sizeof(*dc));
 	if (dc) {
 		dc->cable = DC_CABLE_COMPOSITE;
+		dcSetDevice(dc, 0, MAPLE_CONTROLLER);
 		dcReset(dc);
 	}
 	return dc;
@@ -319,6 +334,23 @@ void dcReset(struct DC* dc) {
 void dcSetClock(struct DC* dc, uint32_t seconds) {
 	dc->aica.rtc = seconds;
 	dc->aica.rtcSince = dc->cpu.cycles;
+}
+
+void dcSetDevice(struct DC* dc, unsigned port, unsigned device) {
+	if (port < MAPLE_PORTS) {
+		dc->maple.port[port] = (struct MaplePort) { (uint8_t) device, 0, 0, 0, 128, 128, 128, 128 };
+	}
+}
+
+void dcSetController(struct DC* dc, unsigned port, uint16_t buttons, uint8_t rightTrigger, uint8_t leftTrigger, uint8_t x, uint8_t y) {
+	if (port < MAPLE_PORTS) {
+		struct MaplePort* P = &dc->maple.port[port];
+		P->buttons = buttons;
+		P->rightTrigger = rightTrigger;
+		P->leftTrigger = leftTrigger;
+		P->x = x;
+		P->y = y;
+	}
 }
 
 // An instruction, then what the machine has to do by the clock it ends at.

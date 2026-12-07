@@ -51,7 +51,7 @@ enum {
 };
 
 // What Holly does at a time of its own: the end of a DMA transfer or of a render.
-enum { HOLLY_EVENT_CH2_DMA, HOLLY_EVENT_RENDER, HOLLY_EVENT_COUNT };
+enum { HOLLY_EVENT_CH2_DMA, HOLLY_EVENT_MAPLE_DMA, HOLLY_EVENT_RENDER, HOLLY_EVENT_COUNT };
 
 struct Holly {
 	// The system block's registers, a word each from H'005F6800 (sb[0]) to H'005F7FFF; the PowerVR2's,

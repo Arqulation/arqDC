@@ -10,14 +10,16 @@
 #include <string.h>
 
 // The libretro core. For now it boots the Dreamcast's BIOS from the system folder (dc/dc_boot.bin,
-// and dc/dc_flash.bin if it is there) and runs the CPU a frame at a time; the picture is black and the
-// sound silent until the PowerVR2 and the AICA are in, and discs aren't read yet.
+// and dc/dc_flash.bin if it is there) and runs the machine a frame at a time, with the RetroPads as
+// controllers. The picture is the framebuffer as it stands in video RAM, which stays black until the
+// PowerVR2 renders; the sound is silent until the AICA's channels are in, and discs aren't read yet.
 
 #ifndef ARQ_DC_VERSION
 #define ARQ_DC_VERSION "0.1"
 #endif
 
-enum { WIDTH = 640, HEIGHT = 480, SAMPLE_RATE = 44100 };
+// The picture: 640 by 480 until the BIOS sets its own, at most 640 by 576 (PAL interlaced)
+enum { WIDTH = 640, HEIGHT = 480, MAX_WIDTH = 640, MAX_HEIGHT = 576, SAMPLE_RATE = 44100 };
 #define FPS 59.94
 
 static retro_environment_t environ_cb;
@@ -28,7 +30,7 @@ static retro_input_state_t input_state_cb;
 static retro_log_printf_t log_cb;
 
 static struct DC* dc;
-static uint32_t frame[WIDTH * HEIGHT];
+static uint32_t frame[DC_SHOT_MAX];
 static int16_t silence[2 * (SAMPLE_RATE / 59 + 1)];
 static double samplesOwed;
 
@@ -85,15 +87,62 @@ void retro_get_system_av_info(struct retro_system_av_info* info) {
 	memset(info, 0, sizeof(*info));
 	info->geometry.base_width = WIDTH;
 	info->geometry.base_height = HEIGHT;
-	info->geometry.max_width = WIDTH;
-	info->geometry.max_height = HEIGHT;
+	info->geometry.max_width = MAX_WIDTH;
+	info->geometry.max_height = MAX_HEIGHT;
 	info->geometry.aspect_ratio = 4.0f / 3.0f;
 	info->timing.fps = FPS;
 	info->timing.sample_rate = SAMPLE_RATE;
 }
 
+// What each port has: a controller on the first until the frontend says otherwise
+static unsigned portDevice[MAPLE_PORTS] = { MAPLE_CONTROLLER, MAPLE_NONE, MAPLE_NONE, MAPLE_NONE };
+
 void retro_set_controller_port_device(unsigned port, unsigned device) {
-	(void) port, (void) device;
+	if (port < MAPLE_PORTS) {
+		portDevice[port] = device == RETRO_DEVICE_NONE ? MAPLE_NONE : MAPLE_CONTROLLER;
+		if (dc) {
+			dcSetDevice(dc, port, portDevice[port]);
+		}
+	}
+}
+
+// A RetroPad as a Dreamcast controller: B (the bottom face button) is A, A is B, Y is X and X is Y, as
+// they sit; L2 and R2 the triggers (analogue where the frontend has them); the left stick the stick.
+static void readControllers(void) {
+	static const struct { unsigned id; uint16_t button; } map[] = {
+		{ RETRO_DEVICE_ID_JOYPAD_B, MAPLE_A },
+		{ RETRO_DEVICE_ID_JOYPAD_A, MAPLE_B },
+		{ RETRO_DEVICE_ID_JOYPAD_Y, MAPLE_X },
+		{ RETRO_DEVICE_ID_JOYPAD_X, MAPLE_Y },
+		{ RETRO_DEVICE_ID_JOYPAD_START, MAPLE_START },
+		{ RETRO_DEVICE_ID_JOYPAD_UP, MAPLE_UP },
+		{ RETRO_DEVICE_ID_JOYPAD_DOWN, MAPLE_DOWN },
+		{ RETRO_DEVICE_ID_JOYPAD_LEFT, MAPLE_LEFT },
+		{ RETRO_DEVICE_ID_JOYPAD_RIGHT, MAPLE_RIGHT },
+	};
+	for (unsigned port = 0; port < MAPLE_PORTS; ++port) {
+		if (portDevice[port] != MAPLE_CONTROLLER) {
+			continue;
+		}
+		uint16_t buttons = 0;
+		for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); ++i) {
+			if (input_state_cb(port, RETRO_DEVICE_JOYPAD, 0, map[i].id)) {
+				buttons |= map[i].button;
+			}
+		}
+		uint8_t trigger[2];
+		static const unsigned triggerId[2] = { RETRO_DEVICE_ID_JOYPAD_R2, RETRO_DEVICE_ID_JOYPAD_L2 };
+		for (unsigned i = 0; i < 2; ++i) {
+			int v = input_state_cb(port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_BUTTON, triggerId[i]);
+			if (v <= 0 && input_state_cb(port, RETRO_DEVICE_JOYPAD, 0, triggerId[i])) {
+				v = 0x7FFF;
+			}
+			trigger[i] = (uint8_t) (v <= 0 ? 0 : v >> 7);
+		}
+		int x = input_state_cb(port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_X);
+		int y = input_state_cb(port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_Y);
+		dcSetController(dc, port, buttons, trigger[0], trigger[1], (uint8_t) ((x >> 8) + 128), (uint8_t) ((y >> 8) + 128));
+	}
 }
 
 void retro_reset(void) {
@@ -128,6 +177,9 @@ bool retro_load_game(const struct retro_game_info* game) {
 		log_cb(RETRO_LOG_WARN, "arqDC: dc/dc_flash.bin isn't 128 KB; left out\n");
 	}
 	free(flash);
+	for (unsigned port = 0; port < MAPLE_PORTS; ++port) {
+		dcSetDevice(dc, port, portDevice[port]);
+	}
 	dcReset(dc);
 	if (game && game->path && log_cb) {
 		log_cb(RETRO_LOG_INFO, "arqDC: discs aren't read yet; the BIOS runs alone\n");
@@ -153,9 +205,17 @@ unsigned retro_get_region(void) {
 void retro_run(void) {
 	input_poll_cb();
 	if (dc) {
+		readControllers();
 		dcRunFrame(dc);
 	}
-	video_cb(frame, WIDTH, HEIGHT, WIDTH * sizeof(frame[0]));
+	unsigned width = WIDTH, height = HEIGHT;
+	if (!dc || !dcFramebuffer(dc, frame, &width, &height) || width > MAX_WIDTH || height > MAX_HEIGHT) {
+		// the output off, or a size the frontend wasn't told of: black
+		width = WIDTH;
+		height = HEIGHT;
+		memset(frame, 0, (size_t) width * height * sizeof(frame[0]));
+	}
+	video_cb(frame, width, height, width * sizeof(frame[0]));
 	samplesOwed += SAMPLE_RATE / FPS;
 	size_t samples = (size_t) samplesOwed;
 	samplesOwed -= (double) samples;

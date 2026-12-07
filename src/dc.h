@@ -5,8 +5,8 @@
 // The Dreamcast as far as it goes: the SH-4 with the boot ROM, the flash and the main RAM on its bus,
 // Holly's system block, the PowerVR2's registers with the video timing, the video RAM, the ch2 DMA and
 // the tile accelerator's input (holly/), the AICA's registers, ARM, timers, clock and sound RAM (aica/),
-// and the GD-ROM drive with its tray empty (gdrom/). Rendering, the other DMA transfers, Maple, discs
-// and the AICA's sound aren't here yet: the addresses nothing answers read as 0 and ignore writes, and
+// the Maple bus with a controller (maple/), and the GD-ROM drive with its tray empty (gdrom/).
+// Rendering, the other DMA transfers, discs and the AICA's sound aren't here yet: the addresses nothing answers read as 0 and ignore writes, and
 // the machine counts those accesses so the runner can show where the BIOS goes looking.
 
 #pragma once
@@ -18,6 +18,7 @@
 #include "aica/aica.h"
 #include "gdrom/gdrom.h"
 #include "holly/holly.h"
+#include "maple/maple.h"
 #include "sh4/sh4.h"
 
 enum {
@@ -63,6 +64,7 @@ struct DC {
 	struct Holly holly;
 	struct AICA aica;
 	struct GDROM gdrom;
+	struct Maple maple;
 	uint8_t ram[DC_RAM_SIZE];
 	uint8_t bios[DC_BIOS_SIZE];
 	uint8_t flash[DC_FLASH_SIZE];
@@ -78,6 +80,11 @@ bool dcLoadFlash(struct DC* dc, const uint8_t* data, size_t size);
 void dcReset(struct DC* dc);
 // The AICA's clock, in seconds since 1 January 1950 (it starts at 1 January 2000).
 void dcSetClock(struct DC* dc, uint32_t seconds);
+// What is plugged into a Maple port (0-3; MAPLE_NONE or MAPLE_CONTROLLER: a controller is on port 0
+// from the start), and a controller's buttons (MAPLE_A and the others, a 1 for each pressed), triggers
+// (0 released to 255) and stick (0-255, 128 centred).
+void dcSetDevice(struct DC* dc, unsigned port, unsigned device);
+void dcSetController(struct DC* dc, unsigned port, uint16_t buttons, uint8_t rightTrigger, uint8_t leftTrigger, uint8_t x, uint8_t y);
 // One field of the video, or one instruction.
 void dcRunFrame(struct DC* dc);
 void dcStep(struct DC* dc);

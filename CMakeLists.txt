@@ -22,9 +22,9 @@ add_subdirectory(arqulators)
 
 # The emulator
 add_library(arq_dc STATIC src/dc.c)
+target_include_directories(arq_dc PUBLIC src)
 # The AICA's ARM is Arqulators' ARM core
-target_include_directories(arq_dc PUBLIC src arqulators/cpu/arm)
-target_link_libraries(arq_dc PUBLIC m)
+target_link_libraries(arq_dc PUBLIC m arqulators-arm)
 target_compile_options(arq_dc PRIVATE -O3)
 
 # dcrun, the headless runner
@@ -47,12 +47,18 @@ target_include_directories(hollytest PRIVATE src)
 target_compile_options(hollytest PRIVATE -Wno-unused-function)
 # aicatest: the AICA's timers, interrupts and ARM
 add_executable(aicatest tests/aicatest.c)
-target_include_directories(aicatest PRIVATE src arqulators/cpu/arm)
+target_include_directories(aicatest PRIVATE src)
+target_link_libraries(aicatest arqulators-arm)
 target_compile_options(aicatest PRIVATE -Wno-unused-function)
+# mapletest: the Maple DMA and a controller's replies
+add_executable(mapletest tests/mapletest.c)
+target_include_directories(mapletest PRIVATE src)
+target_compile_options(mapletest PRIVATE -Wno-unused-function)
 enable_testing()
 add_test(NAME sh4test COMMAND sh4test)
 add_test(NAME hollytest COMMAND hollytest)
 add_test(NAME aicatest COMMAND aicatest)
+add_test(NAME mapletest COMMAND mapletest)
 set(ARQ_DC_SST "" CACHE PATH "The SingleStepTests SH-4 set's folder, for ctest")
 if(ARQ_DC_SST)
 	add_test(NAME sh4sst COMMAND sh4sst -q ${ARQ_DC_SST})

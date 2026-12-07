@@ -18,6 +18,8 @@ static unsigned irl, resets, ch2;
 #define HOLLY_SCHEDULE(H) ((void) 0)
 #define HOLLY_SYSTEM_RESET(H) (++resets)
 #define HOLLY_CH2_DMA(H) (++ch2)
+static unsigned mapleDmas;
+#define HOLLY_MAPLE_DMA(H) (++mapleDmas, 5000u)
 #include "holly/holly.inc"
 
 static int checks, failures;
@@ -307,6 +309,30 @@ static void testDma(struct Holly* H) {
 	hollySbWrite(H, SB_C2DST, 1);
 	runTo(H, now + 0x20 / 4 + 16);
 	CHECK("ch2: the FIFO stays", sbRead(H, SB_C2DSTAT), 0x10000000);
+	// the Maple DMA: only with SB_MDEN set; SB_MDST reads 1 until its end (the stub's 5000 clocks)
+	hollySbWrite(H, SB_MDST, 1);
+	CHECK("Maple: not enabled, not started", mapleDmas, 0);
+	hollySbWrite(H, SB_MDEN, 1);
+	hollySbWrite(H, SB_MDST, 1);
+	CHECK("Maple: started", mapleDmas, 1);
+	CHECK("Maple: SB_MDST 1 while it runs", sbRead(H, SB_MDST), 1);
+	hollySbWrite(H, SB_MDST, 1);
+	CHECK("Maple: not started again while it runs", mapleDmas, 1);
+	uint64_t mapleAt = now;
+	runTo(H, mapleAt + 4999);
+	CHECK("Maple: not yet done", sbRead(H, SB_ISTNRM) & (1u << 12), 0);
+	runTo(H, mapleAt + 5000);
+	CHECK("Maple: its end's interrupt", sbRead(H, SB_ISTNRM) & (1u << 12), 1u << 12);
+	CHECK("Maple: SB_MDST back to 0", sbRead(H, SB_MDST), 0);
+	// SB_MDTSEL 1: a start at each vblank-in (here line 100), two fields from a field's start
+	hollyPvrWrite(H, PVR_SPG_VBLANK_INT, 100);
+	nextField(H);
+	hollySbWrite(H, SB_MDTSEL, 1);
+	nextField(H);
+	CHECK("Maple: started by the first field's vblank-in", mapleDmas, 2);
+	nextField(H);
+	CHECK("Maple: and the second's", mapleDmas, 3);
+	hollySbWrite(H, SB_MDTSEL, 0);
 	hollySbWrite(H, SB_ISTNRM, 0xFFFFFFFF);
 	hollyPvrWrite(H, PVR_STARTRENDER, 0xFFFFFFFF);
 	runTo(H, now + HOLLY_RENDER_CLOCKS - 1);

@@ -10,6 +10,8 @@
 //   HOLLY_SYSTEM_RESET(H) SB_SFRES was written with its key: the whole machine resets
 //   HOLLY_CH2_DMA(H)      the ch2 DMA's transfer: SB_C2DLEN bytes from the CPU's DMA channel 2's source
 //                         to SB_C2DSTAT, through hollyTaInput(); the machine moves channel 2 on too
+//   HOLLY_MAPLE_DMA(H)    the Maple DMA's transfers, the list at SB_MDSTAR; gives the CPU's clocks
+//                         they take
 // and calls hollyReset() at power-on, hollyEvents() when HOLLY_NOW() reaches H->nextEvent, and
 // hollySbRead/Write() and hollyPvrRead/Write() for the registers (32-bit accesses; the machine answers
 // for addresses these say they don't know).
@@ -158,6 +160,8 @@ static void hollyAt(struct Holly* H, unsigned event, uint64_t clock) {
 
 #include "ta.inc"
 
+static void hollyMapleStart(struct Holly* H);
+
 // A line begins: the interrupts set for it. SPG_VBLANK_INT's two lines (vblank-in in bits 0-9,
 // vblank-out in 16-25) and SPG_HBLANK_INT's (its line in bits 0-9; bits 12-13: 0 that line only, 1
 // every that many lines, 2 every line) count lines in the field.
@@ -171,6 +175,10 @@ static void hollyLine(struct Holly* H) {
 	uint32_t vint = HOLLY_PVR(H, PVR_SPG_VBLANK_INT), hint = HOLLY_PVR(H, PVR_SPG_HBLANK_INT);
 	if (H->line == (vint & 0x3FF)) {
 		hollyRaise(H, HOLLY_INT_VBLANK_IN);
+		// SB_MDTSEL bit 0: the Maple DMA starts at vblank-in (docs/OPEN.md 18)
+		if (HOLLY_SB(H, SB_MDTSEL) & 1) {
+			hollyMapleStart(H);
+		}
 	}
 	if (H->line == ((vint >> 16) & 0x3FF)) {
 		hollyRaise(H, HOLLY_INT_VBLANK_OUT);
@@ -223,6 +231,20 @@ static void hollyCh2End(struct Holly* H) {
 	hollyRaise(H, HOLLY_INT_CH2_DMA);
 }
 
+// The Maple DMA: its list is sent and the replies written at its start, and it ends when the bus would
+// be done (src/maple/maple.inc).
+static void hollyMapleStart(struct Holly* H) {
+	if ((HOLLY_SB(H, SB_MDEN) & 1) && !(HOLLY_SB(H, SB_MDST) & 1)) {
+		HOLLY_SB(H, SB_MDST) = 1;
+		hollyAt(H, HOLLY_EVENT_MAPLE_DMA, HOLLY_NOW(H) + HOLLY_MAPLE_DMA(H));
+	}
+}
+
+static void hollyMapleEnd(struct Holly* H) {
+	HOLLY_SB(H, SB_MDST) = 0;
+	hollyRaise(H, HOLLY_INT_MAPLE_DMA);
+}
+
 // A render's end: the ISP, the TSP and the video's end-of-render interrupts. Nothing is drawn yet.
 static void hollyRenderEnd(struct Holly* H) {
 	hollyRaise(H, HOLLY_INT_RENDER_ISP);
@@ -240,6 +262,7 @@ static void hollyEvents(struct Holly* H) {
 			H->eventAt[i] = HOLLY_NEVER;
 			switch (i) {
 			case HOLLY_EVENT_CH2_DMA: hollyCh2End(H); break;
+			case HOLLY_EVENT_MAPLE_DMA: hollyMapleEnd(H); break;
 			case HOLLY_EVENT_RENDER: hollyRenderEnd(H); break;
 			}
 		}
@@ -459,6 +482,12 @@ static bool hollySbWrite(struct Holly* H, uint32_t r, uint32_t v) {
 		if ((v & 1) && !(H->sb[r >> 2] & 1)) {
 			H->sb[r >> 2] = 1;
 			hollyAt(H, HOLLY_EVENT_CH2_DMA, HOLLY_NOW(H) + HOLLY_SB(H, SB_C2DLEN) / 4 + 16);
+		}
+		return true;
+	case SB_MDST:
+		// a start, when SB_MDEN allows it; a 0 doesn't stop one under way
+		if (v & 1) {
+			hollyMapleStart(H);
 		}
 		return true;
 	case SB_SDSTAW:

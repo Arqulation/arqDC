@@ -64,7 +64,8 @@ video modes (`hardware/video.c`): NTSC interlaced (fields of 263 and 262 lines o
 and vblank-out interrupts, SPG_STATUS, and hblank every line. Then the tile accelerator: which
 parameters take 64 bytes (KallistiOS's `dc/pvr.h`), each list's end-of-list interrupt, the error for an
 illegal parameter, the CPU's words gathered into 32 bytes, and the texture paths by SB_LMMODE0; the
-ch2 DMA's length, interrupt and registers after it, and a render's end. It needs nothing outside the
+ch2 DMA's length, interrupt and registers after it; the Maple DMA's start (only with SB_MDEN set, not
+again while it runs, and at each vblank-in with SB_MDTSEL set) and its end; and a render's end. It needs nothing outside the
 repository.
 
 ## aicatest
@@ -76,6 +77,14 @@ ended by M, the data interrupt as the only bit a write to SCIPD sets, and RP; th
 the machine's; and the ARM running KallistiOS's timer (`sound/arm/crt0.s` and `aica.c`, hand-assembled):
 held in reset by ARMRST, then let go, it counts 4410 FIQs of timer A in a second, and stops when held
 again. It needs nothing outside the repository.
+
+## mapletest
+
+The Maple DMA and a standard controller, with a DMA list built as KallistiOS's `maple_queue.c` builds
+one and the replies read as its drivers read them: the device information (`maple_devinfo_t`), the
+condition (`cont_cond_t`, the buttons a 0 when pressed), H'FFFFFFFF for a port with nothing and for a
+unit the controller hasn't, the replies for an unsupported function and an unknown command, nothing
+sent past the last transfer, and the bus's time. It needs nothing outside the repository.
 
 ## The manuals
 
