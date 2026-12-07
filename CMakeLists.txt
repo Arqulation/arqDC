@@ -46,6 +46,13 @@ set(ARQ_DC_SST "" CACHE PATH "The SingleStepTests SH-4 set's folder, for ctest")
 if(ARQ_DC_SST)
 	add_test(NAME sh4sst COMMAND sh4sst -q ${ARQ_DC_SST})
 endif()
+# fscatest: FSCA against a console's table of sines, when ARQ_DC_FSCA is that file (tests/README.md).
+add_executable(fscatest tests/fscatest.c)
+target_include_directories(fscatest PRIVATE src)
+set(ARQ_DC_FSCA "" CACHE FILEPATH "A console's FSCA table (fsca-table.bin), for ctest")
+if(ARQ_DC_FSCA)
+	add_test(NAME fscatest COMMAND fscatest ${ARQ_DC_FSCA})
+endif()
 
 # The libretro core, with Arqulators' libretro pieces
 add_library(arq_dc_libretro SHARED libretro/libretro.c)

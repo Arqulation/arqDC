@@ -6,7 +6,8 @@ The SH-4 interpreter against the SH-4 Software Manual: the examples of section 9
 MAC.L's table), the exceptions of section 5 (TRAPA, illegal and slot illegal instructions, address
 errors, the FPU disabled, a manual reset when SR.BL is set), the delay slots, the register banks, RTE,
 SLEEP and interrupts, the CCN's registers and the store queues, and the FPU's rounding, exceptions,
-conversions, FSCA, FIPR, FTRV and paired moves. It needs nothing outside the repository.
+conversions, FSCA (a few of the chip's values, rounding toward zero, its inexact and its trap, PR set),
+FIPR, FTRV and paired moves. It needs nothing outside the repository.
 
 ## sh4sst
 
@@ -34,7 +35,20 @@ differ (the comment at the top of `sh4sst.c` has the details):
 - **FAIL**: anything else. There are none now.
 
 The last line has a hash of every state the interpreter left: x86-64 and AArch64 (static, under
-qemu-aarch64) give the same one, `2524AF2A1813CE79` for the commit above.
+qemu-aarch64) give the same one, `8B642419293A9B25` for the commit above. FSCA's file is all **flags**:
+the same values as the set, which never raises FSCA's inexact.
+
+## fscatest
+
+FSCA (`src/sh4/sh4fsca.h`) against the sines a console's FSCA gives: `fscatest <file>`, the file being 32768
+little-endian singles for the angles 0 to H'7FFF, rounding to nearest. All of them have to match, bit for
+bit; ctest runs it when CMake was given `-DARQ_DC_FSCA=<file>`.
+
+- The file: `fsca-table.bin`, found alongside Dreamcast BIOS files and said to be read from a console
+  (SHA-1 `fecbdc990235dbbf382cd9abe6018994c8244b85`, 131072 bytes). Flycast has the same values built in.
+  It isn't part of this repository.
+- The last line has a hash of every result, sine and cosine, both rounding modes, all 65536 angles:
+  `D3627B2D2F306315` on x86-64 and AArch64 (static, under qemu-aarch64).
 
 ## The manuals
 

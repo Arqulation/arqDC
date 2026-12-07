@@ -31,6 +31,7 @@
 
 #include "sh4.h"
 #include "sh4fpu.h"
+#include "sh4fsca.h"
 
 #ifndef SH4_IO_READ
 #define SH4_IO_READ(S, address, size) 0u
@@ -150,8 +151,6 @@ static inline uint32_t* sh4Pair(struct SH4* S, unsigned n) {
 
 // ---- Resets and exceptions
 
-static void sh4SinInit(void);
-
 // A reset's registers (table 2.4 and 5.6.1): privileged mode, bank 1, exceptions blocked, all interrupts
 // masked, VBR 0, FPSCR H'00040001, and the PC at H'A0000000. code is H'000 for a power-on reset and
 // H'020 for a manual one.
@@ -169,7 +168,6 @@ static void sh4ResetTo(struct SH4* S, uint32_t code) {
 // The power-on reset. The registers the manual leaves undefined start at 0.
 static void sh4Reset(struct SH4* S) {
 	sh4DecodeInit();
-	sh4SinInit();
 	memset(S, 0, sizeof(*S));
 	sh4ResetTo(S, SH4_EXC_POWER_ON);
 }
@@ -818,40 +816,6 @@ static uint32_t sh4FiprValue(struct SH4* S, const uint32_t* v, const uint32_t* w
 	*cause = sh4CheckS(S, &r, true);
 	*trapping = FPU_ENABLED(SH4_FPE_O | SH4_FPE_U | SH4_FPE_I);
 	return sh4FBits(r);
-}
-
-// FSCA's sine and cosine of an angle in 1/65536ths of a turn, worked out once with ordinary double
-// arithmetic (no library functions, so every host gets the same table) and rounded to single. The
-// SH7091's own values come from a method of its own and are within about 2^-23 of these; about half
-// are the same (docs/OPEN.md, 6).
-static float sh4SinTable[16385];
-
-static void sh4SinInit(void) {
-	static bool done;
-	if (done) {
-		return;
-	}
-	const double step = 6.283185307179586476925286766559 / 65536;
-	for (int k = 0; k <= 16384; ++k) {
-		double x = k * step, x2 = x * x, term = x, s = x;
-		for (int i = 1; i < 12; ++i) {
-			term *= -x2 / ((2 * i) * (2 * i + 1));
-			s += term;
-		}
-		sh4SinTable[k] = (float) s;
-	}
-	done = true;
-}
-
-static inline float sh4SinOf(uint32_t angle) {
-	angle &= 0xFFFF;
-	unsigned q = angle >> 14, r = angle & 0x3FFF;
-	switch (q) {
-	case 0: return sh4SinTable[r];
-	case 1: return sh4SinTable[16384 - r];
-	case 2: return r ? -sh4SinTable[r] : 0.0f;
-	default: return -sh4SinTable[16384 - r];
-	}
 }
 
 // ---- Execution
@@ -1650,10 +1614,23 @@ static bool sh4Execute(struct SH4* S, uint32_t pc, uint32_t op, bool slot) {
 		break;
 	}
 	case SH4_OP_FSCA: {
-		// The SH7091's sine and cosine of FPUL's angle into FRn and FRn+1 (n even)
+		// The SH7091's sine and cosine of FPUL's angle into FRn and FRn+1 (n even), as sh4fsca.h computes
+		// them. As measured on a console (sh4fsca.h's source): always inexact, with a trap whenever that
+		// is enabled, leaving FRn and FRn+1 alone; with PR set, nothing at all but the same trap.
+		if (PR_SET) {
+			if (FPU_ENABLED(SH4_FPE_I)) {
+				return sh4FpuTrap(S);
+			}
+			break;
+		}
+		sh4FpuBegin(S);
+		sh4FpuSet(S, SH4_FPE_I);
+		if (FPU_ENABLED(SH4_FPE_I)) {
+			return sh4FpuTrap(S);
+		}
 		unsigned n = N & 14;
-		S->regs.fr[n] = sh4FBits(sh4SinOf(S->regs.fpul));
-		S->regs.fr[n + 1] = sh4FBits(sh4SinOf(S->regs.fpul + 0x4000));
+		S->regs.fr[n] = sh4FscaSin(S->regs.fpul, FPU_RZ);
+		S->regs.fr[n + 1] = sh4FscaSin(S->regs.fpul + 0x4000, FPU_RZ);
 		break;
 	}
 	case SH4_OP_FSRRA: {

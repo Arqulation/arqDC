@@ -21,26 +21,33 @@ Section numbers are the SH-4 Software Manual's (REJ09B0318-0600).
 
 ## What the manual leaves undefined
 
-5. **FPU instructions in the other precision**: FCNVSD and FCNVDS with FPSCR.PR clear; FMAC, FIPR, FTRV,
-   FSCA and FSRRA with it set; FPSCR.PR and FPSCR.SZ both set. arqDC does the defined form (the double
+5. **FPU instructions in the other precision**: FCNVSD and FCNVDS with FPSCR.PR clear; FMAC, FIPR, FTRV
+   and FSRRA with it set; FPSCR.PR and FPSCR.SZ both set. arqDC does the defined form (the double
    conversions; the single arithmetic; FMOV's pairs). The SingleStepTests set does nothing for FCNVSD and
-   FCNVDS. A test on a console would settle it.
-6. **FSCA's values.** The SH7091 has its own method. arqDC computes the sines (a Taylor series in double
-   precision, no library calls, so every host gets the same bits) and rounds them to single. Flycast
-   uses a table of the chip's values for half a turn, the same as `fsca-table.bin` in the BIOS folder and
-   said to be read from a console: about half of arqDC's values match it, the rest are off by up to
-   1.2e-7, which near zero is up to 2011 units in the last place (`docs/notes/flycast.md`). Choices:
-   keep computing; read the table from the system folder like a BIOS file when it is there; or work out
-   the chip's method from the table and test it bit for bit against the file. The last gives exact
-   results with nothing extra for players to supply, and is what I'd do. Also open: the sine of a half
-   turn (H'8000) is +0 here and -0 in Flycast, and the table doesn't cover it.
+   FCNVDS. A test on a console would settle it. FSCA with PR set does nothing at all (but traps if
+   inexact is enabled), as measured on a console by the model `src/sh4/sh4fsca.h` follows (6); the same
+   author measured FIPR, FTRV and FSRRA with PR set too (nothing done), not yet used here.
+6. **FSCA's values: settled.** The SH7091's method is Hitachi's (US patent 6,327,605): 64 nodes a turn,
+   a 17-word table of sines, and a cubic in the offset from the nearest node, evaluated on FIPR's
+   truncated multipliers, then rounded once to single precision by FPSCR.RM. `src/sh4/sh4fsca.h` follows
+   Stefanos Kornilios Mitsis Poiitidis's bit-exact model of it (MIT; Jake's decision, 7 December 2026,
+   after our own fit had reproduced the first node's constants from the dump but not the multiplier's
+   truncation), and matches the console's table of 32768 sines (`fsca-table.bin`) bit for bit
+   (`tests/fscatest.c`). From the same model, measured on a console: the cosine is the sine a quarter
+   turn on; the sine of a half turn is +0 (Flycast gives -0); FSCA always raises inexact and traps if it
+   is enabled; FPUL's upper 16 bits are ignored. The rounding toward zero and the cosines are the model's
+   (checked on a console by its author); the table only covers rounding to nearest and the sines.
 7. **FSRRA's values.** arqDC gives 1/sqrt(x) rounded to nearest; so does Flycast (single precision on
-   the host). The chip's is an approximation whose error the manual doesn't give.
+   the host). The chip's is an approximation whose error the manual doesn't give. The model FSCA follows
+   (6) has a bit-exact FSRRA too (a 34-word table and a cubic on the same multipliers), checked on a
+   console by its author: the same choice as FSCA's, for Jake.
 8. **FIPR and FTRV** (9.31, 9.47). The manual describes the steps (products cut to 28 bits, aligned to
    30, added, rounded) and says the result differs from FMUL and FADD. arqDC follows the description.
    Where the SingleStepTests set's result is more than its tolerance away, sh4sst checks that arqDC's is
    within two units in the last place of the exact sum (or overflows where that does). Flycast sums in
-   double precision and rounds once. Console results would pin the last bit.
+   double precision and rounds once. Console results would pin the last bit: the model FSCA follows (6)
+   has bit-exact FIPR and FTRV, with their FPSCR behaviour, checked on a console by its author (the
+   products from the same truncated Booth multiplier, aligned by truncation, rounded once).
 9. **LDC.L @Rm+,SR when the bank changes** (9.50). The manual's code loads SR, then adds 4 to Rm, which
    read literally is the new bank's Rm, as Flycast does. arqDC adds 4 to the Rm it loaded from, in the
    bank that was current, as the SingleStepTests set does. A test on a console would settle it.

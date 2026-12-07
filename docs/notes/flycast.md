@@ -34,16 +34,15 @@ Against what arqDC does (section numbers are the SH-4 Software Manual's):
 | NaNs | The host's, unless built with STRICT_MODE (then the SH-4's H'7FBFFFFF) | The SH-4's, always |
 | FTRC | NaN gives H'80000000; above H'7FFFFF80 gives H'7FFFFFFF; no invalid exception | The same values, with the exception |
 | FIPR, FTRV | Products and sum in double, rounded to single | The manual's description (`docs/OPEN.md` 8) |
-| FCNVSD, FCNVDS with PR clear; FSCA, FSRRA, FIPR with PR set | A warning in the log, nothing done | The defined form (`docs/OPEN.md` 5) |
-| FSCA | A table of 32768 sines for half a turn (angles 0 to H'7FFF), the other half built by negating it, cosines by a quarter-turn offset. The table is the same as `fsca-table.bin` in the BIOS folder, said to be read from a console | Computed (`docs/OPEN.md` 6) |
+| FCNVSD, FCNVDS with PR clear; FSCA, FSRRA, FIPR with PR set | A warning in the log, nothing done | The defined form (`docs/OPEN.md` 5), but FSCA does nothing, as measured on a console |
+| FSCA | A table of 32768 sines for half a turn (angles 0 to H'7FFF), the other half built by negating it, cosines by a quarter-turn offset. The table is the same as `fsca-table.bin` in the BIOS folder, said to be read from a console. No FPSCR change | The chip's method (`src/sh4/sh4fsca.h`, `docs/OPEN.md` 6), the same values as that table, and inexact always |
 | FSRRA | `1.f / sqrtf(x)` on the host | 1/sqrt(x) in double, rounded to nearest |
 
-On FSCA's table, compared with arqDC's computed sines over the half turn it covers: 17689 of 32768 are
-the same, the largest difference is 1.19e-7 (about 2^-23), and near zero that is up to 2011 units in the
-last place. The table isn't symmetric about a quarter turn (angle 1 and angle H'7FFF differ), so the
-chip doesn't compute a correctly rounded sine; it looks like a fixed-point method. A comment in Flycast
-says one game needs the sine of a half turn (H'8000) to be exactly zero: arqDC gives +0 there, Flycast's
-negated half gives -0, and the table doesn't cover it.
+On FSCA's table: arqDC's values are the same as all 32768 of it, computed by the chip's method rather than
+read from a table (`docs/OPEN.md` 6). Where Flycast and the chip differ is outside the table: a comment
+in Flycast says one game needs the sine of a half turn (H'8000) to be exactly zero, and Flycast's negated
+half gives -0 there where the chip gives +0; and Flycast leaves FPSCR alone where the chip always raises
+inexact.
 
 ## The bus state controller (`hw/sh4/modules/bsc.cpp`)
 

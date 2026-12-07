@@ -649,7 +649,47 @@ static void testFpuMoves(void) {
 		one(0xF4FD);  // FSCA FPUL,DR4
 		CHECK("FSCA's sine", cpu.regs.fr[4], fsca[i].sin);
 		CHECK("FSCA's cosine", cpu.regs.fr[5], fsca[i].cos);
+		CHECK("FSCA's inexact", cause(), SH4_FPE_I);
 	}
+	// the chip's own values (a console's table): not symmetric about a quarter turn, and the sine of
+	// the angle just past a half turn is the negated one
+	fresh();
+	cpu.regs.fpul = 0x0001;
+	one(0xF4FD);
+	CHECK("FSCA H'0001", cpu.regs.fr[4], 0x38C91000);
+	fresh();
+	cpu.regs.fpul = 0x7FFF;
+	one(0xF4FD);
+	CHECK("FSCA H'7FFF", cpu.regs.fr[4], 0x38C90800);
+	fresh();
+	cpu.regs.fpul = 0x8001;
+	one(0xF4FD);
+	CHECK("FSCA H'8001", cpu.regs.fr[4], 0xB8C91000);
+	// rounding toward zero: the cosine of 0 is just below 1
+	fresh();
+	fpscr(1);
+	cpu.regs.fpul = 0x0000;
+	one(0xF4FD);
+	CHECK("FSCA toward zero", cpu.regs.fr[5], 0x3F7FFFFF);
+	// inexact enabled: a trap, FR4 and FR5 left alone, the cause set all the same
+	fresh();
+	fpscr(SH4_FPE_I << SH4_FPSCR_ENABLE_SHIFT);
+	cpu.regs.fpul = 0x2000;
+	cpu.regs.fr[4] = cpu.regs.fr[5] = 0x12345678;
+	one(0xF4FD);
+	CHECK("FSCA with I enabled traps", cpu.expevt, SH4_EXC_FPU);
+	CHECK("FSCA's trap leaves FR4", cpu.regs.fr[4], 0x12345678);
+	CHECK("FSCA's trap leaves FR5", cpu.regs.fr[5], 0x12345678);
+	CHECK("FSCA's trap sets the cause", cause(), SH4_FPE_I);
+	// PR set: nothing at all, not even the cause
+	fresh();
+	fpscr(SH4_FPSCR_PR);
+	cpu.regs.fpul = 0x2000;
+	cpu.regs.fr[4] = 0x12345678;
+	one(0xF4FD);
+	CHECK("FSCA with PR set", cpu.regs.fr[4], 0x12345678);
+	CHECK("FSCA with PR set: no cause", cause(), 0);
+	CHECK("FSCA with PR set: no trap", exceptions, 0);
 	// FRCHG swaps the banks; FSCHG toggles SZ
 	fresh();
 	cpu.regs.fr[0] = 1;
