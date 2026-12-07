@@ -1,0 +1,48 @@
+# The tests
+
+## sh4test
+
+The SH-4 interpreter against the SH-4 Software Manual: the examples of section 9 (DIV1's divisions,
+MAC.L's table), the exceptions of section 5 (TRAPA, illegal and slot illegal instructions, address
+errors, the FPU disabled, a manual reset when SR.BL is set), the delay slots, the register banks, RTE,
+SLEEP and interrupts, the CCN's registers and the store queues, and the FPU's rounding, exceptions,
+conversions, FSCA, FIPR, FTRV and paired moves. It needs nothing outside the repository.
+
+## sh4sst
+
+The interpreter against the SingleStepTests SH-4 set: for each of the SH-4's encodings, 500 runs of four
+instructions from random states.
+
+- Where: <https://github.com/SingleStepTests/sh4> (MIT), checked against commit
+  `48975cb1a9569abb5a0cba587013ea54edf79100`. The `.json.bin` files are read as they are; there is no
+  need to run its `transcode_json.py`. About 130 MB.
+- Run: `sh4sst <folder>` for a line per file that doesn't match everywhere and the totals, `-v` for the
+  first run of each kind that differs, `-a` for every failing run, `-q` for the totals alone.
+
+The set was made with Reicast's interpreter, which is not the manual, so sh4sst sorts the runs that
+differ (the comment at the top of `sh4sst.c` has the details):
+
+- **float** and **flags**: within the set's own tolerance for floating point, or only FPSCR's flag and
+  cause bits differ (the set sets none).
+- **exception**: the manual asks for an exception the set doesn't take: a privileged instruction in user
+  mode, an FPU instruction with SR.FD set, TRAPA (a NOP in the set), the FPU's own. Those for privilege
+  and SR.FD are run again with SR.MD set and SR.FD clear, so the instruction is still checked.
+- **set**: one of the set's departures from the manual, each with its reason and section: SLEEP,
+  SR.RB in user mode, RTE's slot, FPSCR's reserved bits, DIV1 Rn,Rn, FCNVSD and FCNVDS with FPSCR.PR
+  clear, and FIPR and FTRV sums done in single precision. For those last, sh4sst checks that this
+  interpreter's result is the exact inner product's.
+- **FAIL**: anything else. There are none now.
+
+The last line has a hash of every state the interpreter left: x86-64 and AArch64 (static, under
+qemu-aarch64) give the same one, `2524AF2A1813CE79` for the commit above.
+
+## The manuals
+
+Both are Renesas's, free from renesas.com:
+
+- SH-4 Software Manual, REJ09B0318-0600 (Rev. 6.00, September 2006): the instructions, the exceptions,
+  the FPU.
+- SH7750, SH7750S, SH7750R Group User's Manual: Hardware, R01UH0456EJ0702 (Rev. 7.02): the on-chip
+  modules, the store queues, the bus.
+
+The SH7091 in the Dreamcast, NAOMI and Atomiswave is an SH7750 with FSCA and FSRRA added.

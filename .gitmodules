@@ -1,0 +1,3 @@
+[submodule "arqulators"]
+	path = arqulators
+	url = ../Arqulators.git

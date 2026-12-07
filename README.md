@@ -1,0 +1,47 @@
+# arqDC
+
+arqDC is Arqulation's emulator for the Sega Dreamcast, the Sega NAOMI and NAOMI 2, and the Sammy
+Atomiswave, written from scratch in C11. It is built as a libretro core, with a headless runner for the
+checks, on the Arqulators submodule like the other Arqulators.
+
+It is at the start. What there is:
+
+- **The SH-4** (the SH7091): an interpreter of every instruction, written from Renesas's manuals, with
+  the exceptions, the register banks, the FPU in single and double precision (rounded the same way on
+  every host), the store queues and the cache and TLB controller's registers. The MMU's translation and
+  the caches as caches are not in yet.
+- **A machine around it**: the boot ROM, the flash and the main RAM. Holly, the PowerVR2, the AICA, the
+  GD-ROM and Maple are not in yet, so the BIOS starts and stops where it first waits for one of them.
+- **The libretro core**, which loads and runs that machine (a black picture, no sound, no discs yet), and
+  **dcrun**, which runs it headless and says where the CPU got to.
+
+`docs/PLAN.md` is the plan: what comes next and in what order. `docs/OPEN.md` lists the questions the
+manuals leave open and what was chosen for each.
+
+## Building
+
+```sh
+git submodule update --init
+cmake -S . -B build
+cmake --build build
+```
+
+This builds `arq_dc_libretro.so`, `dcrun`, and the SH-4's tests `sh4test` and `sh4sst`. `ctest` in the
+build folder runs `sh4test`, and `sh4sst` too when CMake was given `-DARQ_DC_SST=<folder>` with the
+SingleStepTests SH-4 set (`tests/README.md` says where it comes from).
+
+## The BIOS
+
+The core reads `dc/dc_boot.bin` (the Dreamcast's 2 MB boot ROM, needed) and `dc/dc_flash.bin` (its
+128 KB flash, optional) from the frontend's system folder. dcrun reads the same two files from the folder
+it is given:
+
+```sh
+build/dcrun --bios <folder> --frames 60 --trace 100
+```
+
+## Licenses
+
+arqDC is GPL-2.0-or-later (`LICENSE`). No other emulator's code is in it. The Arqulators submodule is
+GPL-2.0-or-later, with the licenses of its own third-party parts in its `LICENSES` folder. The
+SingleStepTests set the tests use is MIT and is not part of this repository.

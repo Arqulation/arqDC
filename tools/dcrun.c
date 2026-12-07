@@ -1,0 +1,102 @@
+/* Copyright (c) 2026 Magnominus
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+// dcrun --bios folder [--frames n] [--trace n]
+// Runs the Dreamcast headless from its boot ROM (dc_boot.bin, and dc_flash.bin if it is there, in the
+// folder given) and says where the CPU got to: its registers, and the addresses it read or wrote that
+// no part of the machine answers yet. With --trace, the first n instructions as they run.
+//
+// Discs aren't read yet, so it takes no game: the BIOS runs alone.
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "dc.h"
+
+static uint8_t* readFile(const char* folder, const char* name, size_t* size) {
+	char path[4096];
+	snprintf(path, sizeof(path), "%s/%s", folder, name);
+	FILE* f = fopen(path, "rb");
+	if (!f) {
+		return NULL;
+	}
+	fseek(f, 0, SEEK_END);
+	long n = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	uint8_t* data = n > 0 ? malloc((size_t) n) : NULL;
+	if (!data || fread(data, 1, (size_t) n, f) != (size_t) n) {
+		free(data);
+		fclose(f);
+		return NULL;
+	}
+	fclose(f);
+	*size = (size_t) n;
+	return data;
+}
+
+int main(int argc, char** argv) {
+	const char* bios = NULL;
+	long frames = 60, trace = 0;
+	for (int i = 1; i < argc; ++i) {
+		if (!strcmp(argv[i], "--bios") && i + 1 < argc) {
+			bios = argv[++i];
+		} else if (!strcmp(argv[i], "--frames") && i + 1 < argc) {
+			frames = strtol(argv[++i], NULL, 0);
+		} else if (!strcmp(argv[i], "--trace") && i + 1 < argc) {
+			trace = strtol(argv[++i], NULL, 0);
+		} else {
+			bios = NULL;
+			break;
+		}
+	}
+	if (!bios) {
+		fprintf(stderr, "usage: dcrun --bios folder [--frames n] [--trace n]\n");
+		return 2;
+	}
+	struct DC* dc = dcCreate();
+	if (!dc) {
+		fprintf(stderr, "dcrun: no memory for the machine\n");
+		return 1;
+	}
+	size_t size;
+	uint8_t* data = readFile(bios, "dc_boot.bin", &size);
+	if (!data || !dcLoadBios(dc, data, size)) {
+		fprintf(stderr, "dcrun: %s/dc_boot.bin isn't there or isn't 2 MB\n", bios);
+		return 1;
+	}
+	free(data);
+	data = readFile(bios, "dc_flash.bin", &size);
+	if (data && !dcLoadFlash(dc, data, size)) {
+		fprintf(stderr, "dcrun: %s/dc_flash.bin isn't 128 KB; left out\n", bios);
+	}
+	free(data);
+	dcReset(dc);
+
+	for (long i = 0; i < trace; ++i) {
+		uint32_t pc = dc->cpu.regs.pc;
+		uint16_t op = dcPeek(dc, pc);
+		printf("%08X  %04X  %s\n", (unsigned) pc, op, dcOpName(op));
+		dcStep(dc);
+	}
+	for (long f = 0; f < frames; ++f) {
+		dcRunFrame(dc);
+	}
+
+	const struct SH4Regs* r = &dc->cpu.regs;
+	printf("%llu frames, %llu clocks: PC %08X SR %08X PR %08X%s\n", (unsigned long long) dc->frames,
+		(unsigned long long) dc->cpu.cycles, (unsigned) r->pc, (unsigned) r->sr, (unsigned) r->pr, dc->cpu.sleeping ? " (asleep)" : "");
+	for (int i = 0; i < 16; i += 4) {
+		printf("  R%-2d %08X  R%-2d %08X  R%-2d %08X  R%-2d %08X\n", i, (unsigned) r->r[i], i + 1, (unsigned) r->r[i + 1], i + 2,
+			(unsigned) r->r[i + 2], i + 3, (unsigned) r->r[i + 3]);
+	}
+	printf("  last exception EXPEVT %03X, interrupt INTEVT %03X\n", (unsigned) dc->cpu.expevt, (unsigned) dc->cpu.intevt);
+	printf("%u accesses nothing answers yet; the first %u places:\n", (unsigned) dc->unmappedCount, (unsigned) dc->unmappedKept);
+	for (uint32_t i = 0; i < dc->unmappedKept; ++i) {
+		const struct DCUnmapped* u = &dc->unmapped[i];
+		printf("  %-5s %u bytes at %08X  x%u\n", u->write ? "write" : "read", (unsigned) u->size, (unsigned) u->address, (unsigned) u->count);
+	}
+	dcDestroy(dc);
+	return 0;
+}
