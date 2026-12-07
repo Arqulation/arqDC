@@ -53,6 +53,10 @@ enum {
 	HOLLY_INT_AICA = 0x101,
 	HOLLY_INT_MODEM = 0x102,
 	HOLLY_INT_EXTERNAL = 0x103,
+	// errors (SB_ISTERR): the GD-DMA's start address outside where it may go, and its transfer running
+	// out of it
+	HOLLY_INT_GD_DMA_ILLEGAL = 0x20C,
+	HOLLY_INT_GD_DMA_OVERRUN = 0x20D,
 };
 
 // What Holly does at a time of its own: the end of a DMA transfer or of a render.
@@ -76,6 +80,10 @@ struct Holly {
 	// When each of those comes (HOLLY_NEVER for none), and the earliest thing Holly has to do.
 	uint64_t eventAt[HOLLY_EVENT_COUNT];
 	uint64_t nextEvent;
+
+	// The GD-DMA under way: the length it took from SB_GDLEN at its start (SB_GDSTARD and SB_GDLEND
+	// count its progress)
+	uint32_t gdLength;
 
 	// The tile accelerator (ta.inc). The list it is taking (TA_LIST_NONE between lists); the words the
 	// CPU has written into its FIFO toward the next 32 bytes; a 64-byte parameter's first half while its

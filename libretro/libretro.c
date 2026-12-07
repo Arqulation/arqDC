@@ -2,6 +2,7 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #include "dc.h"
+#include "disc/gdimage.h"
 #include "files.h"
 #include "libretro.h"
 
@@ -11,8 +12,9 @@
 
 // The libretro core. For now it boots the Dreamcast's BIOS from the system folder (dc/dc_boot.bin,
 // and dc/dc_flash.bin if it is there) and runs the machine a frame at a time, with the RetroPads as
-// controllers. The picture is the framebuffer as it stands in video RAM, which the software renderer
-// draws; the sound is silent until the AICA's channels are in, and discs aren't read yet.
+// controllers, with the disc it was given in the drive (src/disc/gdimage.h's kinds; none: the BIOS's
+// own screens). The picture is the framebuffer as it stands in video RAM, which the software renderer
+// draws; the sound is silent until the AICA's channels are in.
 
 #ifndef ARQ_DC_VERSION
 #define ARQ_DC_VERSION "0.1"
@@ -30,14 +32,106 @@ static retro_input_state_t input_state_cb;
 static retro_log_printf_t log_cb;
 
 static struct DC* dc;
+// The disc in the drive; the game's path; its discs (an .m3u's, or the one) first, then those the
+// frontend added; which is chosen, and whether the lid is open
+static struct GdImage* disc;
+static char gamePath[4096];
+static int discs, discIndex, listed;
+static char added[8][4096];
+static bool lidOpen;
 static uint32_t frame[DC_SHOT_MAX];
 static int16_t silence[2 * (SAMPLE_RATE / 59 + 1)];
 static double samplesOwed;
+
+static bool readSector(void* image, uint32_t fad, uint8_t* sector) {
+	return gdImageRead(image, fad, sector);
+}
+
+// ---- Discs: an .m3u's, changed with the lid open
+
+// The disc chosen into the drive, the lid closed (none: the drive empty)
+static void closeLid(void) {
+	char error[512];
+	gdImageClose(disc);
+	disc = NULL;
+	if (discIndex < listed) {
+		disc = gdImageOpenIndex(gamePath, discIndex, error, sizeof(error));
+	} else if (discIndex < discs && added[discIndex - listed][0]) {
+		disc = gdImageOpen(added[discIndex - listed], error, sizeof(error));
+	} else {
+		error[0] = 0;
+	}
+	if (disc) {
+		dcInsertDisc(dc, gdImageToc(disc), readSector, disc);
+	} else {
+		dcEjectDisc(dc);
+		if (error[0] && log_cb) {
+			log_cb(RETRO_LOG_ERROR, "arqDC: %s\n", error);
+		}
+	}
+}
+
+static bool setEject(bool eject) {
+	if (eject == lidOpen) {
+		return true;
+	}
+	lidOpen = eject;
+	if (dc) {
+		if (eject) {
+			dcOpenLid(dc);
+			gdImageClose(disc);
+			disc = NULL;
+		} else {
+			closeLid();
+		}
+	}
+	return true;
+}
+
+static bool getEject(void) {
+	return lidOpen;
+}
+
+static unsigned getImageIndex(void) {
+	return (unsigned) discIndex;
+}
+
+static bool setImageIndex(unsigned index) {
+	if (!lidOpen || (int) index > discs) {
+		return false;
+	}
+	discIndex = (int) index;  // discs: none chosen
+	return true;
+}
+
+static unsigned getNumImages(void) {
+	return (unsigned) discs;
+}
+
+static bool replaceImage(unsigned index, const struct retro_game_info* info) {
+	if ((int) index < listed || (int) index >= discs) {
+		return false;
+	}
+	snprintf(added[index - listed], sizeof(added[0]), "%s", info && info->path ? info->path : "");
+	return true;
+}
+
+static bool addImage(void) {
+	if (discs - listed >= 8) {
+		return false;
+	}
+	added[discs++ - listed][0] = 0;
+	return true;
+}
 
 void retro_set_environment(retro_environment_t cb) {
 	environ_cb = cb;
 	bool noGame = true;
 	cb(RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME, &noGame);
+	static struct retro_disk_control_callback diskControl = {
+		setEject, getEject, getImageIndex, setImageIndex, getNumImages, replaceImage, addImage,
+	};
+	cb(RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE, &diskControl);
 	struct retro_log_callback logging;
 	if (cb(RETRO_ENVIRONMENT_GET_LOG_INTERFACE, &logging)) {
 		log_cb = logging.log;
@@ -78,9 +172,9 @@ void retro_get_system_info(struct retro_system_info* info) {
 	memset(info, 0, sizeof(*info));
 	info->library_name = "arqDC";
 	info->library_version = ARQ_DC_VERSION;
-	info->valid_extensions = "chd|gdi|cdi|m3u";
+	info->valid_extensions = "chd|gdi|cdi|zip|cue|m3u";
 	info->need_fullpath = true;
-	info->block_extract = false;
+	info->block_extract = true;  // a zipped .gdi is read where it is
 }
 
 void retro_get_system_av_info(struct retro_system_av_info* info) {
@@ -180,10 +274,22 @@ bool retro_load_game(const struct retro_game_info* game) {
 	for (unsigned port = 0; port < MAPLE_PORTS; ++port) {
 		dcSetDevice(dc, port, portDevice[port]);
 	}
-	dcReset(dc);
-	if (game && game->path && log_cb) {
-		log_cb(RETRO_LOG_INFO, "arqDC: discs aren't read yet; the BIOS runs alone\n");
+	discs = listed = discIndex = 0;
+	lidOpen = false;
+	if (game && game->path) {
+		char error[512];
+		snprintf(gamePath, sizeof(gamePath), "%s", game->path);
+		disc = gdImageOpenIndex(gamePath, 0, error, sizeof(error));
+		if (!disc) {
+			arqLoadError(environ_cb, log_cb, "arqDC", "%s", error);
+			dcDestroy(dc);
+			dc = NULL;
+			return false;
+		}
+		discs = listed = gdImageCount(gamePath);
+		dcInsertDisc(dc, gdImageToc(disc), readSector, disc);
 	}
+	dcReset(dc);
 	samplesOwed = 0;
 	return true;
 }
@@ -196,6 +302,8 @@ bool retro_load_game_special(unsigned type, const struct retro_game_info* info, 
 void retro_unload_game(void) {
 	dcDestroy(dc);
 	dc = NULL;
+	gdImageClose(disc);
+	disc = NULL;
 }
 
 unsigned retro_get_region(void) {

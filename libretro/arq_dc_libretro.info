@@ -1,6 +1,6 @@
 display_name = "Sega - Dreamcast / NAOMI / Atomiswave (arqDC)"
 authors = "Magnominus"
-supported_extensions = "chd|gdi|cdi|m3u"
+supported_extensions = "chd|gdi|cdi|zip|cue|m3u"
 corename = "arqDC"
 manufacturer = "Sega"
 categories = "Emulator"

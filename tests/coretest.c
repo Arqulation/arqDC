@@ -22,6 +22,7 @@ static unsigned irl;
 #define HOLLY_MAPLE_DMA(H) 0u
 static struct HollyCore core;
 #define HOLLY_RENDER(H) hollyRender(H, &core)
+#define HOLLY_GD_DMA(H) ((void) 0)
 #include "holly/holly.inc"
 
 static int checks, failures;

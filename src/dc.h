@@ -5,9 +5,10 @@
 // The Dreamcast as far as it goes: the SH-4 with the boot ROM, the flash and the main RAM on its bus,
 // Holly's system block, the PowerVR2's registers with the video timing, the video RAM, the ch2 DMA and
 // the tile accelerator's input (holly/), the AICA's registers, ARM, timers, clock and sound RAM (aica/),
-// the Maple bus with a controller (maple/), and the GD-ROM drive with its tray empty (gdrom/).
-// Rendering, the other DMA transfers, discs and the AICA's sound aren't here yet: the addresses nothing answers read as 0 and ignore writes, and
-// the machine counts those accesses so the runner can show where the BIOS goes looking.
+// the Maple bus with a controller (maple/), the GD-ROM drive with the GD-DMA (gdrom/), and the
+// renderer. The G2 and PVR DMAs, the AICA's sound and the flash's writes aren't here yet: the addresses
+// nothing answers read as 0 and ignore writes, and the machine counts those accesses so the runner can
+// show where the BIOS goes looking.
 
 #pragma once
 
@@ -68,8 +69,12 @@ struct DC {
 	uint8_t ram[DC_RAM_SIZE];
 	uint8_t bios[DC_BIOS_SIZE];
 	uint8_t flash[DC_FLASH_SIZE];
-	// The renderer's scratch, not part of the machine's state
+	// The renderer's scratch, and how the disc in the drive is read: not part of the machine's state
 	struct HollyCore core;
+	bool (*discRead)(void* user, uint32_t fad, uint8_t* sector);
+	void* discUser;
+	// Told of each packet command the drive takes, for a runner to show
+	void (*packetTrace)(const struct DC* dc, const uint8_t* packet);
 };
 
 // A machine with nothing loaded, or NULL without the memory for one.
@@ -80,8 +85,18 @@ bool dcLoadBios(struct DC* dc, const uint8_t* data, size_t size);
 bool dcLoadFlash(struct DC* dc, const uint8_t* data, size_t size);
 // The power-on reset: RAM cleared, the CPU at H'A0000000 (the boot ROM).
 void dcReset(struct DC* dc);
-// The AICA's clock, in seconds since 1 January 1950 (it starts at 1 January 2000).
+// A disc in the drive, its lid closed: its table of contents, and how its sectors are read (the 2352
+// bytes at a frame address, false where it has none), as src/disc/gdimage.h gives them. It stays in
+// through resets. dcEjectDisc() takes it out (the drive has none, its lid closed); dcOpenLid() opens the
+// lid, the disc out of reach until dcInsertDisc() or dcEjectDisc() closes it. Neither reads the disc
+// again once it returns.
+void dcInsertDisc(struct DC* dc, const struct GDROMToc* toc, bool (*read)(void* user, uint32_t fad, uint8_t* sector), void* user);
+void dcEjectDisc(struct DC* dc);
+void dcOpenLid(struct DC* dc);
+// The AICA's clock, in seconds since 1 January 1950 (it starts at 1 January 2000), and a host's time
+// (seconds since 1970 in UTC) as the clock would read in local time.
 void dcSetClock(struct DC* dc, uint32_t seconds);
+uint32_t dcLocalTime(int64_t unixTime);
 // What is plugged into a Maple port (0-3; MAPLE_NONE or MAPLE_CONTROLLER: a controller is on port 0
 // from the start), and a controller's buttons (MAPLE_A and the others, a 1 for each pressed), triggers
 // (0 released to 255) and stick (0-255, 128 centred).

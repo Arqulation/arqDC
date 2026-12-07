@@ -5,7 +5,7 @@
 The SH-4 interpreter against the SH-4 Software Manual: the examples of section 9 (DIV1's divisions,
 MAC.L's table), the exceptions of section 5 (TRAPA, illegal and slot illegal instructions, address
 errors, the FPU disabled, a manual reset when SR.BL is set), the delay slots, the register banks, RTE,
-SLEEP and interrupts, the CCN's registers and the store queues, the other on-chip modules from the
+SLEEP and interrupts, the CCN's registers, the store queues and the operand cache's RAM, the other on-chip modules from the
 SH7750 hardware manual (reset values, the refresh timer and its write keys, the timer unit's counting,
 underflows and interrupts, the interrupt controller's priorities, a sleep woken by a timer, the clocks
 from FRQCR, port A), and the FPU's rounding, exceptions, conversions, FSCA (a few of the chip's values,
@@ -65,8 +65,10 @@ interrupts, SPG_STATUS, and hblank every line. Then the tile accelerator: which 
 (KallistiOS's `dc/pvr.h`), each list's end-of-list interrupt, the error for a parameter other than a
 vertex inside a strip, the CPU's words gathered into 32 bytes, and the texture paths by SB_LMMODE0; the
 ch2 DMA's length, interrupt and registers after it; the Maple DMA's start (only with SB_MDEN set, not
-again while it runs, and at each vblank-in with SB_MDTSEL set) and its end; and a render's end. It needs
-nothing outside the repository.
+again while it runs, and at each vblank-in with SB_MDTSEL set) and its end; a render's end; and the
+GD-DMA from the system architecture manual (SB_GDAPRO's key and range, a start, the data moved in parts,
+the last burst's padding and the end's interrupt, the illegal-address and overrun errors, SB_GDLEN 0,
+SB_GDEN cleared, and a transfer towards the drive). It needs nothing outside the repository.
 
 ## coretest
 
@@ -113,3 +115,19 @@ The SH7091 in the Dreamcast, NAOMI and Atomiswave is an SH7750 with FSCA and FSR
 The AICA's is Sega's "AICA (FQ8005) Sound-block User's Manual" Ver. 1.00 (July 1997), an English
 transcription of which is on Sega Retro (segaretro.org, `AICA_E.pdf`): the register map, the timers,
 the interrupts, ARMRST, L and M (`docs/OPEN.md` 17 for where KallistiOS's drivers say otherwise).
+
+## gdromtest
+
+The GD-ROM drive against Sega's SPI specification, with a made-up GD-ROM: the ATA registers (the
+signature, nIEN, SET FEATURES, IDENTIFY, an aborted command), the packet flow (DRQ for the packet, busy,
+the data a block at a time with its interrupt, the final status), REQ_STAT, REQ_MODE and SET_MODE,
+REQ_ERROR's sense, GET_TOC of both areas and REQ_SES, CD_READ by PIO and by DMA with the data selects
+and the wrong-type and bad-address errors, CD_PLAY with GET_SCD's subchannel Q and play's end, CD_SEEK,
+and the timing `docs/OPEN.md` 21 chooses. It needs nothing outside the repository.
+
+## gdimagetest
+
+The disc image reader: it writes a GD-ROM as a `.gdi` (a track of whole sectors, an audio track whose
+file name has a space, a high-density track of 2048-byte sectors) and an `.m3u` in the folder it is
+given (ctest gives `gdimagetest-disc` in the build folder), and checks the table of contents and the
+sectors, with the headers made for the 2048-byte ones.

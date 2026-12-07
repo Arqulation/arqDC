@@ -13,12 +13,14 @@
 //   HOLLY_MAPLE_DMA(H)    the Maple DMA's transfers, the list at SB_MDSTAR; gives the CPU's clocks
 //                         they take
 //   HOLLY_RENDER(H)       STARTRENDER was written: hollyRender() with the machine's struct HollyCore
+//   HOLLY_GD_DMA(H)       the GD-DMA has started: the machine moves what the drive has read, with
+//                         hollyGdWants() and hollyGdMoved(), now and whenever the drive reads more
 // and calls hollyReset() at power-on, hollyEvents() when HOLLY_NOW() reaches H->nextEvent, and
 // hollySbRead/Write() and hollyPvrRead/Write() for the registers (32-bit accesses; the machine answers
 // for addresses these say they don't know).
 //
-// Register names are the manual's (SB_ for the system block). Not here yet: the other DMA engines, the
-// YUV converter, the light gun latch.
+// Register names are the manual's (SB_ for the system block). Not here yet: the G2 and PVR DMA engines,
+// the YUV converter, the light gun latch.
 
 #ifndef HOLLY_NEVER
 #define HOLLY_NEVER UINT64_MAX
@@ -251,6 +253,81 @@ static void hollyRenderEnd(struct Holly* H) {
 	hollyRaise(H, HOLLY_INT_RENDER_ISP);
 	hollyRaise(H, HOLLY_INT_RENDER_TSP);
 	hollyRaise(H, HOLLY_INT_RENDER_VIDEO);
+}
+
+// The GD-DMA (the manual's 2.6.3, and SB_GDAPRO's and SB_GDST's descriptions): SB_GDST started with
+// SB_GDEN set takes SB_GDSTAR, SB_GDLEN (0: 32 MB) and SB_GDDIR as they are then, and moves the drive's
+// data there as its reads bring it, a burst of 32 bytes at a time, a last burst's spare bytes zeros;
+// then SB_GDST is 0 again and the end's interrupt comes (SB_GDEN stays set). Into system memory it goes
+// only within SB_GDAPRO's range: started outside it, it doesn't start (an illegal address error), and
+// running out of it, it stops there (an overrun error); either clears SB_GDEN. Writing 0 to SB_GDEN
+// stops it, without the interrupt. From memory to the drive (SB_GDDIR 0) nothing is moved and it ends
+// at once (docs/OPEN.md 13).
+
+// Whether the GD-DMA may write at a physical address: system memory (area 3) within SB_GDAPRO's range
+// (its bits 14-8 the first MB, bits 6-0 the last, as address bits 26-20)
+static bool hollyGdAllowed(const struct Holly* H, uint32_t a) {
+	if (((a >> 26) & 7) != 3) {
+		return true;
+	}
+	uint32_t pro = HOLLY_SB(H, SB_GDAPRO), mb = (a >> 20) & 0x7F;
+	return mb >= ((pro >> 8) & 0x7F) && mb <= (pro & 0x7F);
+}
+
+static void hollyGdStop(struct Holly* H, unsigned error) {
+	HOLLY_SB(H, SB_GDST) = 0;
+	HOLLY_SB(H, SB_GDEN) = 0;
+	hollyRaise(H, error);
+}
+
+static void hollyGdStart(struct Holly* H) {
+	if (!(HOLLY_SB(H, SB_GDEN) & 1) || (HOLLY_SB(H, SB_GDST) & 1)) {
+		return;
+	}
+	uint32_t start = HOLLY_SB(H, SB_GDSTAR);
+	H->gdLength = HOLLY_SB(H, SB_GDLEN) ? HOLLY_SB(H, SB_GDLEN) : 0x02000000;
+	HOLLY_SB(H, SB_GDSTARD) = start;
+	HOLLY_SB(H, SB_GDLEND) = 0;
+	if (!hollyGdAllowed(H, start)) {
+		hollyGdStop(H, HOLLY_INT_GD_DMA_ILLEGAL);
+		return;
+	}
+	HOLLY_SB(H, SB_GDST) = 1;
+	if (!(HOLLY_SB(H, SB_GDDIR) & 1)) {
+		HOLLY_SB(H, SB_GDST) = 0;
+		hollyRaise(H, HOLLY_INT_GD_DMA);
+		return;
+	}
+	HOLLY_GD_DMA(H);
+}
+
+// How many more bytes the GD-DMA takes now (0 when it isn't under way), and where they go
+static uint32_t hollyGdWants(const struct Holly* H, uint32_t* address) {
+	*address = HOLLY_SB(H, SB_GDSTARD);
+	return HOLLY_SB(H, SB_GDST) & 1 ? H->gdLength - HOLLY_SB(H, SB_GDLEND) : 0;
+}
+
+// The machine has moved n bytes to the address hollyGdWants() gave: false when the next would go out
+// of SB_GDAPRO's range (it has stopped with its overrun error). At its length's end it pads its last
+// burst (the machine writes padding zeros from the address it gives) and ends.
+static bool hollyGdMoved(struct Holly* H, uint32_t n, uint32_t* padFrom, uint32_t* padding) {
+	uint32_t a = HOLLY_SB(H, SB_GDSTARD) + n;
+	HOLLY_SB(H, SB_GDSTARD) = a;
+	HOLLY_SB(H, SB_GDLEND) += n;
+	*padding = 0;
+	if (HOLLY_SB(H, SB_GDLEND) >= H->gdLength) {
+		*padFrom = a;
+		*padding = (32 - (a & 31)) & 31;
+		HOLLY_SB(H, SB_GDSTARD) = a + *padding;
+		HOLLY_SB(H, SB_GDST) = 0;
+		hollyRaise(H, HOLLY_INT_GD_DMA);
+		return true;
+	}
+	if (!hollyGdAllowed(H, a)) {
+		hollyGdStop(H, HOLLY_INT_GD_DMA_OVERRUN);
+		return false;
+	}
+	return true;
 }
 
 static void hollyEvents(struct Holly* H) {
@@ -497,6 +574,25 @@ static bool hollySbWrite(struct Holly* H, uint32_t r, uint32_t v) {
 			hollyMapleStart(H);
 		}
 		return true;
+	case SB_GDST:
+		// a start, when SB_GDEN allows it; a 0 is ignored
+		if (v & 1) {
+			hollyGdStart(H);
+		}
+		return true;
+	case SB_GDEN:
+		// 0 stops a GD-DMA under way
+		H->sb[r >> 2] = v & 1;
+		if (!(v & 1)) {
+			HOLLY_SB(H, SB_GDST) = 0;
+		}
+		return true;
+	case SB_GDAPRO:
+		// the range changes only with the key H'8843 in the upper 16 bits
+		if ((v >> 16) == 0x8843) {
+			H->sb[r >> 2] = v & 0x7F7F;
+		}
+		return true;
 	case SB_SDSTAW:
 	case SB_SDBAAW: H->sb[r >> 2] = (v & bits) | 0x08000000; return true;
 	case SB_TFREM:
@@ -515,10 +611,9 @@ static bool hollySbWrite(struct Holly* H, uint32_t r, uint32_t v) {
 	case SB_PDSTARD:
 	case SB_PDLEND: return true;  // read only
 	case SB_MDAPRO:
-	case SB_GDAPRO:
 	case SB_G2APRO:
 	case SB_PDAPRO:
-		// the DMA protection registers: written with a key in the upper 16 bits (Maple's H'6155,
+		// the other DMA protection registers: written with a key in the upper 16 bits (Maple's H'6155,
 		// G2's H'4659, per KallistiOS); the range they set isn't checked yet
 		H->sb[r >> 2] = v & 0xFFFF;
 		return true;

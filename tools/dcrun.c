@@ -2,19 +2,24 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
-// dcrun --bios folder [--frames n] [--trace n] [--shot file.ppm]
+// dcrun --bios folder [--disc image] [--frames n] [--trace n] [--shot file.ppm] [--packets]
+//       [--press button@frame ...] [--clock now|seconds]
 // Runs the Dreamcast headless from its boot ROM (dc_boot.bin, and dc_flash.bin if it is there, in the
-// folder given) and says where the CPU got to: its registers, and the addresses it read or wrote that
-// no part of the machine answers yet. With --trace, the first n instructions as they run; with --shot,
-// the framebuffer at the end, as a PPM picture.
-//
-// Discs aren't read yet, so it takes no game: the BIOS runs alone.
+// folder given), with a disc in the drive if one is given (src/disc/gdimage.h's kinds), and says where
+// the CPU got to: its registers, and the addresses it read or wrote that no part of the machine
+// answers yet. With --trace, the first n instructions as they run; with --shot, the framebuffer at the
+// end, as a PPM picture; with --packets, each packet command the drive takes, as it takes it. --press
+// holds a button of the controller on port 0 (a, b, x, y, start, up, down, left, right) for 6 fields
+// from the field given. --clock sets the AICA's clock: to the host's local time, or to seconds since
+// 1950 (otherwise it starts at 1 January 2000).
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "dc.h"
+#include "disc/gdimage.h"
 
 static uint8_t* readFile(const char* folder, const char* name, size_t* size) {
 	char path[4096];
@@ -37,15 +42,79 @@ static uint8_t* readFile(const char* folder, const char* name, size_t* size) {
 	return data;
 }
 
+// The presses asked for: a button held for 6 fields from a field
+enum { PRESSES_MAX = 64, PRESS_FIELDS = 6 };
+static struct {
+	uint16_t button;
+	long field;
+} presses[PRESSES_MAX];
+static unsigned pressCount;
+
+static bool addPress(const char* arg) {
+	static const struct {
+		const char* name;
+		uint16_t button;
+	} names[] = { { "a", MAPLE_A }, { "b", MAPLE_B }, { "x", MAPLE_X }, { "y", MAPLE_Y }, { "start", MAPLE_START },
+	              { "up", MAPLE_UP }, { "down", MAPLE_DOWN }, { "left", MAPLE_LEFT }, { "right", MAPLE_RIGHT } };
+	const char* at = strchr(arg, '@');
+	if (!at || pressCount == PRESSES_MAX) {
+		return false;
+	}
+	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+		if (strlen(names[i].name) == (size_t) (at - arg) && !strncmp(arg, names[i].name, (size_t) (at - arg))) {
+			presses[pressCount].button = names[i].button;
+			presses[pressCount++].field = strtol(at + 1, NULL, 0);
+			return true;
+		}
+	}
+	return false;
+}
+
+static uint16_t buttonsAt(long field) {
+	uint16_t buttons = 0;
+	for (unsigned i = 0; i < pressCount; ++i) {
+		if (field >= presses[i].field && field < presses[i].field + PRESS_FIELDS) {
+			buttons |= presses[i].button;
+		}
+	}
+	return buttons;
+}
+
+static bool readSector(void* image, uint32_t fad, uint8_t* sector) {
+	return gdImageRead(image, fad, sector);
+}
+
+static void showPacket(const struct DC* dc, const uint8_t* packet) {
+	printf("frame %llu: packet", (unsigned long long) dc->frames);
+	for (unsigned i = 0; i < 12; ++i) {
+		printf(" %02X", packet[i]);
+	}
+	printf("%s (unit %u, head at FAD %u)\n", dc->gdrom.features & 1 ? " by DMA" : "", (unsigned) dc->gdrom.unit, (unsigned) dc->gdrom.head);
+}
+
 int main(int argc, char** argv) {
 	const char* bios = NULL;
 	const char* shot = NULL;
+	const char* discPath = NULL;
+	bool packets = false;
+	const char* clock = NULL;
 	long frames = 60, trace = 0;
 	for (int i = 1; i < argc; ++i) {
 		if (!strcmp(argv[i], "--bios") && i + 1 < argc) {
 			bios = argv[++i];
 		} else if (!strcmp(argv[i], "--frames") && i + 1 < argc) {
 			frames = strtol(argv[++i], NULL, 0);
+		} else if (!strcmp(argv[i], "--disc") && i + 1 < argc) {
+			discPath = argv[++i];
+		} else if (!strcmp(argv[i], "--press") && i + 1 < argc) {
+			if (!addPress(argv[++i])) {
+				bios = NULL;
+				break;
+			}
+		} else if (!strcmp(argv[i], "--clock") && i + 1 < argc) {
+			clock = argv[++i];
+		} else if (!strcmp(argv[i], "--packets")) {
+			packets = true;
 		} else if (!strcmp(argv[i], "--shot") && i + 1 < argc) {
 			shot = argv[++i];
 		} else if (!strcmp(argv[i], "--trace") && i + 1 < argc) {
@@ -56,7 +125,7 @@ int main(int argc, char** argv) {
 		}
 	}
 	if (!bios) {
-		fprintf(stderr, "usage: dcrun --bios folder [--frames n] [--trace n] [--shot file.ppm]\n");
+		fprintf(stderr, "usage: dcrun --bios folder [--disc image] [--frames n] [--trace n] [--shot file.ppm] [--packets] [--press button@frame ...] [--clock now|seconds]\n");
 		return 2;
 	}
 	struct DC* dc = dcCreate();
@@ -76,7 +145,21 @@ int main(int argc, char** argv) {
 		fprintf(stderr, "dcrun: %s/dc_flash.bin isn't 128 KB; left out\n", bios);
 	}
 	free(data);
+	struct GdImage* disc = NULL;
+	if (discPath) {
+		char error[512];
+		disc = gdImageOpen(discPath, error, sizeof(error));
+		if (!disc) {
+			fprintf(stderr, "dcrun: %s\n", error);
+			return 1;
+		}
+		dcInsertDisc(dc, gdImageToc(disc), readSector, disc);
+	}
 	dcReset(dc);
+	if (clock) {
+		dcSetClock(dc, strcmp(clock, "now") ? (uint32_t) strtoul(clock, NULL, 0) : dcLocalTime(time(NULL)));
+	}
+	dc->packetTrace = packets ? showPacket : NULL;
 
 	for (long i = 0; i < trace; ++i) {
 		uint32_t pc = dc->cpu.regs.pc;
@@ -85,6 +168,9 @@ int main(int argc, char** argv) {
 		dcStep(dc);
 	}
 	for (long f = 0; f < frames; ++f) {
+		if (pressCount) {
+			dcSetController(dc, 0, buttonsAt(f), 0, 0, 128, 128);
+		}
 		dcRunFrame(dc);
 	}
 
@@ -103,6 +189,18 @@ int main(int argc, char** argv) {
 		printf("the AICA's ARM: PC %08X CPSR %08X LR %08X SP %08X, interrupt level %u; %u accesses to nothing (the last %08X)\n",
 			(unsigned) (A->arm.r[15] - 4), (unsigned) A->arm.cpsr, (unsigned) A->arm.r[14], (unsigned) A->arm.r[13], (unsigned) A->level,
 			(unsigned) A->armStrays, (unsigned) A->armStrayAddress);
+	}
+	if (discPath) {
+		const struct GDROM* G = &dc->gdrom;
+		// Holly's GD-DMA registers, by their offsets from H'005F6800
+		#define SB(offset) ((unsigned) dc->holly.sb[(offset) >> 2])
+		printf("the drive: status %02X, phase %u, unit %u, head at FAD %u; %u sectors left to read, %u bytes waiting; sense %X/%02X\n",
+			(unsigned) G->status, (unsigned) G->phase, (unsigned) G->unit, (unsigned) G->head, (unsigned) G->readLeft,
+			(unsigned) (G->bufferEnd - G->bufferStart), (unsigned) G->senseKey, (unsigned) G->senseCode);
+		printf("the GD-DMA: GDST %X GDEN %X GDDIR %X, to %08X for %u (moved %u, now at %08X), GDAPRO %04X\n",
+			SB(0xC18), SB(0xC14), SB(0xC0C),
+			SB(0xC04), SB(0xC08), SB(0xCF8),
+			SB(0xCF4), SB(0xCB8));
 	}
 	if (dc->serialLength) {
 		printf("serial port (the last %u bytes):\n%.*s\n", (unsigned) dc->serialLength, (int) dc->serialLength, dc->serial);
@@ -151,5 +249,6 @@ int main(int argc, char** argv) {
 		}
 	}
 	dcDestroy(dc);
+	gdImageClose(disc);
 	return 0;
 }

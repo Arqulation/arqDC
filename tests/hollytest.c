@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 // hollytest: Holly's interrupt controller, the SPG's timing and the registers' bits, against what
-// KallistiOS's drivers expect of them (src/holly/holly.h says where those come from).
+// KallistiOS's drivers expect of them (src/holly/holly.h says where those come from); the GD-DMA's
+// registers against the system architecture manual.
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,6 +23,8 @@ static unsigned mapleDmas;
 #define HOLLY_MAPLE_DMA(H) (++mapleDmas, 5000u)
 static struct HollyCore core;
 #define HOLLY_RENDER(H) hollyRender(H, &core)
+static unsigned gdDmas;
+#define HOLLY_GD_DMA(H) (++gdDmas)
 #include "holly/holly.inc"
 
 static int checks, failures;
@@ -351,6 +354,89 @@ static void testDma(struct Holly* H) {
 	CHECK("render: the video's, the ISP's and the TSP's ends", sbRead(H, SB_ISTNRM) & 7, 7);
 }
 
+// The GD-DMA: SB_GDAPRO's key and range, a start, the machine moving the data in parts, the last
+// burst's padding and the end's interrupt, the errors, and a transfer the other way.
+static void testGdDma(struct Holly* H) {
+	now = 0;
+	hollyReset(H);
+	gdDmas = 0;
+	CHECK("GDAPRO: no range at power-on (write only: as kept)", HOLLY_SB(H, SB_GDAPRO), 0x7F00);
+	hollySbWrite(H, SB_GDAPRO, 0x0000407F);
+	CHECK("GDAPRO: not without its key", HOLLY_SB(H, SB_GDAPRO), 0x7F00);
+	hollySbWrite(H, SB_GDAPRO, 0x8843407F);
+	CHECK("GDAPRO: with its key", HOLLY_SB(H, SB_GDAPRO), 0x407F);
+	CHECK("GDAPRO: reads 0", sbRead(H, SB_GDAPRO), 0);
+
+	hollySbWrite(H, SB_GDSTAR, 0x0C008000);
+	hollySbWrite(H, SB_GDLEN, 100);
+	hollySbWrite(H, SB_GDDIR, 1);
+	hollySbWrite(H, SB_GDST, 1);
+	CHECK("not started without GDEN", sbRead(H, SB_GDST) | gdDmas, 0);
+	hollySbWrite(H, SB_GDEN, 1);
+	hollySbWrite(H, SB_GDST, 1);
+	CHECK("started", sbRead(H, SB_GDST), 1);
+	CHECK("the machine told", gdDmas, 1);
+	uint32_t a, padFrom = 0, padding = 99;
+	CHECK("wants all of it", hollyGdWants(H, &a), 100);
+	CHECK("at the start", a, 0x0C008000);
+	CHECK("a part moved", hollyGdMoved(H, 60, &padFrom, &padding), 1);
+	CHECK("no padding yet", padding, 0);
+	CHECK("GDLEND counts up", sbRead(H, SB_GDLEND), 60);
+	CHECK("GDSTARD moves on", sbRead(H, SB_GDSTARD), 0x0C00803C);
+	CHECK("the rest wanted", hollyGdWants(H, &a), 40);
+	CHECK("not ended", sbRead(H, SB_ISTNRM) & (1u << 14), 0);
+	hollyGdMoved(H, 40, &padFrom, &padding);
+	CHECK("the last burst padded from its end", padFrom, 0x0C008064);
+	CHECK("to 32 bytes", padding, 28);
+	CHECK("GDSTARD after the burst", sbRead(H, SB_GDSTARD), 0x0C008080);
+	CHECK("ended", sbRead(H, SB_GDST), 0);
+	CHECK("the end's interrupt", sbRead(H, SB_ISTNRM) & (1u << 14), 1u << 14);
+	CHECK("GDEN stays", sbRead(H, SB_GDEN), 1);
+	CHECK("nothing more wanted", hollyGdWants(H, &a), 0);
+
+	// a start below the range: the illegal-address error, GDEN cleared
+	hollySbWrite(H, SB_ISTNRM, 0xFFFFFFFF);
+	hollySbWrite(H, SB_GDAPRO, 0x8843507F);
+	hollySbWrite(H, SB_GDSTAR, 0x0C000000);
+	hollySbWrite(H, SB_GDST, 1);
+	CHECK("illegal: not started", sbRead(H, SB_GDST), 0);
+	CHECK("illegal: SB_ISTERR bit 12", sbRead(H, SB_ISTERR) & (3u << 12), 1u << 12);
+	CHECK("illegal: GDEN cleared", sbRead(H, SB_GDEN), 0);
+	hollySbWrite(H, SB_ISTERR, 0xFFFFFFFF);
+
+	// running out of the range: the overrun error
+	hollySbWrite(H, SB_GDAPRO, 0x88434040);
+	hollySbWrite(H, SB_GDEN, 1);
+	hollySbWrite(H, SB_GDSTAR, 0x0C0FFFE0);
+	hollySbWrite(H, SB_GDLEN, 64);
+	hollySbWrite(H, SB_GDST, 1);
+	CHECK("overrun: started", sbRead(H, SB_GDST), 1);
+	CHECK("overrun: stops", hollyGdMoved(H, 32, &padFrom, &padding), 0);
+	CHECK("overrun: SB_ISTERR bit 13", sbRead(H, SB_ISTERR) & (3u << 12), 1u << 13);
+	CHECK("overrun: GDST and GDEN cleared", sbRead(H, SB_GDST) | sbRead(H, SB_GDEN), 0);
+	hollySbWrite(H, SB_ISTERR, 0xFFFFFFFF);
+
+	// SB_GDLEN 0 is 32 MB; GDEN cleared stops it
+	hollySbWrite(H, SB_GDAPRO, 0x8843407F);
+	hollySbWrite(H, SB_GDEN, 1);
+	hollySbWrite(H, SB_GDSTAR, 0x0C010000);
+	hollySbWrite(H, SB_GDLEN, 0);
+	hollySbWrite(H, SB_GDST, 1);
+	CHECK("GDLEN 0: 32 MB", hollyGdWants(H, &a), 0x02000000);
+	hollySbWrite(H, SB_GDEN, 0);
+	CHECK("GDEN cleared: stopped", sbRead(H, SB_GDST), 0);
+
+	// to the drive (GDDIR 0): the drive takes no data from it, so it ends at once
+	gdDmas = 0;
+	hollySbWrite(H, SB_GDEN, 1);
+	hollySbWrite(H, SB_GDDIR, 0);
+	hollySbWrite(H, SB_GDLEN, 32);
+	hollySbWrite(H, SB_GDST, 1);
+	CHECK("to the drive: ended", sbRead(H, SB_GDST), 0);
+	CHECK("to the drive: its interrupt", sbRead(H, SB_ISTNRM) & (1u << 14), 1u << 14);
+	CHECK("to the drive: nothing for the machine", gdDmas, 0);
+}
+
 int main(void) {
 	struct Holly* H = calloc(1, sizeof(*H));
 	if (!H) {
@@ -361,6 +447,7 @@ int main(void) {
 	testSpg(H);
 	testTa(H);
 	testDma(H);
+	testGdDma(H);
 	printf("hollytest: %d checks, %d failed\n", checks, failures);
 	free(H);
 	return failures != 0;

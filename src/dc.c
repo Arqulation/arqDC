@@ -2,11 +2,15 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
+#define _POSIX_C_SOURCE 200809L  // localtime_r
+
 #include "dc.h"
 
+#include <math.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #if !defined(__BYTE_ORDER__) || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "arqDC keeps the Dreamcast's memory as it is, little-endian: it builds for little-endian hosts"
@@ -39,10 +43,11 @@ static void dcUnmapped(struct DC* dc, uint32_t a, unsigned size, bool write) {
 static inline void sh4SetIrl(struct SH4* S, unsigned level);
 static inline void sh4StopBy(struct SH4* S, uint64_t clock);
 
-// The latest the CPU runs before the machine has something to do: Holly's next event or the AICA's, or
-// the end of the frame.
+// The latest the CPU runs before the machine has something to do: Holly's next event, the AICA's or the
+// drive's, or the end of the frame.
 static void dcSchedule(struct DC* dc) {
 	uint64_t next = dc->holly.nextEvent < dc->aica.nextEvent ? dc->holly.nextEvent : dc->aica.nextEvent;
+	next = dc->gdrom.nextEvent < next ? dc->gdrom.nextEvent : next;
 	dc->nextEvent = next;
 	sh4StopBy(&dc->cpu, next < dc->limit ? next : dc->limit);
 }
@@ -56,13 +61,24 @@ static void dcCh2Dma(struct DC* dc);
 #define HOLLY_MAPLE_DMA(H) dcMapleDma(DC_OF_HOLLY(H))
 static uint64_t dcMapleDma(struct DC* dc);
 #define HOLLY_RENDER(H) hollyRender(H, &DC_OF_HOLLY(H)->core)
+#define HOLLY_GD_DMA(H) dcGdDma(DC_OF_HOLLY(H))
+static void dcGdDma(struct DC* dc);
 #include "holly/holly.inc"
 #define AICA_NOW(A) (DC_OF_AICA(A)->cpu.cycles)
 #define AICA_HZ DC_CPU_HZ
 #define AICA_SCHEDULE(A) dcSchedule(DC_OF_AICA(A))
 #define AICA_MAIN_INT(A, on) hollyExternal(&DC_OF_AICA(A)->holly, HOLLY_INT_AICA, on)
 #include "aica/aica.inc"
+#define GDROM_NOW(G) (DC_OF_GDROM(G)->cpu.cycles)
+#define GDROM_HZ DC_CPU_HZ
+#define GDROM_SCHEDULE(G) dcSchedule(DC_OF_GDROM(G))
 #define GDROM_INTRQ(G, asserted) hollyExternal(&DC_OF_GDROM(G)->holly, HOLLY_INT_GDROM, asserted)
+#define GDROM_READ(G, fad, sector) dcDiscRead(DC_OF_GDROM(G), fad, sector)
+#define GDROM_DMA(G) dcGdDma(DC_OF_GDROM(G))
+#define GDROM_PACKET(G) (DC_OF_GDROM(G)->packetTrace ? DC_OF_GDROM(G)->packetTrace(DC_OF_GDROM(G), (G)->packet) : (void) 0)
+static inline bool dcDiscRead(struct DC* dc, uint32_t fad, uint8_t* sector) {
+	return dc->discRead && dc->discRead(dc->discUser, fad, sector);
+}
 #include "gdrom/gdrom.inc"
 
 // Where a physical address (29 bits) lands in the machine's memory, or NULL for a register or what
@@ -252,6 +268,46 @@ static void dcCh2Dma(struct DC* dc) {
 	S->chcr[2] |= 2;
 }
 
+// The GD-DMA's data written from a physical address on, a word at a time (a byte at a time for a part
+// word at the end)
+static void dcGdWrite(struct DC* dc, uint32_t a, const uint8_t* data, uint32_t n) {
+	uint32_t i = 0;
+	for (; i + 4 <= n; i += 4) {
+		uint32_t v;
+		memcpy(&v, data + i, 4);
+		dcWrite(dc, (a + i) & 0x1FFFFFFF, 4, v);
+	}
+	for (; i < n; ++i) {
+		dcWrite(dc, (a + i) & 0x1FFFFFFF, 1, data[i]);
+	}
+}
+
+// The GD-DMA moves what the drive has read, in parts that don't cross a megabyte (SB_GDAPRO's range is
+// checked at each), until it has its length or the drive has no more yet.
+static void dcGdDma(struct DC* dc) {
+	struct Holly* H = &dc->holly;
+	uint32_t a, want;
+	while ((want = hollyGdWants(H, &a))) {
+		uint8_t data[2352];
+		uint32_t room = 0x100000 - (a & 0xFFFFF);
+		want = want < room ? want : room;
+		uint32_t n = gdromDmaTake(&dc->gdrom, data, want < sizeof(data) ? want : (uint32_t) sizeof(data));
+		if (!n) {
+			return;
+		}
+		dcGdWrite(dc, a, data, n);
+		uint32_t padFrom, padding;
+		bool going = hollyGdMoved(H, n, &padFrom, &padding);
+		if (padding) {
+			static const uint8_t zeros[32];
+			dcGdWrite(dc, padFrom, zeros, padding);
+		}
+		if (!going) {
+			return;
+		}
+	}
+}
+
 // A store queue's 32 bytes: to the tile accelerator's area together, elsewhere a word at a time.
 static void dcSqBurst(struct DC* dc, uint32_t a, const uint32_t* data) {
 	if ((a >> 26) == 4) {
@@ -336,6 +392,43 @@ void dcReset(struct DC* dc) {
 	dcResetParts(dc);
 }
 
+void dcInsertDisc(struct DC* dc, const struct GDROMToc* toc, bool (*read)(void* user, uint32_t fad, uint8_t* sector), void* user) {
+	dc->discRead = read;
+	dc->discUser = user;
+	gdromInsert(&dc->gdrom, toc);
+}
+
+void dcEjectDisc(struct DC* dc) {
+	dc->discRead = NULL;
+	dc->discUser = NULL;
+	gdromEject(&dc->gdrom);
+}
+
+void dcOpenLid(struct DC* dc) {
+	dc->discRead = NULL;
+	dc->discUser = NULL;
+	gdromOpenLid(&dc->gdrom);
+}
+
+uint32_t dcLocalTime(int64_t unixTime) {
+	time_t t = (time_t) unixTime;
+	struct tm local;
+#ifdef _WIN32
+	localtime_s(&local, &t);
+#else
+	localtime_r(&t, &local);
+#endif
+	// the local time's fields as if they were UTC's: days from 1970 by the civil calendar
+	int64_t y = local.tm_year + 1900, m = local.tm_mon + 1;
+	y -= m <= 2;
+	int64_t era = (y >= 0 ? y : y - 399) / 400, yoe = y - era * 400;
+	int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + local.tm_mday - 1;
+	int64_t days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+	int64_t seconds = days * 86400 + local.tm_hour * 3600 + local.tm_min * 60 + local.tm_sec;
+	// 1950 to 1970: 20 years, 5 of them leap years
+	return (uint32_t) (seconds + (int64_t) (20 * 365 + 5) * 86400);
+}
+
 void dcSetClock(struct DC* dc, uint32_t seconds) {
 	dc->aica.rtc = seconds;
 	dc->aica.rtcSince = dc->cpu.cycles;
@@ -367,6 +460,9 @@ static inline void dcRun(struct DC* dc) {
 		}
 		if (dc->cpu.cycles >= dc->aica.nextEvent) {
 			aicaEvents(&dc->aica);
+		}
+		if (dc->cpu.cycles >= dc->gdrom.nextEvent) {
+			gdromEvents(&dc->gdrom);
 		}
 	}
 	if (dc->resetPending) {

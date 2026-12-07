@@ -451,6 +451,38 @@ static void testP4(void) {
 	CHECK("no exception", exceptions, 0);
 }
 
+// The operand cache's RAM (the hardware manual's 4.3.6): with CCR.ORA set, H'7C000000-H'7FFFFFFF is
+// 8 KB on the chip, RAM areas 1 and 2 by address bit 13 (bit 25 with CCR.OIX), each repeated.
+static void testOcRam(void) {
+	fresh();
+	cpu.regs.r[1] = 0xFF00001C;  // CCR
+	cpu.regs.r[0] = 0x21;        // OCE, ORA
+	one(0x2102);                 // MOV.L R0,@R1
+	cpu.regs.r[1] = 0x7C001800;  // area 1, H'800 in
+	cpu.regs.r[0] = 0x12345678;
+	one(0x2102);
+	one(0x6212);  // MOV.L @R1,R2
+	CHECK("read back", cpu.regs.r[2], 0x12345678);
+	CHECK("not on the bus", rd(0x1800, 4), 0);
+	CHECK("area 1 again 4 KB below", sh4Rd32(&cpu, 0x7C000800), 0x12345678);
+	CHECK("and 16 KB on", sh4Rd32(&cpu, 0x7C005800), 0x12345678);
+	CHECK("area 2 is another", sh4Rd32(&cpu, 0x7C002800), 0);
+	sh4Wr8(&cpu, 0x7C003001, 0xAB);
+	sh4Wr16(&cpu, 0x7C003002, 0xCDEF);
+	CHECK("bytes and words", sh4Rd32(&cpu, 0x7C002000), 0xCDEFAB00);
+	sh4Wr64(&cpu, 0x7C001008, 0x0123456789ABCDEFull);
+	CHECK("quadwords", sh4Rd64(&cpu, 0x7C000008), 0x0123456789ABCDEFull);
+	cpu.ccr = 0xA1;  // OIX too: the area by bit 25
+	CHECK("index mode: bit 13 no longer chooses", sh4Rd32(&cpu, 0x7C002800), 0x12345678);
+	CHECK("index mode: bit 25 does", sh4Rd32(&cpu, 0x7E000000), 0xCDEFAB00);
+	cpu.ccr = 0x01;  // ORA clear: P0, out to the bus
+	sh4Wr32(&cpu, 0x7C001800, 0x55AA55AA);
+	CHECK("without ORA: the bus", rd(0x1800, 4), 0x55AA55AA);
+	cpu.ccr = 0x21;
+	CHECK("the RAM kept", sh4Rd32(&cpu, 0x7C001800), 0x12345678);
+	CHECK("no exception", exceptions, 0);
+}
+
 // ---- The on-chip modules (the hardware manual's sections, appendix A for the reset values)
 
 static void testModules(void) {
@@ -939,6 +971,7 @@ int main(void) {
 	testExceptions();
 	testRteSleep();
 	testP4();
+	testOcRam();
 	testModules();
 	testRounding();
 	testFpuExceptions();

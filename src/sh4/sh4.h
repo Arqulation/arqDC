@@ -98,6 +98,9 @@ struct SH4 {
 	uint32_t pteh, ptel, ptea, ttb, mmucr, ccr, qacr[2];
 	// The store queues (SQ0 and SQ1, 8 longwords each), written at 0xE0000000-0xE3FFFFFF and sent out by PREF.
 	uint32_t sq[2][8];
+	// The half of the operand cache that is RAM when CCR.ORA is set (the hardware manual's 4.3.6): RAM
+	// areas 1 and 2, 4 KB each, at H'7C000000-H'7FFFFFFF
+	uint8_t ocram[8192];
 	uint64_t cycles;  // clocks of the CPU core (Iφ) spent so far
 	uint32_t at;      // where an exception taken now returns to: the instruction, or for its delay slot the branch
 	bool sleeping;    // SLEEP ran; an interrupt wakes it

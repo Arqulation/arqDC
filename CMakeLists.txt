@@ -27,9 +27,18 @@ target_include_directories(arq_dc PUBLIC src)
 target_link_libraries(arq_dc PUBLIC m arqulators-arm)
 target_compile_options(arq_dc PRIVATE -O3)
 
-# dcrun, the headless runner
+# Disc images (src/disc): GD-ROM and CD images, with Arqulators' disc library (CHDs with libchdr, zips
+# read in place, CD images)
+add_library(arq_dc_disc STATIC src/disc/gdimage.c)
+target_include_directories(arq_dc_disc PUBLIC src)
+target_link_libraries(arq_dc_disc PUBLIC arqulators-disc)
+target_compile_options(arq_dc_disc PRIVATE -O2)
+
+# dcrun, the headless runner, and gdinfo, which shows what the drive reads from an image
 add_executable(dcrun tools/dcrun.c)
-target_link_libraries(dcrun arq_dc)
+target_link_libraries(dcrun arq_dc arq_dc_disc)
+add_executable(gdinfo tools/gdinfo.c)
+target_link_libraries(gdinfo arq_dc_disc)
 
 # The SH-4 alone: sh4test, from the manuals, and sh4sst, against the SingleStepTests set (tests/README.md
 # says where it comes from). ctest runs sh4test, and sh4sst too when ARQ_DC_SST is the set's folder.
@@ -58,12 +67,22 @@ target_compile_options(aicatest PRIVATE -Wno-unused-function)
 add_executable(mapletest tests/mapletest.c)
 target_include_directories(mapletest PRIVATE src)
 target_compile_options(mapletest PRIVATE -Wno-unused-function)
+# gdromtest: the GD-ROM drive's registers and packet commands, with a made-up disc
+add_executable(gdromtest tests/gdromtest.c)
+target_include_directories(gdromtest PRIVATE src)
+target_link_libraries(gdromtest m)
+target_compile_options(gdromtest PRIVATE -Wno-unused-function)
+# gdimagetest: the disc image reader, with a .gdi it writes in the build folder
+add_executable(gdimagetest tests/gdimagetest.c)
+target_link_libraries(gdimagetest arq_dc_disc)
 enable_testing()
 add_test(NAME sh4test COMMAND sh4test)
 add_test(NAME hollytest COMMAND hollytest)
 add_test(NAME coretest COMMAND coretest)
 add_test(NAME aicatest COMMAND aicatest)
 add_test(NAME mapletest COMMAND mapletest)
+add_test(NAME gdromtest COMMAND gdromtest)
+add_test(NAME gdimagetest COMMAND gdimagetest ${CMAKE_CURRENT_BINARY_DIR}/gdimagetest-disc)
 set(ARQ_DC_SST "" CACHE PATH "The SingleStepTests SH-4 set's folder, for ctest")
 if(ARQ_DC_SST)
 	add_test(NAME sh4sst COMMAND sh4sst -q ${ARQ_DC_SST})
@@ -78,6 +97,6 @@ endif()
 
 # The libretro core, with Arqulators' libretro pieces
 add_library(arq_dc_libretro SHARED libretro/libretro.c)
-target_link_libraries(arq_dc_libretro arq_dc arqulators-libretro)
+target_link_libraries(arq_dc_libretro arq_dc arq_dc_disc arqulators-libretro)
 set_target_properties(arq_dc_libretro PROPERTIES PREFIX "" C_VISIBILITY_PRESET hidden)
 target_link_options(arq_dc_libretro PRIVATE -Wl,--version-script=${ARQULATORS_LINK_SCRIPT} -Wl,--no-undefined)

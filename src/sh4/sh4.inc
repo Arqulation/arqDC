@@ -300,23 +300,64 @@ static void sh4P4Write(struct SH4* S, uint32_t a, unsigned size, uint32_t v) {
 	}
 }
 
+// The operand cache's RAM (CCR.ORA set): H'7C000000-H'7FFFFFFF, RAM area 1 or 2 by address bit 13 (bit
+// 25 in OC index mode, CCR.OIX), the 4 KB of each repeated through the range (the hardware manual's
+// 4.3.6). Without ORA these addresses are P0's and go out to area 7.
+enum { SH4_CCR_ORA = 0x20, SH4_CCR_OIX = 0x80 };
+static inline bool sh4OcRam(const struct SH4* S, uint32_t a) {
+	return (a >> 26) == 0x1F && (S->ccr & SH4_CCR_ORA);
+}
+
+static inline uint8_t* sh4OcRamAt(struct SH4* S, uint32_t a) {
+	uint32_t area = (S->ccr & SH4_CCR_OIX ? a >> 25 : a >> 13) & 1;
+	return S->ocram + (area << 12 | (a & 0xFFF));
+}
+
+static inline uint32_t sh4OcRamRead(struct SH4* S, uint32_t a, unsigned size) {
+	const uint8_t* p = sh4OcRamAt(S, a);
+	switch (size) {
+	case 1: return p[0];
+	case 2: return (uint32_t) (p[0] | p[1] << 8);
+	}
+	return (uint32_t) p[0] | (uint32_t) p[1] << 8 | (uint32_t) p[2] << 16 | (uint32_t) p[3] << 24;
+}
+
+static inline void sh4OcRamWrite(struct SH4* S, uint32_t a, unsigned size, uint32_t v) {
+	uint8_t* p = sh4OcRamAt(S, a);
+	for (unsigned i = 0; i < size; ++i) {
+		p[i] = (uint8_t) (v >> 8 * i);
+	}
+}
+
 // Areas 0-7 by their 29-bit physical address. The MMU (MMUCR.AT) isn't translated yet: addresses go
 // through as if it were off.
 static inline uint32_t sh4Rd8(struct SH4* S, uint32_t a) {
-	return a >= 0xE0000000 ? (uint8_t) sh4P4Read(S, a, 1) : (uint32_t) SH4_READ8(S, a & 0x1FFFFFFF);
+	if (a >= 0xE0000000) {
+		return (uint8_t) sh4P4Read(S, a, 1);
+	}
+	return sh4OcRam(S, a) ? sh4OcRamRead(S, a, 1) : (uint32_t) SH4_READ8(S, a & 0x1FFFFFFF);
 }
 
 static inline uint32_t sh4Rd16(struct SH4* S, uint32_t a) {
-	return a >= 0xE0000000 ? (uint16_t) sh4P4Read(S, a, 2) : (uint32_t) SH4_READ16(S, a & 0x1FFFFFFF);
+	if (a >= 0xE0000000) {
+		return (uint16_t) sh4P4Read(S, a, 2);
+	}
+	return sh4OcRam(S, a) ? sh4OcRamRead(S, a, 2) : (uint32_t) SH4_READ16(S, a & 0x1FFFFFFF);
 }
 
 static inline uint32_t sh4Rd32(struct SH4* S, uint32_t a) {
-	return a >= 0xE0000000 ? sh4P4Read(S, a, 4) : (uint32_t) SH4_READ32(S, a & 0x1FFFFFFF);
+	if (a >= 0xE0000000) {
+		return sh4P4Read(S, a, 4);
+	}
+	return sh4OcRam(S, a) ? sh4OcRamRead(S, a, 4) : (uint32_t) SH4_READ32(S, a & 0x1FFFFFFF);
 }
 
 static inline uint64_t sh4Rd64(struct SH4* S, uint32_t a) {
 	if (a >= 0xE0000000) {
 		return sh4P4Read(S, a, 4) | (uint64_t) sh4P4Read(S, a + 4, 4) << 32;
+	}
+	if (sh4OcRam(S, a)) {
+		return sh4OcRamRead(S, a, 4) | (uint64_t) sh4OcRamRead(S, a + 4, 4) << 32;
 	}
 	return SH4_READ64(S, a & 0x1FFFFFFF);
 }
@@ -324,6 +365,8 @@ static inline uint64_t sh4Rd64(struct SH4* S, uint32_t a) {
 static inline void sh4Wr8(struct SH4* S, uint32_t a, uint32_t v) {
 	if (a >= 0xE0000000) {
 		sh4P4Write(S, a, 1, v & 0xFF);
+	} else if (sh4OcRam(S, a)) {
+		sh4OcRamWrite(S, a, 1, v);
 	} else {
 		SH4_WRITE8(S, a & 0x1FFFFFFF, v & 0xFF);
 	}
@@ -332,6 +375,8 @@ static inline void sh4Wr8(struct SH4* S, uint32_t a, uint32_t v) {
 static inline void sh4Wr16(struct SH4* S, uint32_t a, uint32_t v) {
 	if (a >= 0xE0000000) {
 		sh4P4Write(S, a, 2, v & 0xFFFF);
+	} else if (sh4OcRam(S, a)) {
+		sh4OcRamWrite(S, a, 2, v);
 	} else {
 		SH4_WRITE16(S, a & 0x1FFFFFFF, v & 0xFFFF);
 	}
@@ -340,6 +385,8 @@ static inline void sh4Wr16(struct SH4* S, uint32_t a, uint32_t v) {
 static inline void sh4Wr32(struct SH4* S, uint32_t a, uint32_t v) {
 	if (a >= 0xE0000000) {
 		sh4P4Write(S, a, 4, v);
+	} else if (sh4OcRam(S, a)) {
+		sh4OcRamWrite(S, a, 4, v);
 	} else {
 		SH4_WRITE32(S, a & 0x1FFFFFFF, v);
 	}
@@ -349,6 +396,9 @@ static inline void sh4Wr64(struct SH4* S, uint32_t a, uint64_t v) {
 	if (a >= 0xE0000000) {
 		sh4P4Write(S, a, 4, (uint32_t) v);
 		sh4P4Write(S, a + 4, 4, (uint32_t) (v >> 32));
+	} else if (sh4OcRam(S, a)) {
+		sh4OcRamWrite(S, a, 4, (uint32_t) v);
+		sh4OcRamWrite(S, a + 4, 4, (uint32_t) (v >> 32));
 	} else {
 		SH4_WRITE64(S, a & 0x1FFFFFFF, v);
 	}

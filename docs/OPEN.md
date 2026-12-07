@@ -106,13 +106,39 @@ manual, with Flycast and MAME as places to look; what they don't settle is liste
    not the RAM. The video RAM's two paths: the 64-bit path alternates between the two 4 MB banks a word
    at a time, the 32-bit path has one bank then the other (the community's notes; MAME keeps the two
    apart).
-13. **The GD-ROM drive.** Its device control register's nIEN (interrupt off) is ignored: Flycast says the
-   Dreamcast's drive doesn't have it, and the BIOS polls without it. Sega's IDENTIFY (H'A1) gives "SE",
-   "CD-ROM DRIVE" and the version "6.43", as Flycast's capture; MAME has "6.42" and the ATA standard's
-   first word (H'8600) where Flycast has H'2020. With no disc, TEST_UNIT reports no error (as Flycast;
-   MAME's reports the medium missing), and the commands that need a disc (GET_TOC, the reads, play,
-   seek, the subcode, H'71) end with sense "not ready, no medium" (H'2, H'3A). REQ_MODE's block starts as
-   Flycast's: standby 180 seconds, read flags H'19, 8 retries, "SE", "Rev 6.43", "990408".
+13. **The GD-ROM drive.** Sega's "GD-ROM Protocol SPI (Sega Packet Interface) Specifications" (Ver.
+   1.30/1.31, January 1999) gives its registers, its ATA and packet commands, their flows and the sense
+   codes; arqDC follows it, and chooses where it is silent:
+   - *nIEN* keeps the interrupt off the line as the SPI says (Flycast's note says the Dreamcast's drive
+     lacks it; the BIOS boots a disc either way). *TEST_UNIT* with no disc reports "not ready, no medium"
+     (H'2, H'3A), as the SPI's "cannot be set to the ready state" reads (Flycast reports good status,
+     MAME the medium missing), and so do the commands that need a disc (GET_TOC, the reads, play, seek,
+     scan, the subcode, H'70 and H'71).
+   - *IDENTIFY* (H'A1) gives "SE", "CD-ROM DRIVE" and the version "6.43", as Flycast's capture; MAME has
+     "6.42" and the ATA standard's first word (H'8600) where Flycast has H'2020. REQ_MODE's block starts
+     as Flycast's: standby 180 seconds, read flags H'19, 8 retries, "SE", "Rev 6.43", "990408".
+   - *The security check*, commands H'70 and H'71, isn't in the SPI. At each disc check the BIOS sends
+     TEST_UNIT, H'70 with byte 1 H'1F, TEST_UNIT, H'71 with byte 1 H'1F, then REQ_ERROR and GET_TOC.
+     arqDC ends H'70 with good status and answers H'71 as a command it doesn't know (sense H'5, H'20);
+     the BIOS then reads the disc's TOC and boots it. What a drive answers to H'71 isn't known here.
+   - *CD_READ's data select* (byte 1, bits 4-7: header, subheader, data, and "other", the whole 2352
+     bytes) takes the parts asked for, in the sector's order; the expected type (bits 1-3) picks the
+     sectors: Mode 1's data is its 2048 bytes, Mode 2's (type 3, or 6 for a disc that isn't XA) the 2336
+     after the header, Form 1's and Form 2's the 2048 or 2324 after the subheader, and "any" a Mode 2
+     sector's Form 1 or Form 2 data. An audio sector is always its 2352 bytes and only "any" or CD-DA
+     reads it. A sector of another type ends the read with "illegal mode for this track" (H'5, H'64).
+     CD_READ2's pre-read address isn't used.
+   - *GET_SCD*'s raw subchannel (format 0) has P set in the pause before a track and Q's 96 bits (BCD
+     times, its CRC) in each byte's bit 6; R-W are 0. There is no catalogue number and no ISRC. Play's
+     end is reported once (H'13), then no status (H'15).
+   - CD_SCAN keeps the head where it is; CD_OPEN does nothing, the lid being opened by hand. With the
+     lid open (the frontend changing discs) the drive's status is OPEN, it has no disc, and a read or
+     seek under way ends with "not ready, no medium"; play stops.
+   - *The GD-DMA* (the system architecture manual's 2.6.3): SB_GDAPRO's range is checked at the start
+     (the illegal-address error) and each time the transfer crosses a megabyte (the overrun error), not
+     at every burst; the last burst is filled with zeros to 32 bytes. It moves at once what the drive
+     has read, so it is paced by the drive's reads. Towards the drive (SB_GDDIR 0) it takes nothing: it
+     ends at once with its interrupt.
 14. **The CPU's version register** (PVR, H'FF000030): the hardware manual gives the SH7750's as
    H'040205xx with the low byte undefined; arqDC reads H'040205C1, which Flycast's note says a
    Dreamcast's SH7091 returns. PRR (H'FF000044) reads 0.
@@ -209,23 +235,54 @@ manual, with Flycast and MAME as places to look; what they don't settle is liste
      H'400, PT_ALPHA_REF H'FF, ISP_FEED_CFG with a translucent cache of H'100 vertices and punch-through
      chunks of H'200.
 
+20. **Disc images.** No manual says how an image keeps a GD-ROM; `src/disc/gdimage.c` reads them as
+   their writers lay them out:
+   - *.gdi*: the number of tracks, then a line each: number, first LBA, type (4 data, 0 audio), sector
+     size, file (in quotes when it has spaces), and an offset that writers leave at 0 and arqDC
+     ignores. A track at LBA 45000 or later is in the high-density area, the disc's second session.
+     2352-byte sectors are whole (audio least significant byte first); 2048-byte ones are Mode 1's data
+     and 2336-byte ones Mode 2's, their sync and header made when read. A .zip holding a .gdi is read
+     where it is, its tracks its members.
+   - *.chd* with GD-ROM metadata (CHGD, "TRACK TYPE SUBTYPE FRAMES PAD PREGAP PGTYPE PGSUB POSTGAP"):
+     the tracks lie end to end from LBA 0, each FRAMES long including PAD frames of padding up to the
+     next; in the file each takes its frames rounded up to 4, a frame being the sector's 2352 bytes and
+     96 of subchannel. Track 3 is put at LBA 45000 when the frames before it don't reach there. A pregap
+     whose PGTYPE starts with V is in the file, the track's INDEX 01 after it; any other is silence the
+     file hasn't. Audio is most significant byte first and swapped; MODE1 and MODE2 tracks keep the user
+     data at the frame's start. CD metadata (CHT2, CHTR) is read the same way, in one session.
+   - *Other CDs* (.cue, .iso, .ccd, .mds, .ecm, and in .zip or .7z) go through Arqulators' disc library,
+     as one session. *.cdi* (DiscJuggler) isn't read yet. *.m3u*, or a folder named .m3u holding one of
+     that name, lists discs: the first goes in, and the frontend's disk control changes them.
+   The Dreamcast sets here are all CHGD CHDs; gdinfo shows a TOC and sectors as arqDC reads them.
+21. **The drive's timing.** The SPI gives speeds and an access time, not a model: a packet takes 0.1 ms
+   to its reply or to its work starting. The disc turns at a constant 2000 rpm: 4x at a CD's start
+   (and through a GD-ROM's single-density area), 6x at the high-density area's start and 12x at its end,
+   the speed growing as the radius, whose square grows with the frames (1x is 75 sectors a second). A
+   seek takes 30 ms plus the rest of the SPI's 250 ms for a third of the stroke in proportion to the
+   frames crossed (183,050 for a third); a sector up to 16 ahead needs none. CD-DA plays a frame each
+   1/75 second (its sound doesn't reach the AICA yet).
+
 ## Not done yet
 
 - The MMU's translation (MMUCR.AT): addresses go through as if it were off, and the store queues always
   use QACR0 and QACR1. Needed for the Windows CE games.
-- The caches as caches, the operand cache's RAM mode, and the pipeline's stalls (an instruction takes
-  its issue clocks).
+- The caches as caches and the pipeline's stalls (an instruction takes its issue clocks). The operand
+  cache's RAM (CCR.ORA) is in: a disc's bootstrap keeps its stack there.
 - Of the other on-chip modules (`src/sh4/sh4mod.inc`): the watchdog and the real-time clock counting,
   DMA transfers, the serial interfaces' receiving and their interrupts, ICR.IRLM (the IRL pins as four
   separate interrupts), NMI, the user break and the GPIO interrupt. The bus state controller with the
   refresh timer and port A, the clocks, the interrupt controller and the timer unit are in. A timer
   counts from its start, not from its prescaler's phase.
 - The video cable is composite (port A, pins 8 and 9) until the core has an option for it.
-- Holly's other DMA engines (sort, Maple, GD, the four G2 channels, PVR): their registers keep what is
-  written, nothing moves. The ch2 DMA moves, but the CPU's channel 2 doesn't raise its DMTE2 interrupt.
+- Holly's other DMA engines (sort, the four G2 channels, PVR): their registers keep what is written,
+  nothing moves. The ch2, Maple and GD DMAs move, but the CPU's channel 2 doesn't raise its DMTE2
+  interrupt.
 - The tile accelerator's YUV converter, palette textures with the VQ bit, and the renderer on the GPU
   (milestone 3); the software renderer isn't timed and draws a frame at a time.
-- The light gun latch, the AICA's channels, DSP, DMA and MIDI, discs, the flash's write commands, the
-  modem (the BIOS reads H'00600004 once).
+- The light gun latch, the AICA's channels, DSP, DMA and MIDI, the modem (the BIOS reads H'00600004
+  once).
+- The flash's write commands: the BIOS's settings aren't kept, so it asks for the date at every boot
+  (the flash it was tried with holds settings; it doesn't read the clock before asking).
+- Discs: .cdi images, CD-DA's sound, and the drive's answer to H'71.
 - Maple's other devices (the memory card, the vibration pack, the keyboard, the mouse, the light gun's
   latch): only the standard controller answers.
