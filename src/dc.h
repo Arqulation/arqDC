@@ -2,10 +2,13 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
-// The Dreamcast as far as it goes: the SH-4 with the boot ROM, the flash and the main RAM on its bus.
-// Holly (the system block, the PowerVR2, the G1 and G2 buses, Maple), the AICA and the GD-ROM are not
-// here yet: their addresses read as 0 and ignore writes, and the machine counts those accesses so the
-// runner can show where the BIOS goes looking.
+// The Dreamcast as far as it goes: the SH-4 with the boot ROM, the flash and the main RAM on its bus,
+// Holly's system block, the PowerVR2's registers with the video timing and the video RAM (holly/), and
+// the AICA's registers, clock and sound RAM (aica/), and the GD-ROM drive with its tray empty (gdrom/).
+// The tile accelerator, rendering, the DMA transfers, Maple, discs and the AICA's ARM and sound aren't
+// here yet: the addresses nothing
+// answers read as 0 and ignore writes, and the machine counts those accesses so the runner can show
+// where the BIOS goes looking.
 
 #pragma once
 
@@ -13,6 +16,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "aica/aica.h"
+#include "gdrom/gdrom.h"
+#include "holly/holly.h"
 #include "sh4/sh4.h"
 
 enum {
@@ -21,7 +27,8 @@ enum {
 	DC_FLASH_SIZE = 128 << 10,  // area 0: H'00200000, the settings and the console's ID
 };
 
-// The CPU's clock (Iφ), and its clocks in one NTSC frame (59.94 Hz) until the SPG times the frames.
+// The CPU's clock (Iφ), and its clocks in one NTSC field (59.94 Hz): dcRunFrame() runs a field of the
+// SPG's, or two of these if the SPG is set so that its fields don't end.
 #define DC_CPU_HZ 200000000
 #define DC_FRAME_CLOCKS 3336667
 
@@ -45,12 +52,17 @@ struct DCUnmapped {
 struct DC {
 	struct SH4 cpu;
 	uint64_t frames;
+	uint64_t limit;     // the clock dcRunFrame() stops at, at the latest
+	bool resetPending;  // SB_SFRES was written: the machine resets after the instruction
 	uint8_t cable;  // DC_CABLE_*: composite unless the frontend says otherwise
 	uint32_t serialLength;
 	char serial[DC_SERIAL_KEPT];
 	uint32_t unmappedCount;
 	uint32_t unmappedKept;
 	struct DCUnmapped unmapped[DC_UNMAPPED_KEPT];
+	struct Holly holly;
+	struct AICA aica;
+	struct GDROM gdrom;
 	uint8_t ram[DC_RAM_SIZE];
 	uint8_t bios[DC_BIOS_SIZE];
 	uint8_t flash[DC_FLASH_SIZE];
@@ -64,9 +76,17 @@ bool dcLoadBios(struct DC* dc, const uint8_t* data, size_t size);
 bool dcLoadFlash(struct DC* dc, const uint8_t* data, size_t size);
 // The power-on reset: RAM cleared, the CPU at H'A0000000 (the boot ROM).
 void dcReset(struct DC* dc);
-// One frame's clocks of the CPU, or one instruction.
+// The AICA's clock, in seconds since 1 January 1950 (it starts at 1 January 2000).
+void dcSetClock(struct DC* dc, uint32_t seconds);
+// One field of the video, or one instruction.
 void dcRunFrame(struct DC* dc);
 void dcStep(struct DC* dc);
+// The picture the video output shows, as it stands in video RAM: FB_R_CTRL's format, FB_R_SIZE's size
+// and FB_R_SOF1's start (and FB_R_SOF2's for an interlaced mode's second field, woven in), converted
+// to 0x00RRGGBB, without the border or the scaling. width and height say its size; false when the
+// output is off or the size won't fit in DC_SHOT_MAX pixels.
+enum { DC_SHOT_MAX = 1024 * 1024 };
+bool dcFramebuffer(struct DC* dc, uint32_t* pixels, unsigned* width, unsigned* height);
 // For the runner's trace: the instruction at a virtual address, and its name.
 uint16_t dcPeek(struct DC* dc, uint32_t address);
 const char* dcOpName(uint16_t op);

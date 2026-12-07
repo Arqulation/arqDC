@@ -12,11 +12,13 @@ It is at the start. What there is:
   cache and TLB controller's registers, and the on-chip modules the BIOS uses first: the bus state
   controller with its refresh timer and port A, the clocks, the interrupt controller and the timer unit.
   The MMU's translation, the caches as caches and DMA transfers are not in yet.
-- **A machine around it**: the boot ROM, the flash and the main RAM. Holly, the PowerVR2, the AICA, the
-  GD-ROM and Maple are not in yet: the BIOS sets up the SH-4 and gets as far as loading the AICA's
-  program into sound RAM.
+- **A machine around it**: the boot ROM, the flash and the main RAM; Holly's system block (its
+  interrupt controller and registers), the PowerVR2's registers with the video timing (SPG) and the
+  video RAM; the AICA's registers, clock and sound RAM; and the GD-ROM drive, with no disc. The BIOS
+  sets everything up, runs its main program and sends the tile accelerator its first lists, where it
+  waits: the DMA transfers, the tile accelerator, rendering, Maple, discs and the AICA's ARM are next.
 - **The libretro core**, which loads and runs that machine (a black picture, no sound, no discs yet), and
-  **dcrun**, which runs it headless and says where the CPU got to.
+  **dcrun**, which runs it headless, says where the CPU got to and can save the framebuffer.
 
 `docs/PLAN.md` is the plan: what comes next and in what order. `docs/OPEN.md` lists the questions the
 manuals leave open and what was chosen for each.
@@ -29,9 +31,9 @@ cmake -S . -B build
 cmake --build build
 ```
 
-This builds `arq_dc_libretro.so`, `dcrun`, and the SH-4's tests `sh4test`, `sh4sst` and `fscatest`.
-`ctest` in the build folder runs `sh4test`; `sh4sst` too when CMake was given `-DARQ_DC_SST=<folder>`
-with the SingleStepTests SH-4 set, and `fscatest` when given `-DARQ_DC_FSCA=<file>` with a console's
+This builds `arq_dc_libretro.so`, `dcrun`, the SH-4's tests `sh4test`, `sh4sst` and `fscatest`, and
+Holly's `hollytest`. `ctest` in the build folder runs `sh4test` and `hollytest`; `sh4sst` too when CMake
+was given `-DARQ_DC_SST=<folder>` with the SingleStepTests SH-4 set, and `fscatest` when given `-DARQ_DC_FSCA=<file>` with a console's
 table of FSCA's sines (`tests/README.md` says where each comes from).
 
 ## The BIOS
@@ -41,13 +43,17 @@ The core reads `dc/dc_boot.bin` (the Dreamcast's 2 MB boot ROM, needed) and `dc/
 it is given:
 
 ```sh
-build/dcrun --bios <folder> --frames 60 --trace 100
+build/dcrun --bios <folder> --frames 60 --trace 100 --shot picture.ppm
 ```
+
+A frame is a field of the video timing the BIOS sets (50 or 60 a second).
 
 ## Licenses
 
 arqDC is GPL-2.0-or-later (`LICENSE`). No other emulator's code is in it: Flycast is read for notes
-(`docs/notes/flycast.md`), and the code is written from the manuals and those notes. The one exception is
+(`docs/notes/flycast.md`), and the code is written from the manuals and those notes. Where Sega's own
+manuals aren't public (Holly, the GD-ROM's commands, the AICA), it is written from KallistiOS's drivers
+(BSD-3-Clause) and the community's register notes, with Flycast and MAME read as places to look. The one exception is
 `src/sh4/sh4fipr.h`, the values of FIPR, FTRV, FSCA and FSRRA, which follows Stefanos Kornilios Mitsis
 Poiitidis's bit-exact models of the chip (`sh4_fpu_approx.h`, https://gist.github.com/skmp/4bd7b38149fc455978b5104201573236) and is MIT,
 under their notice (in the file). The Arqulators submodule is

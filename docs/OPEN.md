@@ -1,8 +1,9 @@
 # Open questions
 
 Where the manuals leave something open or say two things, what arqDC does now, and what would settle
-it. `docs/STRUCTURE.md` in Arqulators asks for every such case to go to Jake; these are the SH-4's.
-Section numbers are the SH-4 Software Manual's (REJ09B0318-0600).
+it. `docs/STRUCTURE.md` in Arqulators asks for every such case to go to Jake. Items 1-10 are the SH-4's
+(section numbers are the SH-4 Software Manual's, REJ09B0318-0600); 11 on are the rest of the machine,
+where no manual is public at all.
 
 ## The manual against itself
 
@@ -82,6 +83,43 @@ arqDC follows the manual in all of them:
 - SLEEP stays on itself (see 4).
 - FIPR and FTRV are summed in single precision, so they overflow early and lose bits (see 8).
 
+## The machine, where no manual is public
+
+Sega's hardware manuals for Holly, the GD-ROM drive and the AICA aren't public. What is here comes from
+KallistiOS's drivers and the community's notes, with Flycast and MAME as places to look; what neither
+settles is listed, with what arqDC does.
+
+11. **The SPG's lines in interlaced modes.** KallistiOS's video modes (`hardware/video.c`) give an
+   interlaced mode and VGA the same SPG_LOAD (525 lines) and SPG_VBLANK (516 to 36), but the vblank-in
+   line as 260 interlaced and 520 (260 << 1) in VGA. arqDC reads that as: interlaced, the 525 lines are
+   shared between the two fields (263 and 262), the vblank and hblank interrupts count lines in the
+   field, and SPG_VBLANK counts lines of the whole frame (twice the field's line, plus the field). MAME
+   also counts the vblank interrupts' lines in the field. Flycast instead runs 525 lines of half
+   length in each field, so its vblank-in comes at the middle of the field. Which field has 263 lines is
+   a guess (the first). A capture of the sync signals, or a console test of SPG_STATUS against the
+   vblank interrupts, would settle it.
+12. **Holly's identity registers and power-on values.** SB_SBREV (H'0B), SB_G2ID (H'12), SB_G1SYSM (1)
+   and the PowerVR2's ID (H'17FD11DB) and revision (H'11) are the values Flycast and MAME give (they
+   agree where both have them); which bits each system block register keeps follows the register list
+   as Flycast's table has it. The SPG starts with 263-line timing until the BIOS sets its own. SB_SFRES's
+   reset (H'7611 in its lower 16 bits) is taken as resetting the CPU, Holly, the AICA and the drive but
+   not the RAM. The video RAM's two paths: the 64-bit path alternates between the two 4 MB banks a word
+   at a time, the 32-bit path has one bank then the other (the community's notes; MAME keeps the two
+   apart).
+13. **The GD-ROM drive.** Its device control register's nIEN (interrupt off) is ignored: Flycast says the
+   Dreamcast's drive doesn't have it, and the BIOS polls without it. Sega's IDENTIFY (H'A1) gives "SE",
+   "CD-ROM DRIVE" and the version "6.43", as Flycast's capture; MAME has "6.42" and the ATA standard's
+   first word (H'8600) where Flycast has H'2020. With no disc, TEST_UNIT reports no error (as Flycast;
+   MAME's reports the medium missing), and the commands that need a disc (GET_TOC, the reads, play,
+   seek, the subcode, H'71) end with sense "not ready, no medium" (H'2, H'3A). REQ_MODE's block starts as
+   Flycast's: standby 180 seconds, read flags H'19, 8 retries, "SE", "Rev 6.43", "990408".
+14. **The CPU's version register** (PVR, H'FF000030): the hardware manual gives the SH7750's as
+   H'040205xx with the low byte undefined; arqDC reads H'040205C1, which Flycast's note says a
+   Dreamcast's SH7091 returns. PRR (H'FF000044) reads 0.
+15. **The AICA's clock** starts at 00:00:00 on 1 January 2000, the same every run, until the frontend
+   sets it. Its registers (H'00710000 the upper 16 bits of the seconds since 1950, H'00710004 the lower,
+   H'00710008 bit 0 to allow writing) are the community's.
+
 ## Not done yet
 
 - The MMU's translation (MMUCR.AT): addresses go through as if it were off, and the store queues always
@@ -94,6 +132,8 @@ arqDC follows the manual in all of them:
   refresh timer and port A, the clocks, the interrupt controller and the timer unit are in. A timer
   counts from its start, not from its prescaler's phase.
 - The video cable is composite (port A, pins 8 and 9) until the core has an option for it.
-- Holly, the AICA and the rest of the machine. The BIOS now sets up the SH-4 and Holly's system block
-  (H'005F6800 up) and loads the AICA's program into sound RAM (H'00800000 up), checking the G2 FIFO
-  (H'005F688C) and writing the ARM's reset register (H'00702C00): those are next.
+- Holly's DMA engines (ch2, sort, Maple, GD, the four G2 channels, PVR): their registers keep what is
+  written, nothing moves. The BIOS's first wait is on the ch2 DMA it starts to the tile accelerator,
+  which comes next with the tile accelerator's lists and the render's end, then Maple.
+- Rendering (milestone 3), the light gun latch, the AICA's ARM, channels, DSP and timers, discs, the
+  flash's write commands, the modem (the BIOS reads H'00600004 once).

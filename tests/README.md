@@ -54,6 +54,15 @@ bit; ctest runs it when CMake was given `-DARQ_DC_FSCA=<file>`.
 - The last line has a hash of every result, sine and cosine, both rounding modes, all 65536 angles:
   `D3627B2D2F306315` on x86-64 and AArch64 (static, under qemu-aarch64).
 
+## hollytest
+
+Holly's interrupt controller, the SPG's timing and the system block's registers: the identity registers,
+which bits each register keeps, the reset key, the video RAM's two paths; the interrupt levels from the
+masks, clearing by writing 1, the external and error bits in SB_ISTNRM's top bits; and KallistiOS's
+video modes (`hardware/video.c`): NTSC interlaced (fields of 263 and 262 lines of 858 clocks at
+13.5 MHz), VGA (525 lines at 27 MHz) and PAL interlaced (625 lines, 40 ms a frame), their vblank-in
+and vblank-out interrupts, SPG_STATUS, and hblank every line. It needs nothing outside the repository.
+
 ## The manuals
 
 Both are Renesas's, free from renesas.com:

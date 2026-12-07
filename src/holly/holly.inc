@@ -1,0 +1,486 @@
+/* Copyright (c) 2026 Magnominus
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+// Holly's system block and the PowerVR2's registers with the SPG (holly.h says what they are and where
+// they come from). The machine includes this file with these defined:
+//   HOLLY_NOW(H)          the CPU's clock now (200 MHz)
+//   HOLLY_IRL(H, level)   the interrupt level Holly puts on the CPU's IRL pins: 6, 4, 2 or 0 for none
+//   HOLLY_SCHEDULE(H)     H->nextEvent changed: the machine calls hollyEvents() at that clock
+//   HOLLY_SYSTEM_RESET(H) SB_SFRES was written with its key: the whole machine resets
+// and calls hollyReset() at power-on, hollyEvents() when HOLLY_NOW() reaches H->nextEvent, and
+// hollySbRead/Write() and hollyPvrRead/Write() for the registers (32-bit accesses; the machine answers
+// for addresses these say they don't know).
+//
+// Register names are the ones the community's notes use (SB_ for the system block). Not here yet: the
+// DMA transfers, the tile accelerator, rendering, the light gun latch.
+
+#ifndef HOLLY_NEVER
+#define HOLLY_NEVER UINT64_MAX
+#endif
+
+// The system block's registers, by offset from H'005F6800
+enum {
+	SB_C2DSTAT = 0x000, SB_C2DLEN = 0x004, SB_C2DST = 0x008,
+	SB_SDSTAW = 0x010, SB_SDBAAW = 0x014, SB_SDWLT = 0x018, SB_SDLAS = 0x01C, SB_SDST = 0x020,
+	SB_DBREQM = 0x040, SB_BAVLWC = 0x044, SB_C2DPRYC = 0x048, SB_C2DMAXL = 0x04C,
+	SB_TFREM = 0x080, SB_LMMODE0 = 0x084, SB_LMMODE1 = 0x088, SB_FFST = 0x08C, SB_SFRES = 0x090,
+	SB_SBREV = 0x09C, SB_RBSPLT = 0x0A0,
+	SB_ISTNRM = 0x100, SB_ISTEXT = 0x104, SB_ISTERR = 0x108,
+	SB_IML2NRM = 0x110, SB_IML2EXT = 0x114, SB_IML2ERR = 0x118,
+	SB_IML4NRM = 0x120, SB_IML4EXT = 0x124, SB_IML4ERR = 0x128,
+	SB_IML6NRM = 0x130, SB_IML6EXT = 0x134, SB_IML6ERR = 0x138,
+	SB_PDTNRM = 0x140, SB_PDTEXT = 0x144, SB_G2DTNRM = 0x150, SB_G2DTEXT = 0x154,
+	// Maple, H'005F6C00
+	SB_MDSTAR = 0x404, SB_MDTSEL = 0x410, SB_MDEN = 0x414, SB_MDST = 0x418,
+	SB_MSYS = 0x480, SB_MST = 0x484, SB_MSHTCL = 0x488, SB_MDAPRO = 0x48C, SB_MMSEL = 0x4E8,
+	SB_MTXDAD = 0x4F4, SB_MRXDAD = 0x4F8, SB_MRXDBD = 0x4FC,
+	// The G1 bus, H'005F7400 (the GD-ROM drive's own registers at H'005F7000 are the drive's)
+	SB_GDSTAR = 0xC04, SB_GDLEN = 0xC08, SB_GDDIR = 0xC0C, SB_GDEN = 0xC14, SB_GDST = 0xC18,
+	SB_G1RRC = 0xC80, SB_G1RWC = 0xC84, SB_G1FRC = 0xC88, SB_G1FWC = 0xC8C, SB_G1CRC = 0xC90, SB_G1CWC = 0xC94,
+	SB_G1GDRC = 0xCA0, SB_G1GDWC = 0xCA4, SB_G1SYSM = 0xCB0, SB_G1CRDYC = 0xCB4, SB_GDAPRO = 0xCB8,
+	SB_GDUNLOCK = 0xCE4, SB_GDSTARD = 0xCF4, SB_GDLEND = 0xCF8,
+	// The G2 bus, H'005F7800: four DMA channels (AICA, external 1 and 2, the development port) of eight
+	// registers each, then the bus's settings and each channel's counters
+	SB_ADSTAG = 0x1000, SB_G2_CHANNEL = 0x20, SB_G2_STAG = 0x0, SB_G2_STAR = 0x4, SB_G2_LEN = 0x8, SB_G2_DIR = 0xC,
+	SB_G2_TSEL = 0x10, SB_G2_EN = 0x14, SB_G2_ST = 0x18, SB_G2_SUSP = 0x1C,
+	SB_G2ID = 0x1080, SB_G2DSTO = 0x1090, SB_G2TRTO = 0x1094, SB_G2MDMTO = 0x1098, SB_G2MDMW = 0x109C,
+	SB_G2APRO = 0x10BC, SB_ADSTAGD = 0x10C0,
+	// The PVR DMA, H'005F7C00
+	SB_PDSTAP = 0x1400, SB_PDSTAR = 0x1404, SB_PDLEN = 0x1408, SB_PDDIR = 0x140C, SB_PDTSEL = 0x1410,
+	SB_PDEN = 0x1414, SB_PDST = 0x1418, SB_PDAPRO = 0x1480, SB_PDSTAPD = 0x14F0, SB_PDSTARD = 0x14F4, SB_PDLEND = 0x14F8,
+};
+
+// The PowerVR2's registers, by offset from H'005F8000 (KallistiOS's pvr_regs.h has the same offsets
+// under other names: its PVR_SCAN_CLK is SPG_LOAD, PVR_IL_CFG SPG_CONTROL, PVR_BORDER_X and _Y
+// SPG_HBLANK and SPG_VBLANK, PVR_VPOS_IRQ SPG_VBLANK_INT, PVR_FB_CFG_1 FB_R_CTRL, PVR_SYNC_STATUS
+// SPG_STATUS)
+enum {
+	PVR_ID = 0x000, PVR_REVISION = 0x004, PVR_SOFTRESET = 0x008, PVR_STARTRENDER = 0x014, PVR_TEST_SELECT = 0x018,
+	PVR_PARAM_BASE = 0x020, PVR_REGION_BASE = 0x02C, PVR_SPAN_SORT_CFG = 0x030,
+	PVR_VO_BORDER_COL = 0x040, PVR_FB_R_CTRL = 0x044, PVR_FB_W_CTRL = 0x048, PVR_FB_W_LINESTRIDE = 0x04C,
+	PVR_FB_R_SOF1 = 0x050, PVR_FB_R_SOF2 = 0x054, PVR_FB_R_SIZE = 0x05C, PVR_FB_W_SOF1 = 0x060, PVR_FB_W_SOF2 = 0x064,
+	PVR_FB_X_CLIP = 0x068, PVR_FB_Y_CLIP = 0x06C,
+	PVR_SPG_TRIGGER_POS = 0x0C4, PVR_SPG_HBLANK_INT = 0x0C8, PVR_SPG_VBLANK_INT = 0x0CC, PVR_SPG_CONTROL = 0x0D0,
+	PVR_SPG_HBLANK = 0x0D4, PVR_SPG_LOAD = 0x0D8, PVR_SPG_VBLANK = 0x0DC, PVR_SPG_WIDTH = 0x0E0,
+	PVR_TEXT_CONTROL = 0x0E4, PVR_VO_CONTROL = 0x0E8, PVR_VO_STARTX = 0x0EC, PVR_VO_STARTY = 0x0F0,
+	PVR_SCALER_CTL = 0x0F4, PVR_PAL_RAM_CTRL = 0x108, PVR_SPG_STATUS = 0x10C, PVR_FB_BURSTCTRL = 0x110,
+	PVR_FB_C_SOF = 0x114, PVR_Y_COEFF = 0x118, PVR_PT_ALPHA_REF = 0x11C,
+	PVR_TA_OL_BASE = 0x124, PVR_TA_ISP_BASE = 0x128, PVR_TA_OL_LIMIT = 0x12C, PVR_TA_ISP_LIMIT = 0x130,
+	PVR_TA_NEXT_OPB = 0x134, PVR_TA_ITP_CURRENT = 0x138, PVR_TA_GLOB_TILE_CLIP = 0x13C, PVR_TA_ALLOC_CTRL = 0x140,
+	PVR_TA_LIST_INIT = 0x144, PVR_TA_YUV_TEX_BASE = 0x148, PVR_TA_YUV_TEX_CTRL = 0x14C, PVR_TA_YUV_TEX_CNT = 0x150,
+	PVR_TA_LIST_CONT = 0x160, PVR_TA_NEXT_OPB_INIT = 0x164,
+	PVR_FOG_TABLE = 0x200, PVR_TA_OL_POINTERS = 0x600, PVR_PALETTE = 0x1000,
+};
+
+#define HOLLY_SB(H, r) ((H)->sb[(r) >> 2])
+#define HOLLY_PVR(H, r) ((H)->pvr[(r) >> 2])
+
+// ---- The interrupt controller
+
+// The level on the CPU's IRL pins: 6, 4 or 2 for the highest level whose masks let a status bit
+// through (SB_IML6*, SB_IML4*, SB_IML2* against SB_ISTNRM, SB_ISTEXT and SB_ISTERR), 0 for none.
+static void hollyUpdateIrl(struct Holly* H) {
+	uint32_t nrm = HOLLY_SB(H, SB_ISTNRM), ext = HOLLY_SB(H, SB_ISTEXT), err = HOLLY_SB(H, SB_ISTERR);
+	unsigned level = 0;
+	for (unsigned i = 0; i < 3 && !level; ++i) {
+		uint32_t m = SB_IML6NRM - 0x10 * i;
+		if ((nrm & HOLLY_SB(H, m)) | (ext & HOLLY_SB(H, m + 4)) | (err & HOLLY_SB(H, m + 8))) {
+			level = 6 - 2 * i;
+		}
+	}
+	HOLLY_IRL(H, level);
+}
+
+static void hollyRaise(struct Holly* H, unsigned source) {
+	HOLLY_SB(H, SB_ISTNRM + 4 * (source >> 8)) |= 1u << (source & 31);
+	hollyUpdateIrl(H);
+}
+
+// An external source (SB_ISTEXT) follows its device's line: set while the device asks, cleared at the
+// device, not by writing the register.
+static inline void hollyExternal(struct Holly* H, unsigned source, bool asserted) {
+	uint32_t bit = 1u << (source & 31);
+	HOLLY_SB(H, SB_ISTEXT) = asserted ? HOLLY_SB(H, SB_ISTEXT) | bit : HOLLY_SB(H, SB_ISTEXT) & ~bit;
+	hollyUpdateIrl(H);
+}
+
+// ---- The SPG
+
+// A line in the SPG's clocks (the CPU's times 27): SPG_LOAD.hcount + 1 clocks of the video clock, 27 MHz
+// with FB_R_CTRL.vclk_div set and 13.5 MHz with it clear.
+static uint64_t hollyLineLength(const struct Holly* H) {
+	uint32_t pixels = (HOLLY_PVR(H, PVR_SPG_LOAD) & 0x3FF) + 1;
+	return (uint64_t) pixels * ((HOLLY_PVR(H, PVR_FB_R_CTRL) >> 23) & 1 ? 200 : 400);
+}
+
+// The lines in the field: SPG_LOAD.vcount + 1, shared between the two fields when interlaced (263 and
+// 262 of NTSC's 525). docs/OPEN.md 11.
+static uint32_t hollyFieldLines(const struct Holly* H) {
+	uint32_t lines = ((HOLLY_PVR(H, PVR_SPG_LOAD) >> 16) & 0x3FF) + 1;
+	if (HOLLY_PVR(H, PVR_SPG_CONTROL) & 0x10) {
+		return H->field ? lines / 2 : lines - lines / 2;
+	}
+	return lines;
+}
+
+static inline uint64_t hollyClockOf(uint64_t spgClock) {
+	return (spgClock + 26) / 27;
+}
+
+static void hollySchedule(struct Holly* H) {
+	uint64_t next = hollyClockOf(H->lineStart + hollyLineLength(H));
+	for (unsigned i = 0; i < HOLLY_DMA_COUNT; ++i) {
+		next = H->dmaEnd[i] < next ? H->dmaEnd[i] : next;
+	}
+	H->nextEvent = next;
+	HOLLY_SCHEDULE(H);
+}
+
+// A line begins: the interrupts set for it. SPG_VBLANK_INT's two lines (vblank-in in bits 0-9,
+// vblank-out in 16-25) and SPG_HBLANK_INT's (its line in bits 0-9; bits 12-13: 0 that line only, 1
+// every that many lines, 2 every line) count lines in the field.
+static void hollyLine(struct Holly* H) {
+	H->lineStart += hollyLineLength(H);
+	if (++H->line >= hollyFieldLines(H)) {
+		H->line = 0;
+		H->field = HOLLY_PVR(H, PVR_SPG_CONTROL) & 0x10 ? H->field ^ 1 : 0;
+		++H->fields;
+	}
+	uint32_t vint = HOLLY_PVR(H, PVR_SPG_VBLANK_INT), hint = HOLLY_PVR(H, PVR_SPG_HBLANK_INT);
+	if (H->line == (vint & 0x3FF)) {
+		hollyRaise(H, HOLLY_INT_VBLANK_IN);
+	}
+	if (H->line == ((vint >> 16) & 0x3FF)) {
+		hollyRaise(H, HOLLY_INT_VBLANK_OUT);
+	}
+	uint32_t compare = hint & 0x3FF;
+	switch ((hint >> 12) & 3) {
+	case 0:
+		if (H->line == compare) {
+			hollyRaise(H, HOLLY_INT_HBLANK_IN);
+		}
+		break;
+	case 1:
+		if (compare && H->line % compare == 0) {
+			hollyRaise(H, HOLLY_INT_HBLANK_IN);
+		}
+		break;
+	case 2: hollyRaise(H, HOLLY_INT_HBLANK_IN); break;
+	}
+}
+
+// SPG_STATUS: the line (bits 0-9), the field (10), blanking (11), hsync (12), vsync (13). Blanking is
+// SPG_VBLANK's lines (from bits 0-9 to bits 16-25) or SPG_HBLANK's clocks in the line (likewise); in
+// interlaced modes SPG_VBLANK counts both fields' lines (docs/OPEN.md 11). The sync bits are those
+// intervals too until SPG_WIDTH's widths are known to mean more.
+static uint32_t hollySpgStatus(const struct Holly* H) {
+	uint64_t at = HOLLY_NOW(H) * 27;
+	uint32_t x = at > H->lineStart ? (uint32_t) ((at - H->lineStart) / (hollyLineLength(H) / ((HOLLY_PVR(H, PVR_SPG_LOAD) & 0x3FF) + 1))) : 0;
+	bool interlaced = HOLLY_PVR(H, PVR_SPG_CONTROL) & 0x10;
+	uint32_t y = interlaced ? H->line * 2 + H->field : H->line;
+	uint32_t vb = HOLLY_PVR(H, PVR_SPG_VBLANK), hb = HOLLY_PVR(H, PVR_SPG_HBLANK);
+	uint32_t vbStart = vb & 0x3FF, vbEnd = (vb >> 16) & 0x3FF, hbStart = hb & 0x3FF, hbEnd = (hb >> 16) & 0x3FF;
+	bool vblank = vbStart <= vbEnd ? y >= vbStart && y < vbEnd : y >= vbStart || y < vbEnd;
+	bool hblank = hbStart <= hbEnd ? x >= hbStart && x < hbEnd : x >= hbStart || x < hbEnd;
+	return H->line | (uint32_t) H->field << 10 | (uint32_t) (vblank || hblank) << 11 | (uint32_t) hblank << 12 | (uint32_t) vblank << 13;
+}
+
+// ---- Events
+
+static void hollyEvents(struct Holly* H) {
+	uint64_t at = HOLLY_NOW(H);
+	while (hollyClockOf(H->lineStart + hollyLineLength(H)) <= at) {
+		hollyLine(H);
+	}
+	hollySchedule(H);
+}
+
+// ---- Reset
+
+// Power-on values: the identity registers as the chip reads them back (SB_SBREV H'0B, SB_G2ID H'12,
+// PVR ID H'17FD11DB, revision H'11; as Flycast and MAME give them), the DMA protection registers open as
+// far as their keys go, and NTSC's 240-line timing in the SPG until the BIOS sets its own.
+static void hollyReset(struct Holly* H) {
+	memset(H->sb, 0, sizeof(H->sb));
+	memset(H->pvr, 0, sizeof(H->pvr));
+	memset(H->vram, 0, sizeof(H->vram));
+	HOLLY_SB(H, SB_C2DSTAT) = 0x10000000;
+	HOLLY_SB(H, SB_SDSTAW) = HOLLY_SB(H, SB_SDBAAW) = 0x08000000;
+	HOLLY_SB(H, SB_TFREM) = 8;
+	HOLLY_SB(H, SB_SBREV) = 0x0B;
+	HOLLY_SB(H, SB_G1SYSM) = 1;
+	HOLLY_SB(H, SB_G2ID) = 0x12;
+	HOLLY_SB(H, SB_PDAPRO) = HOLLY_SB(H, SB_GDAPRO) = 0x7F00;
+	HOLLY_PVR(H, PVR_ID) = 0x17FD11DB;
+	HOLLY_PVR(H, PVR_REVISION) = 0x11;
+	HOLLY_PVR(H, PVR_SPG_LOAD) = 262u << 16 | 857;
+	HOLLY_PVR(H, PVR_SPG_VBLANK_INT) = 21u << 16 | 260;
+	H->lineStart = HOLLY_NOW(H) * 27;
+	H->line = 0;
+	H->field = 0;
+	for (unsigned i = 0; i < HOLLY_DMA_COUNT; ++i) {
+		H->dmaEnd[i] = HOLLY_NEVER;
+	}
+	hollyUpdateIrl(H);
+	hollySchedule(H);
+}
+
+// ---- The system block's registers
+
+// Which bits of each register keep what is written (0: not a register we know; the machine counts
+// those accesses). From the community's register list as Flycast's table has it.
+static uint32_t hollySbBits(uint32_t r) {
+	if (r >= SB_ADSTAG && r < SB_ADSTAG + 4 * SB_G2_CHANNEL) {
+		static const uint32_t g2[8] = { 0x1FFFFFE0, 0x1FFFFFE0, 0x81FFFFE0, 1, 7, 1, 1, 1 };
+		return g2[(r & 0x1F) >> 2];
+	}
+	if (r >= SB_ADSTAGD && r < SB_ADSTAGD + 0x40 && (r & 0xF) != 0xC) {
+		return 0xFFFFFFFF;  // the channels' counters (read only)
+	}
+	switch (r) {
+	case SB_C2DSTAT: return 0x03FFFFE0;
+	case SB_C2DLEN: return 0x00FFFFE0;
+	case SB_SDSTAW:
+	case SB_SDBAAW: return 0x07FFFFE0;
+	case SB_C2DST:
+	case SB_SDST:
+	case SB_SDWLT:
+	case SB_SDLAS:
+	case SB_DBREQM:
+	case SB_LMMODE0:
+	case SB_LMMODE1:
+	case SB_MDTSEL:
+	case SB_MDEN:
+	case SB_MDST:
+	case SB_MMSEL:
+	case SB_GDDIR:
+	case SB_GDEN:
+	case SB_GDST:
+	case SB_PDDIR:
+	case SB_PDTSEL:
+	case SB_PDEN:
+	case SB_PDST: return 1;
+	case SB_BAVLWC: return 0x1F;
+	case SB_C2DPRYC: return 0xF;
+	case SB_C2DMAXL: return 3;
+	case SB_RBSPLT: return 0x80000000;
+	case SB_ISTNRM:
+	case SB_ISTERR: return 0x3FFFFFFF;
+	case SB_IML2NRM:
+	case SB_IML4NRM:
+	case SB_IML6NRM:
+	case SB_PDTNRM:
+	case SB_G2DTNRM: return 0x003FFFFF;
+	case SB_IML2EXT:
+	case SB_IML4EXT:
+	case SB_IML6EXT:
+	case SB_PDTEXT:
+	case SB_G2DTEXT: return 0xF;
+	case SB_IML2ERR:
+	case SB_IML4ERR:
+	case SB_IML6ERR: return 0xFFFFFFFF;
+	case SB_MDSTAR:
+	case SB_GDSTAR:
+	case SB_PDSTAP:
+	case SB_PDSTAR: return 0x1FFFFFE0;
+	case SB_MSYS: return 0xFFFF130F;
+	case SB_GDLEN: return 0x01FFFFFF;
+	case SB_PDLEN: return 0x00FFFFE0;
+	case SB_G2DSTO:
+	case SB_G2TRTO:
+	case SB_G2MDMTO:
+	case SB_G2MDMW: return 0xFFFFFFFF;
+	// read only, or write only
+	case SB_TFREM:
+	case SB_FFST:
+	case SB_SFRES:
+	case SB_SBREV:
+	case SB_ISTEXT:
+	case SB_MST:
+	case SB_MSHTCL:
+	case SB_MDAPRO:
+	case SB_MTXDAD:
+	case SB_MRXDAD:
+	case SB_MRXDBD:
+	case SB_G1RRC:
+	case SB_G1RWC:
+	case SB_G1FRC:
+	case SB_G1FWC:
+	case SB_G1CRC:
+	case SB_G1CWC:
+	case SB_G1GDRC:
+	case SB_G1GDWC:
+	case SB_G1SYSM:
+	case SB_G1CRDYC:
+	case SB_GDAPRO:
+	case SB_GDUNLOCK:
+	case SB_GDSTARD:
+	case SB_GDLEND:
+	case SB_G2ID:
+	case SB_G2APRO:
+	case SB_PDAPRO:
+	case SB_PDSTAPD:
+	case SB_PDSTARD:
+	case SB_PDLEND: return 0xFFFFFFFF;
+	// written as 0 by the BIOS; nothing known of them
+	case 0x0A4:
+	case 0x0AC:
+	case 0x10A0:
+	case 0x10A4:
+	case 0x10A8:
+	case 0x10AC:
+	case 0x10B0:
+	case 0x10B4:
+	case 0x10B8: return 0xFFFFFFFF;
+	}
+	return 0;
+}
+
+// r is the offset from H'005F6800, a word's; false for an address we don't know.
+static bool hollySbRead(struct Holly* H, uint32_t r, uint32_t* v) {
+	if (!hollySbBits(r)) {
+		return false;
+	}
+	switch (r) {
+	case SB_ISTNRM: {
+		// bits 30 and 31: SB_ISTEXT and SB_ISTERR have something set
+		uint32_t nrm = HOLLY_SB(H, SB_ISTNRM) & 0x3FFFFFFF;
+		*v = nrm | (HOLLY_SB(H, SB_ISTEXT) ? 1u << 30 : 0) | (HOLLY_SB(H, SB_ISTERR) ? 1u << 31 : 0);
+		return true;
+	}
+	case SB_FFST: *v = 0; return true;  // every FIFO empty: the writes they hold are done at once
+	case SB_SFRES:
+	case SB_MSHTCL:
+	case SB_MDAPRO:
+	case SB_G1RRC:
+	case SB_G1RWC:
+	case SB_G1FRC:
+	case SB_G1FWC:
+	case SB_G1CRC:
+	case SB_G1CWC:
+	case SB_G1GDRC:
+	case SB_G1GDWC:
+	case SB_G1CRDYC:
+	case SB_GDAPRO:
+	case SB_GDUNLOCK:
+	case SB_G2APRO:
+	case SB_PDAPRO: *v = 0; return true;  // write only
+	}
+	*v = H->sb[r >> 2];
+	return true;
+}
+
+static bool hollySbWrite(struct Holly* H, uint32_t r, uint32_t v) {
+	uint32_t bits = hollySbBits(r);
+	if (!bits) {
+		return false;
+	}
+	switch (r) {
+	case SB_ISTNRM:
+	case SB_ISTERR:
+		// a 1 clears the bit
+		H->sb[r >> 2] &= ~(v & bits);
+		hollyUpdateIrl(H);
+		return true;
+	case SB_IML2NRM:
+	case SB_IML2EXT:
+	case SB_IML2ERR:
+	case SB_IML4NRM:
+	case SB_IML4EXT:
+	case SB_IML4ERR:
+	case SB_IML6NRM:
+	case SB_IML6EXT:
+	case SB_IML6ERR:
+		H->sb[r >> 2] = v & bits;
+		hollyUpdateIrl(H);
+		return true;
+	case SB_SFRES:
+		if ((v & 0xFFFF) == 0x7611) {
+			HOLLY_SYSTEM_RESET(H);
+		}
+		return true;
+	case SB_C2DSTAT: H->sb[r >> 2] = (v & bits) | 0x10000000; return true;
+	case SB_SDSTAW:
+	case SB_SDBAAW: H->sb[r >> 2] = (v & bits) | 0x08000000; return true;
+	case SB_TFREM:
+	case SB_FFST:
+	case SB_SBREV:
+	case SB_ISTEXT:
+	case SB_MST:
+	case SB_MTXDAD:
+	case SB_MRXDAD:
+	case SB_MRXDBD:
+	case SB_G1SYSM:
+	case SB_GDSTARD:
+	case SB_GDLEND:
+	case SB_G2ID:
+	case SB_PDSTAPD:
+	case SB_PDSTARD:
+	case SB_PDLEND: return true;  // read only
+	case SB_MDAPRO:
+	case SB_GDAPRO:
+	case SB_G2APRO:
+	case SB_PDAPRO:
+		// the DMA protection registers: written with a key in the upper 16 bits (Maple's H'6155,
+		// G2's H'4659, per KallistiOS); the range they set isn't checked yet
+		H->sb[r >> 2] = v & 0xFFFF;
+		return true;
+	}
+	if (r >= SB_ADSTAGD && r < SB_ADSTAGD + 0x40) {
+		return true;  // read only
+	}
+	H->sb[r >> 2] = v & bits;
+	return true;
+}
+
+// ---- The PowerVR2's registers
+
+// r is the offset from H'005F8000, a word's.
+static bool hollyPvrRead(struct Holly* H, uint32_t r, uint32_t* v) {
+	switch (r) {
+	case PVR_SPG_STATUS: *v = hollySpgStatus(H); return true;
+	case PVR_STARTRENDER: *v = 0; return true;
+	}
+	*v = H->pvr[r >> 2];
+	return true;
+}
+
+static bool hollyPvrWrite(struct Holly* H, uint32_t r, uint32_t v) {
+	switch (r) {
+	case PVR_ID:
+	case PVR_REVISION:
+	case PVR_SPG_STATUS:
+	case PVR_SPG_TRIGGER_POS:
+	case PVR_FB_C_SOF:
+	case PVR_TA_NEXT_OPB:
+	case PVR_TA_ITP_CURRENT:
+	case PVR_TA_YUV_TEX_CNT: return true;  // read only
+	case PVR_SPG_LOAD:
+	case PVR_SPG_CONTROL:
+	case PVR_FB_R_CTRL: {
+		// the line's length may change: the current line keeps its start
+		H->pvr[r >> 2] = v;
+		uint32_t lines = hollyFieldLines(H);
+		if (H->line >= lines) {
+			H->line = lines - 1;
+		}
+		hollySchedule(H);
+		return true;
+	}
+	}
+	if (r >= PVR_TA_OL_POINTERS && r < PVR_TA_OL_POINTERS + 0x100) {
+		return true;  // read only
+	}
+	H->pvr[r >> 2] = v;
+	return true;
+}
+
+// ---- The video RAM
+
+// Its two 4 MB banks: the 64-bit path (H'04000000) alternates between them a word at a time, the 32-bit
+// path (H'05000000) has bank 0's then bank 1's. VRAM is kept as the 64-bit path sees it; this is where
+// a 32-bit path offset is.
+static inline uint32_t hollyVram32(uint32_t a) {
+	return ((a & 0x3FFFFC) << 1) | ((a >> 20) & 4) | (a & 3);
+}

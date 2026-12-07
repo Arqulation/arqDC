@@ -4,6 +4,7 @@
 
 #include "dc.h"
 
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -32,41 +33,154 @@ static void dcUnmapped(struct DC* dc, uint32_t a, unsigned size, bool write) {
 	}
 }
 
-// Where a physical address (29 bits) lands in the machine's memory, or NULL for what isn't there yet.
-// Area 0 holds the boot ROM and the flash; area 3 the RAM, mirrored.
+#define DC_OF_HOLLY(H) ((struct DC*) ((char*) (H) - offsetof(struct DC, holly)))
+#define DC_OF_AICA(A) ((struct DC*) ((char*) (A) - offsetof(struct DC, aica)))
+#define DC_OF_GDROM(G) ((struct DC*) ((char*) (G) - offsetof(struct DC, gdrom)))
+static inline void sh4SetIrl(struct SH4* S, unsigned level);
+static inline void sh4StopBy(struct SH4* S, uint64_t clock);
+
+// The latest the CPU runs before the machine has something to do: Holly's next event, or the end of
+// the frame.
+static void dcSchedule(struct DC* dc) {
+	uint64_t until = dc->holly.nextEvent < dc->limit ? dc->holly.nextEvent : dc->limit;
+	sh4StopBy(&dc->cpu, until);
+}
+
+#define HOLLY_NOW(H) (DC_OF_HOLLY(H)->cpu.cycles)
+#define HOLLY_IRL(H, level) sh4SetIrl(&DC_OF_HOLLY(H)->cpu, level)
+#define HOLLY_SCHEDULE(H) dcSchedule(DC_OF_HOLLY(H))
+#define HOLLY_SYSTEM_RESET(H) (DC_OF_HOLLY(H)->resetPending = true)
+#define AICA_NOW(A) (DC_OF_AICA(A)->cpu.cycles)
+#define AICA_HZ DC_CPU_HZ
+#include "aica/aica.inc"
+#include "holly/holly.inc"
+#define GDROM_INTRQ(G, asserted) hollyExternal(&DC_OF_GDROM(G)->holly, HOLLY_INT_GDROM, asserted)
+#include "gdrom/gdrom.inc"
+
+// Where a physical address (29 bits) lands in the machine's memory, or NULL for a register or what
+// isn't there. Area 0 (its upper half a copy of the lower) holds the boot ROM, the flash, the registers
+// and the sound RAM; area 1 the video RAM by its two paths; area 3 the RAM, mirrored.
 static inline uint8_t* dcMemory(struct DC* dc, uint32_t a, bool write) {
 	switch (a >> 26) {
 	case 0:
+		a &= 0x01FFFFFF;
 		if (a < 0x00200000) {
 			return write ? NULL : dc->bios + a;
 		}
 		if (a < 0x00220000) {
 			return write ? NULL : dc->flash + (a - 0x00200000);  // its write commands aren't here yet
 		}
+		if (a >= 0x00800000 && a < 0x01000000) {
+			return dc->aica.ram + (a & (AICA_RAM_SIZE - 1));
+		}
 		return NULL;
+	case 1: {
+		uint32_t offset = a & (HOLLY_VRAM_SIZE - 1);
+		return dc->holly.vram + ((a >> 24) & 1 ? hollyVram32(offset) : offset);
+	}
 	case 3: return dc->ram + (a & (DC_RAM_SIZE - 1));
 	}
 	return NULL;
 }
 
+// The registers: a word's value, of which an access of 1 or 2 bytes takes its part. False when nothing
+// answers.
+static bool dcIoRead(struct DC* dc, uint32_t a, uint32_t* v) {
+	switch (a >> 26) {
+	case 0: {
+		uint32_t w = a & 0x01FFFFFC;
+		if (w >= 0x005F7000 && w < 0x005F7100) {
+			*v = gdromRead(&dc->gdrom, w - 0x005F7000);
+			return true;
+		}
+		if (w >= 0x005F6800 && w < 0x005F8000) {
+			return hollySbRead(&dc->holly, w - 0x005F6800, v);
+		}
+		if (w >= 0x005F8000 && w < 0x005FA000) {
+			return hollyPvrRead(&dc->holly, w - 0x005F8000, v);
+		}
+		if (w >= 0x00700000 && w < 0x00708000) {
+			*v = aicaRegRead(&dc->aica, w, 4);
+			return true;
+		}
+		if (w >= 0x00710000 && w < 0x0071000C) {
+			*v = aicaRtcRead(&dc->aica, w);
+			return true;
+		}
+		return false;
+	}
+	}
+	return false;
+}
+
+static bool dcIoWrite(struct DC* dc, uint32_t a, unsigned size, uint32_t v) {
+	switch (a >> 26) {
+	case 0: {
+		uint32_t w = a & 0x01FFFFFC;
+		if (w >= 0x00700000 && w < 0x00708000) {
+			aicaRegWrite(&dc->aica, a & 0x01FFFFFF, size, v);
+			return true;
+		}
+		if (w >= 0x005F7000 && w < 0x005F7100) {
+			gdromWrite(&dc->gdrom, w - 0x005F7000, v);
+			return true;
+		}
+		// the other registers take a word; a smaller write lands in its place in it
+		uint32_t shift = (a & 3) * 8, old = 0;
+		if (size < 4 && dcIoRead(dc, a, &old)) {
+			uint32_t mask = (size == 1 ? 0xFFu : 0xFFFFu) << shift;
+			v = (old & ~mask) | ((v << shift) & mask);
+		}
+		if (w >= 0x005F6800 && w < 0x005F8000) {
+			return hollySbWrite(&dc->holly, w - 0x005F6800, v);
+		}
+		if (w >= 0x005F8000 && w < 0x005FA000) {
+			return hollyPvrWrite(&dc->holly, w - 0x005F8000, v);
+		}
+		if (w >= 0x00710000 && w < 0x0071000C) {
+			aicaRtcWrite(&dc->aica, w, v);
+			return true;
+		}
+		return false;
+	}
+	case 4:
+		// the tile accelerator's direct path to texture memory (H'11000000, and H'13000000 as
+		// SB_LMMODE1 says): SB_LMMODE0 picks the 64-bit path (0) or the 32-bit one (1)
+		if ((a & 0x03000000) == 0x01000000 || (a & 0x03000000) == 0x03000000) {
+			bool path32 = HOLLY_SB(&dc->holly, (a & 0x02000000) ? SB_LMMODE1 : SB_LMMODE0) & 1;
+			uint32_t offset = a & (HOLLY_VRAM_SIZE - 1);
+			memcpy(dc->holly.vram + (path32 ? hollyVram32(offset) : offset), &v, size);
+			return true;
+		}
+		return false;
+	}
+	return false;
+}
+
 static inline uint32_t dcRead(struct DC* dc, uint32_t a, unsigned size) {
 	const uint8_t* p = dcMemory(dc, a, false);
-	if (!p) {
+	uint32_t v = 0;
+	if (p) {
+		memcpy(&v, p, size);
+		return v;
+	}
+	if (!dcIoRead(dc, a, &v)) {
 		dcUnmapped(dc, a, size, false);
 		return 0;
 	}
-	uint32_t v = 0;
-	memcpy(&v, p, size);
+	if (size < 4) {
+		v = (v >> ((a & 3) * 8)) & (size == 1 ? 0xFFu : 0xFFFFu);
+	}
 	return v;
 }
 
 static inline void dcWrite(struct DC* dc, uint32_t a, unsigned size, uint32_t v) {
 	uint8_t* p = dcMemory(dc, a, true);
-	if (!p) {
+	if (p) {
+		memcpy(p, &v, size);
+	} else if (!dcIoWrite(dc, a, size, v)) {
 		dcUnmapped(dc, a, size, true);
-		return;
 	}
-	memcpy(p, &v, size);
 }
 
 static inline uint64_t dcRead64(struct DC* dc, uint32_t a) {
@@ -148,26 +262,104 @@ bool dcLoadFlash(struct DC* dc, const uint8_t* data, size_t size) {
 	return true;
 }
 
+// Power-on, or SB_SFRES's reset (which keeps the RAM)
+static void dcResetParts(struct DC* dc) {
+	dc->resetPending = false;
+	sh4Reset(&dc->cpu);
+	aicaReset(&dc->aica);
+	hollyReset(&dc->holly);
+	gdromReset(&dc->gdrom);
+}
+
 void dcReset(struct DC* dc) {
 	memset(dc->ram, 0, sizeof(dc->ram));
 	dc->frames = 0;
+	dc->limit = SH4_NEVER;
 	dc->unmappedCount = dc->unmappedKept = 0;
 	memset(dc->unmapped, 0, sizeof(dc->unmapped));
 	dc->serialLength = 0;
-	sh4Reset(&dc->cpu);
+	dcResetParts(dc);
+}
+
+void dcSetClock(struct DC* dc, uint32_t seconds) {
+	dc->aica.rtc = seconds;
+	dc->aica.rtcSince = dc->cpu.cycles;
+}
+
+// An instruction, then what the machine has to do by the clock it ends at.
+static inline void dcRun(struct DC* dc) {
+	sh4Step(&dc->cpu);
+	if (dc->cpu.cycles >= dc->holly.nextEvent) {
+		hollyEvents(&dc->holly);
+	}
+	if (dc->resetPending) {
+		dcResetParts(dc);
+	}
 }
 
 void dcRunFrame(struct DC* dc) {
-	uint64_t end = dc->cpu.cycles + DC_FRAME_CLOCKS;
-	sh4StopBy(&dc->cpu, end);
-	while (dc->cpu.cycles < end) {
-		sh4Step(&dc->cpu);
+	uint64_t fields = dc->holly.fields;
+	dc->limit = dc->cpu.cycles + 2 * DC_FRAME_CLOCKS;
+	dcSchedule(dc);
+	while (dc->holly.fields == fields && dc->cpu.cycles < dc->limit) {
+		dcRun(dc);
 	}
+	dc->limit = SH4_NEVER;
+	dcSchedule(dc);
 	++dc->frames;
 }
 
 void dcStep(struct DC* dc) {
-	sh4Step(&dc->cpu);
+	dcRun(dc);
+}
+
+// FB_R_CTRL: bit 0 the output on, bits 2-3 the format (0: RGB 555, 1: RGB 565, 2: RGB 888 packed in 3
+// bytes, 3: RGB 888 in 4), bits 4-6 what fills a 16-bit format's low bits. FB_R_SIZE: the line's 32-bit
+// words less 1 (bits 0-9), the lines less 1 (10-19), and the words from a line's end to the next one's
+// start plus 1 (20-29). (KallistiOS's video.c sets them this way.)
+bool dcFramebuffer(struct DC* dc, uint32_t* pixels, unsigned* width, unsigned* height) {
+	const struct Holly* H = &dc->holly;
+	uint32_t control = HOLLY_PVR(H, PVR_FB_R_CTRL), size = HOLLY_PVR(H, PVR_FB_R_SIZE);
+	unsigned format = (control >> 2) & 3, fill = (control >> 4) & 7;
+	static const unsigned bytes[4] = { 2, 2, 3, 4 };
+	uint32_t words = (size & 0x3FF) + 1, lines = ((size >> 10) & 0x3FF) + 1, skip = ((size >> 20) & 0x3FF);
+	bool interlaced = HOLLY_PVR(H, PVR_SPG_CONTROL) & 0x10;
+	unsigned w = words * 4 / bytes[format], h = lines * (interlaced ? 2 : 1);
+	*width = w;
+	*height = h;
+	if (!(control & 1) || (uint64_t) w * h > DC_SHOT_MAX) {
+		return false;
+	}
+	uint32_t stride = (words + (skip ? skip - 1 : 0)) * 4;
+	for (unsigned y = 0; y < h; ++y) {
+		uint32_t start = interlaced && (y & 1) ? HOLLY_PVR(H, PVR_FB_R_SOF2) : HOLLY_PVR(H, PVR_FB_R_SOF1);
+		uint32_t line = start + (interlaced ? y / 2 : y) * stride;
+		for (unsigned x = 0; x < w; ++x) {
+			uint32_t a = line + x * bytes[format], v = 0;
+			for (unsigned i = 0; i < bytes[format]; ++i) {
+				v |= (uint32_t) H->vram[hollyVram32((a + i) & (HOLLY_VRAM_SIZE - 1))] << (8 * i);
+			}
+			uint32_t r, g, b;
+			switch (format) {
+			case 0:
+				r = ((v >> 10) & 31) << 3 | fill;
+				g = ((v >> 5) & 31) << 3 | fill;
+				b = (v & 31) << 3 | fill;
+				break;
+			case 1:
+				r = ((v >> 11) & 31) << 3 | fill;
+				g = ((v >> 5) & 63) << 2 | (fill & 3);
+				b = (v & 31) << 3 | fill;
+				break;
+			default:
+				r = (v >> 16) & 255;
+				g = (v >> 8) & 255;
+				b = v & 255;
+			}
+			pixels[y * w + x] = r << 16 | g << 8 | b;
+		}
+	}
+	return true;
 }
 
 uint16_t dcPeek(struct DC* dc, uint32_t address) {

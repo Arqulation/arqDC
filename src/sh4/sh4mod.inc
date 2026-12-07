@@ -373,6 +373,9 @@ static uint32_t sh4ModuleRead(struct SH4* S, uint32_t a, unsigned size, bool* kn
 // registers take a word with B'10100101 in the upper byte (B'101001 in the upper 6 bits for RFCR), and
 // the watchdog's H'5A (WTCNT) or H'A5 (WTCSR): other writes are ignored (13.2.15, 10.5).
 static bool sh4ModuleWrite(struct SH4* S, uint32_t a, unsigned size, uint32_t v) {
+	if ((a & 0xFFFB0000) == 0xFF900000) {
+		return true;  // SDMR2 and SDMR3 (13.2.10): the address sets the SDRAM's mode, which isn't modelled
+	}
 	switch (a) {
 	case 0xFF200000: S->bara = v; return true;
 	case 0xFF200004: S->bamra = (uint8_t) v; return true;

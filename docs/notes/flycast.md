@@ -58,3 +58,49 @@ The BIOS's first wait is on this unit (dcrun stops there).
   (`docs/OPEN.md` 10). On NAOMI the port reads the board's ID.
 - The other registers are plain storage with the manual's reset values and writable bits (BCR1 writable
   bits H'033EFFFD, BCR2 H'3FFD, WCR1 H'77777777, WCR2 H'FFFEEFFF).
+
+## Holly's system block (`hw/holly/`)
+
+- `sb.cpp` lists the system block's registers with their names (SB_C2DSTAT ... SB_PDLEND), which bits
+  each keeps and which are read or write only; arqDC's `hollySbBits()` takes the same list, checked
+  against KallistiOS's addresses where it has them (`dc/asic.h`, `hardware/g2dma.c`, `dc/maple.h`). Its
+  power-on values: SB_SBREV H'0B, SB_G2ID H'12, SB_G1SYSM 1, SB_TFREM 8, SB_PDAPRO and SB_GDAPRO H'7F00.
+  SB_FFST always reads 0. SB_SFRES resets the machine on H'7611. A few registers are written with 0 by
+  the BIOS and nothing more is known (H'005F68A4, 68AC, 78A0-78B8); H'005F74E4 takes the GD-ROM's unlock
+  code.
+- `holly_intc.cpp`: the three status registers and nine masks; a level's request is any status bit
+  under its mask; SB_ISTNRM's bits 30 and 31 read whether SB_ISTEXT and SB_ISTERR have anything set;
+  writing 1 clears SB_ISTNRM's and SB_ISTERR's bits; SB_ISTEXT isn't cleared by writing (its sources
+  are). Levels 6, 4 and 2 are IRL 9, 11 and 13. KallistiOS agrees (`hardware/asic.c`).
+- MAME (`src/mame/sega/powervr2.cpp`) gives the PowerVR2's ID H'17FD11DB and revision H'11 too.
+
+## The SPG (`hw/pvr/spg.cpp`)
+
+A line is SPG_LOAD.hcount + 1 clocks of 27 MHz, or 13.5 MHz with FB_R_CTRL.vclk_div clear, as arqDC.
+Interlaced, Flycast halves the line and runs all vcount + 1 lines in each field, so the vblank-in line
+(260 for NTSC) comes halfway down the field; MAME doubles the interrupt lines instead. arqDC counts
+lines in the field (`docs/OPEN.md` 11). The field number flips at line 0 when interlaced. SPG_STATUS's
+bits: line, field, blank, hsync, vsync.
+
+## The GD-ROM drive (`hw/gdrom/gdromv3.cpp`)
+
+The registers are ATA's at H'005F7000 + 4 n: alternate status / device control (H'18), data (H'80),
+error / features (H'84), interrupt reason / sector count (H'88), sector number (H'8C: the disc's format
+above, the drive's state below), byte count (H'90, H'94), drive select (H'98), status / command (H'9C).
+Reading the status register clears the interrupt (SB_ISTEXT bit 0). The ATA commands Flycast takes:
+NOP (aborted), H'08 reset (the ATAPI signature H'EB14 in the byte count), H'90, H'A0 packet, Sega's
+H'A1 identify (80 bytes: "SE", "CD-ROM DRIVE", "6.43"), H'EC (aborted with the signature), H'EF set
+features. A packet's 12 bytes are written as 6 words; data goes to the host with IO set and CoD clear,
+DRQ and an interrupt; the command ends with IO, CoD and DRDY set and an interrupt. Sega's packet
+commands: H'00 TEST_UNIT, H'10 REQ_STAT (10 bytes), H'11 REQ_MODE and H'12 SET_MODE (a 32-byte block,
+10 settable), H'13 REQ_ERROR (H'F0, sense key, additional code and qualifier; then cleared), H'14
+GET_TOC, H'15 REQ_SES, H'16 CD_OPEN, H'20 to H'22 play, seek, scan, H'30 and H'31 reads, H'40 GET_SCD,
+H'70 and H'71 (the disc's check: H'71 answers a block Flycast captured from a drive). Device control is
+ignored ("not implemented on Dreamcast"). arqDC's drive, with no disc yet, follows this protocol
+(`docs/OPEN.md` 13 for where it and MAME's `src/devices/bus/ata/gdrom.cpp` differ).
+
+## The CPU's version register (`hw/sh4/modules/ccn.cpp`)
+
+H'FF000030 reads H'040205C1, "what a real SH7091 in a Dreamcast returns" (and H'040204D0 on one PAL
+console); later NAOMI BIOSes check it. The hardware manual's appendix J gives the SH7750's as
+H'040205xx. PRR (H'FF000044) reads 0.

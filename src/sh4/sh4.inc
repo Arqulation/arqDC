@@ -260,6 +260,10 @@ static uint32_t sh4P4Read(struct SH4* S, uint32_t a, unsigned size) {
 	case 0xFF000020: return S->tra;
 	case 0xFF000024: return S->expevt;
 	case 0xFF000028: return S->intevt;
+	// PVR (appendix J): the SH7750's version, H'040205xx, its low byte as a Dreamcast's SH7091 reads
+	// (Flycast's note: docs/notes/flycast.md); PRR (H'FF000044) is undefined on the SH7750
+	case 0xFF000030: return 0x040205C1;
+	case 0xFF000044: return 0;
 	case 0xFF000034: return S->ptea;
 	case 0xFF000038: return S->qacr[0];
 	case 0xFF00003C: return S->qacr[1];

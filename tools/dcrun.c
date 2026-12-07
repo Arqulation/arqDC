@@ -2,10 +2,11 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
-// dcrun --bios folder [--frames n] [--trace n]
+// dcrun --bios folder [--frames n] [--trace n] [--shot file.ppm]
 // Runs the Dreamcast headless from its boot ROM (dc_boot.bin, and dc_flash.bin if it is there, in the
 // folder given) and says where the CPU got to: its registers, and the addresses it read or wrote that
-// no part of the machine answers yet. With --trace, the first n instructions as they run.
+// no part of the machine answers yet. With --trace, the first n instructions as they run; with --shot,
+// the framebuffer at the end, as a PPM picture.
 //
 // Discs aren't read yet, so it takes no game: the BIOS runs alone.
 
@@ -38,12 +39,15 @@ static uint8_t* readFile(const char* folder, const char* name, size_t* size) {
 
 int main(int argc, char** argv) {
 	const char* bios = NULL;
+	const char* shot = NULL;
 	long frames = 60, trace = 0;
 	for (int i = 1; i < argc; ++i) {
 		if (!strcmp(argv[i], "--bios") && i + 1 < argc) {
 			bios = argv[++i];
 		} else if (!strcmp(argv[i], "--frames") && i + 1 < argc) {
 			frames = strtol(argv[++i], NULL, 0);
+		} else if (!strcmp(argv[i], "--shot") && i + 1 < argc) {
+			shot = argv[++i];
 		} else if (!strcmp(argv[i], "--trace") && i + 1 < argc) {
 			trace = strtol(argv[++i], NULL, 0);
 		} else {
@@ -52,7 +56,7 @@ int main(int argc, char** argv) {
 		}
 	}
 	if (!bios) {
-		fprintf(stderr, "usage: dcrun --bios folder [--frames n] [--trace n]\n");
+		fprintf(stderr, "usage: dcrun --bios folder [--frames n] [--trace n] [--shot file.ppm]\n");
 		return 2;
 	}
 	struct DC* dc = dcCreate();
@@ -117,6 +121,26 @@ int main(int argc, char** argv) {
 	for (uint32_t i = 0; i < shown; ++i) {
 		const struct DCUnmapped* u = &sorted[i];
 		printf("  %-5s %u bytes at %08X  x%u\n", u->write ? "write" : "read", (unsigned) u->size, (unsigned) u->address, (unsigned) u->count);
+	}
+	if (shot) {
+		static uint32_t pixels[DC_SHOT_MAX];
+		unsigned w, h;
+		if (!dcFramebuffer(dc, pixels, &w, &h)) {
+			printf("no picture: the video output is off (or %ux%u is too big)\n", w, h);
+		} else {
+			FILE* f = fopen(shot, "wb");
+			if (!f) {
+				fprintf(stderr, "dcrun: can't write %s\n", shot);
+				return 1;
+			}
+			fprintf(f, "P6\n%u %u\n255\n", w, h);
+			for (unsigned i = 0; i < w * h; ++i) {
+				uint8_t rgb[3] = { (uint8_t) (pixels[i] >> 16), (uint8_t) (pixels[i] >> 8), (uint8_t) pixels[i] };
+				fwrite(rgb, 1, 3, f);
+			}
+			fclose(f);
+			printf("picture: %ux%u in %s\n", w, h, shot);
+		}
 	}
 	dcDestroy(dc);
 	return 0;
