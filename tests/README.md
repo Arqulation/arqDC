@@ -7,7 +7,8 @@ MAC.L's table), the exceptions of section 5 (TRAPA, illegal and slot illegal ins
 errors, the FPU disabled, a manual reset when SR.BL is set), the delay slots, the register banks, RTE,
 SLEEP and interrupts, the CCN's registers and the store queues, and the FPU's rounding, exceptions,
 conversions, FSCA (a few of the chip's values, rounding toward zero, its inexact and its trap, PR set),
-FIPR, FTRV and paired moves. It needs nothing outside the repository.
+FIPR, FTRV and FSRRA (a few values, and their cause bits and traps as measured on a console, PR set) and
+paired moves. It needs nothing outside the repository.
 
 ## sh4sst
 
@@ -35,12 +36,12 @@ differ (the comment at the top of `sh4sst.c` has the details):
 - **FAIL**: anything else. There are none now.
 
 The last line has a hash of every state the interpreter left: x86-64 and AArch64 (static, under
-qemu-aarch64) give the same one, `8B642419293A9B25` for the commit above. FSCA's file is all **flags**:
+qemu-aarch64) give the same one, `997908DF2EB9C41A` for the commit above. FSCA's file is all **flags**:
 the same values as the set, which never raises FSCA's inexact.
 
 ## fscatest
 
-FSCA (`src/sh4/sh4fsca.h`) against the sines a console's FSCA gives: `fscatest <file>`, the file being 32768
+FSCA (`src/sh4/sh4fipr.h`) against the sines a console's FSCA gives: `fscatest <file>`, the file being 32768
 little-endian singles for the angles 0 to H'7FFF, rounding to nearest. All of them have to match, bit for
 bit; ctest runs it when CMake was given `-DARQ_DC_FSCA=<file>`.
 

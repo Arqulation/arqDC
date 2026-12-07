@@ -31,7 +31,7 @@
 
 #include "sh4.h"
 #include "sh4fpu.h"
-#include "sh4fsca.h"
+#include "sh4fipr.h"
 
 #ifndef SH4_IO_READ
 #define SH4_IO_READ(S, address, size) 0u
@@ -760,62 +760,6 @@ static bool sh4Fcmp(struct SH4* S, bool gt, unsigned n, unsigned m) {
 	bool t = gt ? x > y : x == y;  // a quiet NaN compares unequal
 	S->regs.sr = (S->regs.sr & ~SH4_SR_T) | t;
 	return true;
-}
-
-// FIPR's sum of four products, as section 9's fipr() describes it (a description the manual says is
-// simpler than the hardware): each product exact, then cut to 29 significant bits with a half-unit
-// added below them, summed in double precision, cut to 29 bits again and rounded to single. Gives the
-// result's bits and the exception bits raised; *trapping says whether those would trap.
-static uint32_t sh4FiprValue(struct SH4* S, const uint32_t* v, const uint32_t* w, unsigned* cause, bool* trapping) {
-	bool dn = FPU_DN;
-	int tv[4], tw[4];
-	bool snan = false, qnan = false, invalid = false, pinf = false, ninf = false;
-	for (int i = 0; i < 4; ++i) {
-		tv[i] = sh4TypeS(v[i], dn);
-		tw[i] = sh4TypeS(w[i], dn);
-		snan |= tv[i] == SH4_FP_SNAN || tw[i] == SH4_FP_SNAN;
-		qnan |= tv[i] == SH4_FP_QNAN || tw[i] == SH4_FP_QNAN;
-		bool inf = sh4IsInf(tv[i]) || sh4IsInf(tw[i]);
-		if (inf && (sh4IsZero(tv[i]) || sh4IsZero(tw[i]))) {
-			invalid = true;
-		} else if (inf) {
-			if ((v[i] ^ w[i]) >> 31) {
-				ninf = true;
-			} else {
-				pinf = true;
-			}
-		}
-	}
-	*cause = 0;
-	*trapping = false;
-	if (snan || invalid) {
-		*cause = SH4_FPE_V;
-		*trapping = FPU_ENABLED(SH4_FPE_V);
-		return SH4_QNAN_S;
-	}
-	if (qnan) {
-		return SH4_QNAN_S;
-	}
-	if (pinf && ninf) {
-		*cause = SH4_FPE_V;
-		*trapping = FPU_ENABLED(SH4_FPE_V);
-		return SH4_QNAN_S;
-	}
-	if (pinf || ninf) {
-		return ninf ? 0xFF800000 : 0x7F800000;
-	}
-	double p[4];
-	for (int i = 0; i < 4; ++i) {
-		double d = (double) sh4ValueS(v[i], tv[i]) * sh4ValueS(w[i], tw[i]);
-		p[i] = sh4D((sh4DBits(d) & 0xFFFFFFFFFF000000ull) | 0x00800000);
-	}
-	double sum = p[0] + ((p[1] + p[2]) + p[3]);
-	sum = sh4D(sh4DBits(sum) & 0xFFFFFFFFFF800000ull);
-	bool inexact;
-	float r = sh4RoundS(sum, 0, FPU_RZ, &inexact);
-	*cause = sh4CheckS(S, &r, true);
-	*trapping = FPU_ENABLED(SH4_FPE_O | SH4_FPE_U | SH4_FPE_I);
-	return sh4FBits(r);
 }
 
 // ---- Execution
@@ -1577,35 +1521,44 @@ static bool sh4Execute(struct SH4* S, uint32_t pc, uint32_t op, bool slot) {
 		break;
 	}
 	case SH4_OP_FIPR: {
-		unsigned n = (op >> 8) & 12, m = (op >> 6) & 12;
-		unsigned cause;
-		bool trapping;
+		// FVm . FVn into FR[n + 3], by the FIPR block (sh4fipr.h). As measured on a console (sh4fipr.h's
+		// source): a trap on invalid only when it is raised, but whenever inexact, underflow or overflow is
+		// enabled, leaving FR[n + 3] alone; with PR set, nothing at all but a trap if inexact is enabled.
+		if (PR_SET) {
+			if (FPU_ENABLED(SH4_FPE_I)) {
+				return sh4FpuTrap(S);
+			}
+			break;
+		}
+		unsigned n = (op >> 8) & 12, m = (op >> 6) & 12, cause;
+		uint32_t r = sh4FiprDot(&S->regs.fr[m], 1, &S->regs.fr[n], 1, FPU_RZ, FPU_DN, &cause);
 		sh4FpuBegin(S);
-		uint32_t r = sh4FiprValue(S, &S->regs.fr[m], &S->regs.fr[n], &cause, &trapping);
 		sh4FpuSet(S, cause);
-		if (trapping) {
+		if (FPU_ENABLED(SH4_FPE_I | SH4_FPE_U | SH4_FPE_O | (cause & SH4_FPE_V))) {
 			return sh4FpuTrap(S);
 		}
 		S->regs.fr[n + 3] = r;
 		break;
 	}
 	case SH4_OP_FTRV: {
-		// Four FIPRs of XMTRX's rows (XF[i], XF[i + 4], XF[i + 8], XF[i + 12]) with FVn, none of them
-		// trapping; then a trap if invalid, overflow, underflow or inexact is enabled.
-		unsigned n = (op >> 8) & 12;
-		uint32_t v[4], row[4], r[4];
-		unsigned all = 0;
-		memcpy(v, &S->regs.fr[n], sizeof(v));
-		sh4FpuBegin(S);
-		for (int i = 0; i < 4; ++i) {
-			for (int j = 0; j < 4; ++j) {
-				row[j] = S->regs.xf[i + 4 * j];
+		// XMTRX times FVn: four of FIPR's inner products, of FVn with XMTRX's rows (XF[i], XF[i + 4],
+		// XF[i + 8], XF[i + 12]), FVn being the multiplicand. As measured: the four rows' causes together, and
+		// a trap whenever invalid, overflow, underflow or inexact is enabled, leaving FVn alone; with PR set,
+		// nothing at all but the same trap.
+		if (PR_SET) {
+			if (FPU_ENABLED(SH4_FPE_V | SH4_FPE_O | SH4_FPE_U | SH4_FPE_I)) {
+				return sh4FpuTrap(S);
 			}
+			break;
+		}
+		unsigned n = (op >> 8) & 12, all = 0;
+		uint32_t r[4];
+		for (int i = 0; i < 4; ++i) {
 			unsigned cause;
-			bool trapping;
-			r[i] = sh4FiprValue(S, row, v, &cause, &trapping);
+			r[i] = sh4FiprDot(&S->regs.fr[n], 1, &S->regs.xf[i], 4, FPU_RZ, FPU_DN, &cause);
 			all |= cause;
 		}
+		sh4FpuBegin(S);
 		sh4FpuSet(S, all);
 		if (FPU_ENABLED(SH4_FPE_V | SH4_FPE_O | SH4_FPE_U | SH4_FPE_I)) {
 			return sh4FpuTrap(S);
@@ -1614,8 +1567,8 @@ static bool sh4Execute(struct SH4* S, uint32_t pc, uint32_t op, bool slot) {
 		break;
 	}
 	case SH4_OP_FSCA: {
-		// The SH7091's sine and cosine of FPUL's angle into FRn and FRn+1 (n even), as sh4fsca.h computes
-		// them. As measured on a console (sh4fsca.h's source): always inexact, with a trap whenever that
+		// The SH7091's sine and cosine of FPUL's angle into FRn and FRn+1 (n even), as sh4fipr.h computes
+		// them. As measured on a console (sh4fipr.h's source): always inexact, with a trap whenever that
 		// is enabled, leaving FRn and FRn+1 alone; with PR set, nothing at all but the same trap.
 		if (PR_SET) {
 			if (FPU_ENABLED(SH4_FPE_I)) {
@@ -1634,30 +1587,24 @@ static bool sh4Execute(struct SH4* S, uint32_t pc, uint32_t op, bool slot) {
 		break;
 	}
 	case SH4_OP_FSRRA: {
-		// The SH7091's reciprocal square root: 1/sqrt(FRn), rounded to nearest, as the SH-4A manual
-		// describes its own (inexact always; a zero divides by zero; a negative number is invalid)
-		uint32_t v = FRN;
-		int t = sh4TypeS(v, FPU_DN);
-		sh4FpuBegin(S);
-		switch (t) {
-		case SH4_FP_NORM:
-			if (v >> 31) {
-				return sh4FpuInvalidS(S, &FRN);
+		// The SH7091's reciprocal square root of FRn, as sh4fipr.h computes it, with the cause bits it gives
+		// (always inexact for a positive normal number). As measured on a console: a trap on any cause bit
+		// that is enabled, on the FPU error, and whenever inexact is enabled, leaving FRn alone; with PR set,
+		// nothing at all but a trap if inexact is enabled.
+		if (PR_SET) {
+			if (FPU_ENABLED(SH4_FPE_I)) {
+				return sh4FpuTrap(S);
 			}
-			sh4FpuSet(S, SH4_FPE_I);
-			FRN = sh4FBits((float) (1.0 / sqrt((double) sh4F(v))));
 			break;
-		case SH4_FP_PZERO:
-		case SH4_FP_NZERO: return sh4FpuDivZeroS(S, &FRN, v & 0x80000000);
-		case SH4_FP_PINF: FRN = 0; break;
-		case SH4_FP_QNAN: FRN = SH4_QNAN_S; break;
-		case SH4_FP_DENORM:
-			if (!(v >> 31)) {
-				return sh4FpuError(S);
-			}
-			return sh4FpuInvalidS(S, &FRN);
-		default: return sh4FpuInvalidS(S, &FRN);
 		}
+		unsigned cause;
+		uint32_t r = sh4Fsrra(FRN, FPU_RZ, FPU_DN, &cause);
+		sh4FpuBegin(S);
+		sh4FpuSet(S, cause);
+		if ((cause & SH4_FPE_E) || FPU_ENABLED((cause & 0x1F) | SH4_FPE_I)) {
+			return sh4FpuTrap(S);
+		}
+		FRN = r;
 		break;
 	}
 	case SH4_OP_FRCHG: sh4SetFPSCR(S, S->regs.fpscr ^ SH4_FPSCR_FR); break;

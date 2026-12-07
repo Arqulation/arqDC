@@ -2,7 +2,7 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
-// FSCA (src/sh4/sh4fsca.h) against a table of sines read from a console: fscatest <file>, the file being
+// FSCA (src/sh4/sh4fipr.h) against a table of sines read from a console: fscatest <file>, the file being
 // the 32768 singles (little-endian) the SH7091's FSCA gives for the angles 0 to H'7FFF, rounding to
 // nearest (tests/README.md says where it comes from). Every value has to match, bit for bit. The last
 // line is a hash of every result, sine and cosine, both rounding modes, all 65536 angles, which has to be
@@ -11,7 +11,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#include "sh4/sh4fsca.h"
+#include "sh4/sh4fipr.h"
 
 int main(int argc, char** argv) {
 	if (argc != 2) {

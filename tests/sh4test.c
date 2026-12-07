@@ -721,6 +721,52 @@ static void testFpuMoves(void) {
 	}
 	one(0xF4ED);  // FIPR FV0,FV4
 	CHECK("FIPR", cpu.regs.fr[7], f2u(70.0f));
+	// The rest of FIPR's, FTRV's and FSRRA's checks are as measured on a console (src/sh4/sh4fipr.h's
+	// source). A finite FIPR is always inexact, even when exact.
+	CHECK("FIPR's inexact", cause(), SH4_FPE_I);
+	// with underflow enabled, a trap whether or not it underflows, leaving FR7 alone
+	fresh();
+	fpscr(SH4_FPE_U << SH4_FPSCR_ENABLE_SHIFT);
+	cpu.regs.fr[0] = cpu.regs.fr[4] = f2u(1.0f);
+	cpu.regs.fr[7] = 0x12345678;
+	one(0xF4ED);
+	CHECK("FIPR with U enabled traps", cpu.expevt, SH4_EXC_FPU);
+	CHECK("FIPR's trap leaves FR7", cpu.regs.fr[7], 0x12345678);
+	CHECK("FIPR's trap sets the cause", cause(), SH4_FPE_I);
+	// an exact zero sum: +0, inexact and underflow
+	fresh();
+	cpu.regs.fr[0] = f2u(-1.0f);
+	cpu.regs.fr[1] = cpu.regs.fr[4] = cpu.regs.fr[5] = f2u(1.0f);
+	cpu.regs.fr[7] = 0x12345678;
+	one(0xF4ED);
+	CHECK("FIPR's zero", cpu.regs.fr[7], 0);
+	CHECK("FIPR's zero underflows", cause(), SH4_FPE_I | SH4_FPE_U);
+	// two infinities of the same sign take product 0's sign: -1 + inf + inf is -inf
+	fresh();
+	cpu.regs.fr[0] = f2u(-1.0f);
+	cpu.regs.fr[1] = cpu.regs.fr[2] = 0x7F800000;
+	cpu.regs.fr[4] = cpu.regs.fr[5] = cpu.regs.fr[6] = f2u(1.0f);
+	one(0xF4ED);
+	CHECK("FIPR's infinities", cpu.regs.fr[7], 0xFF800000);
+	CHECK("FIPR's infinities: no cause", cause(), 0);
+	// infinity times zero
+	fresh();
+	cpu.regs.fr[0] = 0x7F800000;
+	one(0xF4ED);
+	CHECK("FIPR of infinity times zero", cpu.regs.fr[7], 0x7FBFFFFF);
+	CHECK("FIPR of infinity times zero: invalid", cause(), SH4_FPE_V);
+	// PR set: nothing at all, but a trap if inexact is enabled
+	fresh();
+	fpscr(SH4_FPSCR_PR);
+	cpu.regs.fr[0] = cpu.regs.fr[4] = f2u(1.0f);
+	one(0xF4ED);
+	CHECK("FIPR with PR set", cpu.regs.fr[7], 0);
+	CHECK("FIPR with PR set: no cause", cause(), 0);
+	CHECK("FIPR with PR set: no trap", exceptions, 0);
+	fresh();
+	fpscr(SH4_FPSCR_PR | SH4_FPE_I << SH4_FPSCR_ENABLE_SHIFT);
+	one(0xF4ED);
+	CHECK("FIPR with PR set and I enabled traps", cpu.expevt, SH4_EXC_FPU);
 	// FTRV with the identity
 	fresh();
 	for (int i = 0; i < 16; ++i) {
@@ -733,6 +779,56 @@ static void testFpuMoves(void) {
 	for (int i = 0; i < 4; ++i) {
 		CHECK("FTRV by the identity", cpu.regs.fr[8 + i], f2u((float) (i * 3 - 4)));
 	}
+	CHECK("FTRV's inexact", cause(), SH4_FPE_I);
+	// PR set: nothing at all, but a trap if invalid, overflow, underflow or inexact is enabled
+	fresh();
+	fpscr(SH4_FPSCR_PR | SH4_FPE_V << SH4_FPSCR_ENABLE_SHIFT);
+	cpu.regs.xf[0] = cpu.regs.fr[8] = f2u(1.0f);
+	one(0xF9FD);
+	CHECK("FTRV with PR set and V enabled traps", cpu.expevt, SH4_EXC_FPU);
+	CHECK("FTRV with PR set leaves FR8", cpu.regs.fr[8], f2u(1.0f));
+	CHECK("FTRV with PR set: no cause", cause(), 0);
+	// FSRRA
+	static const struct {
+		uint32_t in, out, cause;
+	} fsrra[] = {
+		{ 0x40800000, 0x3F000000, SH4_FPE_I },  // 4: 0.5, and inexact
+		{ 0x3F800000, 0x3F800000, SH4_FPE_I },  // 1
+		{ 0x40000000, 0x3F3504F3, SH4_FPE_I },  // 2
+		{ 0x7F800000, 0x00000000, 0 },          // +infinity: +0
+		{ 0x80000000, 0xFF800000, SH4_FPE_Z },  // -0: -infinity
+		{ 0xBF800000, 0x7FBFFFFF, SH4_FPE_V },  // -1
+		{ 0x7FC00000, 0x7FBFFFFF, SH4_FPE_V },  // a signaling NaN
+	};
+	for (size_t i = 0; i < sizeof(fsrra) / sizeof(fsrra[0]); ++i) {
+		fresh();
+		cpu.regs.fr[3] = fsrra[i].in;
+		one(0xF37D);  // FSRRA FR3
+		CHECK("FSRRA", cpu.regs.fr[3], fsrra[i].out);
+		CHECK("FSRRA's cause", cause(), fsrra[i].cause);
+	}
+	// a positive denormalized number with DN clear: the FPU error, which traps
+	fresh();
+	cpu.regs.fr[3] = 0x00000001;
+	one(0xF37D);
+	CHECK("FSRRA of a denormalized number traps", cpu.expevt, SH4_EXC_FPU);
+	CHECK("FSRRA's FPU error", cause(), SH4_FPE_E);
+	CHECK("FSRRA's trap leaves FR3", cpu.regs.fr[3], 0x00000001);
+	// with inexact enabled, a trap on every operand
+	fresh();
+	fpscr(SH4_FPE_I << SH4_FPSCR_ENABLE_SHIFT);
+	cpu.regs.fr[3] = 0x7F800000;
+	one(0xF37D);
+	CHECK("FSRRA with I enabled traps", cpu.expevt, SH4_EXC_FPU);
+	CHECK("FSRRA's trap leaves FR3 alone", cpu.regs.fr[3], 0x7F800000);
+	// PR set: nothing at all
+	fresh();
+	fpscr(SH4_FPSCR_PR);
+	cpu.regs.fr[3] = f2u(4.0f);
+	one(0xF37D);
+	CHECK("FSRRA with PR set", cpu.regs.fr[3], f2u(4.0f));
+	CHECK("FSRRA with PR set: no cause", cause(), 0);
+	CHECK("FSRRA with PR set: no trap", exceptions, 0);
 }
 
 int main(void) {

@@ -21,15 +21,15 @@ Section numbers are the SH-4 Software Manual's (REJ09B0318-0600).
 
 ## What the manual leaves undefined
 
-5. **FPU instructions in the other precision**: FCNVSD and FCNVDS with FPSCR.PR clear; FMAC, FIPR, FTRV
-   and FSRRA with it set; FPSCR.PR and FPSCR.SZ both set. arqDC does the defined form (the double
-   conversions; the single arithmetic; FMOV's pairs). The SingleStepTests set does nothing for FCNVSD and
-   FCNVDS. A test on a console would settle it. FSCA with PR set does nothing at all (but traps if
-   inexact is enabled), as measured on a console by the model `src/sh4/sh4fsca.h` follows (6); the same
-   author measured FIPR, FTRV and FSRRA with PR set too (nothing done), not yet used here.
+5. **FPU instructions in the other precision**: FCNVSD and FCNVDS with FPSCR.PR clear; FMAC with it
+   set; FPSCR.PR and FPSCR.SZ both set. arqDC does the defined form (the double conversions; the single
+   arithmetic; FMOV's pairs). The SingleStepTests set does nothing for FCNVSD and FCNVDS. A test on a
+   console would settle it. FSCA, FIPR, FTRV and FSRRA with PR set are settled: they do nothing at all,
+   as measured on a console by the model `src/sh4/sh4fipr.h` follows (6), but FSCA, FIPR and FSRRA trap
+   if inexact is enabled, and FTRV if invalid, overflow, underflow or inexact is.
 6. **FSCA's values: settled.** The SH7091's method is Hitachi's (US patent 6,327,605): 64 nodes a turn,
    a 17-word table of sines, and a cubic in the offset from the nearest node, evaluated on FIPR's
-   truncated multipliers, then rounded once to single precision by FPSCR.RM. `src/sh4/sh4fsca.h` follows
+   truncated multipliers, then rounded once to single precision by FPSCR.RM. `src/sh4/sh4fipr.h` follows
    Stefanos Kornilios Mitsis Poiitidis's bit-exact model of it (MIT; Jake's decision, 7 December 2026,
    after our own fit had reproduced the first node's constants from the dump but not the multiplier's
    truncation), and matches the console's table of 32768 sines (`fsca-table.bin`) bit for bit
@@ -37,17 +37,27 @@ Section numbers are the SH-4 Software Manual's (REJ09B0318-0600).
    turn on; the sine of a half turn is +0 (Flycast gives -0); FSCA always raises inexact and traps if it
    is enabled; FPUL's upper 16 bits are ignored. The rounding toward zero and the cosines are the model's
    (checked on a console by its author); the table only covers rounding to nearest and the sines.
-7. **FSRRA's values.** arqDC gives 1/sqrt(x) rounded to nearest; so does Flycast (single precision on
-   the host). The chip's is an approximation whose error the manual doesn't give. The model FSCA follows
-   (6) has a bit-exact FSRRA too (a 34-word table and a cubic on the same multipliers), checked on a
-   console by its author: the same choice as FSCA's, for Jake.
-8. **FIPR and FTRV** (9.31, 9.47). The manual describes the steps (products cut to 28 bits, aligned to
-   30, added, rounded) and says the result differs from FMUL and FADD. arqDC follows the description.
-   Where the SingleStepTests set's result is more than its tolerance away, sh4sst checks that arqDC's is
-   within two units in the last place of the exact sum (or overflows where that does). Flycast sums in
-   double precision and rounds once. Console results would pin the last bit: the model FSCA follows (6)
-   has bit-exact FIPR and FTRV, with their FPSCR behaviour, checked on a console by its author (the
-   products from the same truncated Booth multiplier, aligned by truncation, rounded once).
+7. **FSRRA's values: settled.** The chip's is an approximation whose error the manual doesn't give;
+   Flycast gives 1/sqrt(x) rounded to nearest (single precision on the host). `src/sh4/sh4fipr.h` follows
+   the same model's FSRRA (Jake's decision, 7 December 2026, the same as FSCA's): 17 nodes for each
+   parity of the exponent, a 34-word table, and a cubic in the offset from the nearest node on the same
+   multipliers, rounded by FPSCR.RM. Its author checked it on a console against every positive normal
+   operand rounding to nearest, and [1, 4) rounding toward zero. Measured with it: a positive normal
+   number is always inexact, even 1.0 or 4.0; -0 gives -infinity and divide by zero; +infinity gives +0
+   and nothing else; a NaN gives the quiet NaN (invalid only for a signaling one); a positive
+   denormalized number with DN clear is the FPU error, a negative one invalid; and with inexact enabled
+   every FSRRA traps, whatever it raised.
+8. **FIPR and FTRV: settled** (9.31, 9.47). The manual describes the steps (products cut to 28 bits,
+   aligned, added, rounded) and says the result differs from FMUL and FADD, but not exactly how.
+   `src/sh4/sh4fipr.h` follows the same model's FIPR and FTRV (Jake's decision, 7 December 2026), which
+   its author checked on a console over tens of millions of operands, both rounding modes and DN set and
+   clear: each product from a truncated radix-4 Booth multiplier kept to 28 bits, the products aligned to
+   the largest by truncation, added exactly and rounded once; a product whose exponents add up to 75 or
+   less is dropped. Measured with it: a finite result is always inexact, and an exact zero is +0 with
+   underflow too; with DN clear a denormalized operand goes in as it is, with no FPU error; two or more
+   infinities of one sign take product 0's sign; FIPR traps on invalid only when it raises it but
+   whenever inexact, underflow or overflow is enabled, FTRV whenever any of the four is. Flycast sums in
+   double precision and rounds once.
 9. **LDC.L @Rm+,SR when the bank changes** (9.50). The manual's code loads SR, then adds 4 to Rm, which
    read literally is the new bank's Rm, as Flycast does. arqDC adds 4 to the Rm it loaded from, in the
    bank that was current, as the SingleStepTests set does. A test on a console would settle it.

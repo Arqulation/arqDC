@@ -8,8 +8,8 @@ It is at the start. What there is:
 
 - **The SH-4** (the SH7091): an interpreter of every instruction, written from Renesas's manuals, with
   the exceptions, the register banks, the FPU in single and double precision (rounded the same way on
-  every host), FSCA's sines and cosines by the chip's own method (bit for bit), the store queues and the
-  cache and TLB controller's registers. The MMU's translation and the caches as caches are not in yet.
+  every host), FIPR, FTRV, FSCA and FSRRA by the chip's own method (bit for bit), the store queues and
+  the cache and TLB controller's registers. The MMU's translation and the caches as caches are not in yet.
 - **A machine around it**: the boot ROM, the flash and the main RAM. Holly, the PowerVR2, the AICA, the
   GD-ROM and Maple are not in yet, so the BIOS starts and stops where it first waits for one of them.
 - **The libretro core**, which loads and runs that machine (a black picture, no sound, no discs yet), and
@@ -45,8 +45,8 @@ build/dcrun --bios <folder> --frames 60 --trace 100
 
 arqDC is GPL-2.0-or-later (`LICENSE`). No other emulator's code is in it: Flycast is read for notes
 (`docs/notes/flycast.md`), and the code is written from the manuals and those notes. The one exception is
-`src/sh4/sh4fsca.h`, FSCA's values, which follows Stefanos Kornilios Mitsis Poiitidis's bit-exact model of
-the chip (`sh4_fpu_approx.h`, https://gist.github.com/skmp/4bd7b38149fc455978b5104201573236) and is MIT,
-under that model's notice (in the file). The Arqulators submodule is
+`src/sh4/sh4fipr.h`, the values of FIPR, FTRV, FSCA and FSRRA, which follows Stefanos Kornilios Mitsis
+Poiitidis's bit-exact models of the chip (`sh4_fpu_approx.h`, https://gist.github.com/skmp/4bd7b38149fc455978b5104201573236) and is MIT,
+under their notice (in the file). The Arqulators submodule is
 GPL-2.0-or-later, with the licenses of its own third-party parts in its `LICENSES` folder. The
 SingleStepTests set the tests use is MIT and is not part of this repository.

@@ -1,0 +1,454 @@
+/* Copyright (c) 2026 Magnominus
+ * Copyright (c) 2026 Stefanos Kornilios Mitsis Poiitidis
+ *
+ * SPDX-License-Identifier: MIT
+ *
+ * This file follows Stefanos Kornilios Mitsis Poiitidis's bit-exact models of the SH-4's FIPR, FTRV,
+ * FSCA and FSRRA, from sh4_fpu_approx.h (https://gist.github.com/skmp/4bd7b38149fc455978b5104201573236),
+ * which is under the MIT license, and is under it too:
+ *
+ * The MIT License (MIT)
+ *
+ * Copyright © 2026 Stefanos Kornilios Mitsis Poiitidis
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+ * associated documentation files (the “Software”), to deal in the Software without restriction,
+ * including without limitation the rights to use, copy, modify, merge, publish, distribute,
+ * sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all copies or substantial
+ * portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT
+ * LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+ * NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+ * WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+ * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+
+// The SH7091's FIPR block: four truncated multipliers, an aligner for each product, a four-input adder and
+// one rounding to single precision (the model cites Hitachi's US patent 6,038,582 for it; FSCA's method is
+// Hitachi's US 6,327,605). FIPR uses it once and FTRV four times; FSCA and FSRRA are short microprograms
+// on it, evaluating a cubic around a node of a small table and feeding products back as operands. The
+// values here are the bits the chip gives: the model this follows was checked against a Dreamcast by its
+// author (every FSCA angle; every positive normal FSRRA operand rounding to nearest; tens of millions of
+// FIPR and FTRV operands, both rounding modes), and tests/fscatest.c checks FSCA against a table of sines
+// read from a console. sh4.inc puts the cause bits into FPSCR, takes the traps and handles FPSCR.PR.
+//
+// The cause bits returned here are FPSCR's cause field: I = 1, U = 2, O = 4, Z = 8, V = 16, E = 32.
+
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#define SH4_FIPR_QNAN 0x7FBFFFFFu
+
+// Shifts right by n, rounding toward minus infinity, without the implementation-defined right shift of a
+// negative number.
+static inline int64_t sh4FiprAsr(int64_t x, int n) {
+	return x < 0 ? ~(~x >> n) : x >> n;
+}
+
+// The highest set bit of x (x > 0).
+static inline int sh4FiprTop(uint64_t x) {
+#if defined(__GNUC__)
+	return 63 - __builtin_clzll(x);
+#else
+	int top = 0;
+	while (x >>= 1) {
+		++top;
+	}
+	return top;
+#endif
+}
+
+// The multiplier: a truncated radix-4 Booth array, rec (28 bits, signed) recoded and mul (25 bits, signed)
+// the multiplicand. The rows of the lowest nine digits are cut below column 16; a negative row is its
+// one's complement, so its +1 is lost; the first three rows give a carry into column 16 when at least two
+// of their column-15 bits are set; and the parity of rows 6-8's column-16 bits is lost. The rows from
+// digit 9 up are exact, so they are one ordinary product. The product register adds 2^19 to this.
+static inline int64_t sh4FiprMul(int64_t rec, int64_t mul) {
+	uint32_t low = (uint32_t) rec & 0x3FFFF;  // bits 17-0: digits 0-8
+	int64_t lowValue = (int64_t) low - (low & 0x20000 ? 0x40000 : 0);
+	int64_t sum = (rec - lowValue) * mul;
+	uint32_t bits = low << 1;  // with bit -1, which is 0
+	int carry15 = 0, parity16 = 0;
+	for (int k = 0; k < 9; ++k, bits >>= 2) {
+		int digit = (int) (bits & 1) + (int) ((bits >> 1) & 1) - 2 * (int) ((bits >> 2) & 1);
+		int64_t magnitude = (int64_t) (digit < 0 ? -digit : digit) * mul;
+		int64_t row = (digit < 0 ? ~magnitude : magnitude) * ((int64_t) 1 << (2 * k));
+		sum += sh4FiprAsr(row, 16) * 65536;
+		if (k < 3) {
+			carry15 += (int) (sh4FiprAsr(row, 15) & 1);
+		}
+		if (k >= 6) {
+			parity16 ^= (int) (sh4FiprAsr(row, 16) & 1);
+		}
+	}
+	if (carry15 >= 2) {
+		sum += 65536;
+	}
+	if (parity16) {
+		sum -= 65536;
+	}
+	return sum;
+}
+
+// A product register (the product plus 2^19) shifted right u places, as the aligner before the adder
+// does: a negative one gets its +1 back.
+static inline int64_t sh4FiprAlign(int64_t p, int u) {
+	return p >= 0 ? p >> u : -((~p) >> u);
+}
+
+// A product register fed back as an operand: the product plus 2^19, shifted right 23 places.
+static inline int64_t sh4FiprLatch(int64_t rec, int64_t mul) {
+	return sh4FiprAsr(sh4FiprMul(rec, mul) + (1 << 19), 23);
+}
+
+// ---- FIPR and FTRV
+
+// One inner product: a[0], a[as], a[2 as], a[3 as] are the multiplicands (FIPR's FVm, FTRV's vector) and
+// b[0], b[bs], ... the operands the multiplier recodes (FIPR's FVn, FTRV's row of XMTRX). Each product's
+// 24-bit fractions go through the array and keep 28 bits; the products are aligned to the largest one by
+// truncation (no guard bits), added exactly, and the sum rounded once, to nearest (ties to even, with
+// everything below the rounding point counted) or toward zero. Returns the result and, in *cause, the
+// cause bits it raises.
+//
+// A product with a zero operand, or whose biased exponents add up to 75 or less, is left out. With dn
+// (FPSCR.DN) a denormalized operand is a zero and a result below the normal range a signed zero; without
+// it a denormalized operand goes in as it is (exponent 1, no hidden bit) and such a result is a
+// denormalized number, rounded once at its own place. Any NaN, an infinity times zero, or infinities of
+// both signs give the quiet NaN (invalid for a signaling NaN, infinity times zero and the infinities);
+// one infinity keeps its sign, and two or more of the same sign take product 0's sign, whatever product 0
+// is (measured, for FIPR and FTRV). An exact zero sum is +0, inexact and underflowing; an overflow is
+// infinity, or the largest number rounding toward zero.
+static inline uint32_t sh4FiprDot(const uint32_t* a, int as, const uint32_t* b, int bs, bool towardZero, bool dn,
+		unsigned* cause) {
+	bool nan = false, invalid = false;
+	int positiveInf = 0, negativeInf = 0, count = 0;
+	uint32_t sign0 = (a[0] ^ b[0]) >> 31;
+	bool negatives[4];
+	int exps[4];
+	int64_t products[4];
+	for (int i = 0; i < 4; ++i) {
+		uint32_t x = a[i * as], y = b[i * bs], fx = x & 0x7FFFFF, fy = y & 0x7FFFFF;
+		int ex = (x >> 23) & 0xFF, ey = (y >> 23) & 0xFF;
+		bool negative = (x ^ y) >> 31;
+		bool zeroX = ex == 0 && (dn || fx == 0), zeroY = ey == 0 && (dn || fy == 0);
+		bool infX = ex == 255 && fx == 0, infY = ey == 255 && fy == 0;
+		bool nanX = ex == 255 && fx != 0, nanY = ey == 255 && fy != 0;
+		if (nanX || nanY) {
+			nan = true;
+			invalid |= (nanX && (fx & 0x400000)) || (nanY && (fy & 0x400000));  // a signaling one
+			continue;
+		}
+		if ((infX && zeroY) || (infY && zeroX)) {
+			nan = invalid = true;
+			continue;
+		}
+		if (infX || infY) {
+			if (negative) {
+				++negativeInf;
+			} else {
+				++positiveInf;
+			}
+			continue;
+		}
+		if (zeroX || zeroY) {
+			continue;
+		}
+		if (ex == 0) {
+			ex = 1;
+		} else {
+			fx |= 0x800000;
+		}
+		if (ey == 0) {
+			ey = 1;
+		} else {
+			fy |= 0x800000;
+		}
+		if (ex + ey <= 75) {
+			continue;
+		}
+		int64_t p = (sh4FiprMul(fy, fx) + (1 << 19)) >> 20;  // the 28-bit product register
+		if (p == 0) {
+			continue;
+		}
+		negatives[count] = negative;
+		exps[count] = ex + ey;
+		products[count] = p;
+		++count;
+	}
+	if (positiveInf && negativeInf) {
+		nan = invalid = true;
+	}
+	if (nan) {
+		*cause = invalid ? 16 : 0;
+		return SH4_FIPR_QNAN;
+	}
+	*cause = 0;
+	if (positiveInf + negativeInf >= 2) {
+		return sign0 << 31 | 0x7F800000;
+	}
+	if (positiveInf || negativeInf) {
+		return positiveInf ? 0x7F800000 : 0xFF800000;
+	}
+	int emax = 0;
+	for (int i = 0; i < count; ++i) {
+		if (exps[i] > emax) {
+			emax = exps[i];
+		}
+	}
+	int64_t sum = 0;
+	for (int i = 0; i < count; ++i) {
+		int d = emax - exps[i];
+		int64_t p = d >= 40 ? 0 : products[i] >> d;
+		sum += negatives[i] ? -p : p;
+	}
+	if (sum == 0) {
+		*cause = 1 | 2;
+		return 0;
+	}
+	uint32_t sign = sum < 0 ? 0x80000000u : 0;
+	uint64_t magnitude = (uint64_t) (sum < 0 ? -sum : sum), q;
+	int top = sh4FiprTop(magnitude);
+	int e = top + emax - 280 + 127;  // the biased exponent, before rounding
+	int shift = top - 23;
+	if (e < 1 && !dn) {
+		shift += 1 - e;  // rounded at the denormalized number's place
+	}
+	if (shift >= 62) {
+		q = 0;
+	} else if (shift > 0) {
+		uint64_t rest = magnitude & ((1ull << shift) - 1), half = 1ull << (shift - 1);
+		q = magnitude >> shift;
+		if (!towardZero && (rest > half || (rest == half && (q & 1)))) {
+			++q;
+		}
+	} else {
+		q = magnitude << -shift;
+	}
+	if (e < 1 && !dn) {
+		*cause = 1 | 2;
+		return sign | (uint32_t) q;  // a carry into bit 23 is the smallest normal number
+	}
+	if (q >> 24) {
+		q >>= 1;
+		++e;
+	}
+	if (e < 1) {
+		*cause = 1 | 2;
+		return sign;
+	}
+	if (e >= 255) {
+		*cause = 1 | 4;
+		return sign | (towardZero ? 0x7F7FFFFF : 0x7F800000);
+	}
+	*cause = 1;
+	return sign | (uint32_t) e << 23 | ((uint32_t) q & 0x7FFFFF);
+}
+
+// ---- FSCA
+//
+// The angle is FPUL's low 16 bits, a turn being 65536. The turn is cut into 64 nodes 1024 apart, and t,
+// from -512 to 511, is the angle's offset from the nearest node. The sum is an integer on a 2^-26 grid.
+
+// One word of the table, for the node at m pi/32 (m = 0..16, a quarter turn): c0, the sine there on the
+// 2^-26 grid (the chip's own value, within a few units of the sine rounded); l, sin * pi/2 as a 23-bit
+// field shifted left e places; q, sin * 2646 (4 pi^3 / 3 at 2^6). The cosine at a node is the sine of
+// word 16 - m, so the table holds sines only.
+struct Sh4FscaWord {
+	uint32_t c0, l;
+	int e;
+	uint32_t q;
+};
+
+static const struct Sh4FscaWord sh4FscaRom[17] = {
+	{ 0, 0x000000, 0, 0x000 },
+	{ 6577819, 0x4ED47F, 3, 0x103 },
+	{ 13092290, 0x4E7352, 2, 0x204 },
+	{ 19480674, 0x74BAFB, 2, 0x300 },
+	{ 25681450, 0x4CF16D, 1, 0x3F5 },
+	{ 31634899, 0x5EC7AA, 1, 0x4DF },
+	{ 37283686, 0x6FB43B, 1, 0x5BE },
+	{ 42573411, 0x7F8D66, 1, 0x68F },
+	{ 47453131, 0x47160C, 0, 0x74F },
+	{ 51875851, 0x4DB624, 0, 0x7FD },
+	{ 55798982, 0x5396A4, 0, 0x898 },
+	{ 59184735, 0x58A910, 0, 0x91D },
+	{ 62000504, 0x5CE0E5, 0, 0x98C },
+	{ 64219180, 0x6033BF, 0, 0x9E4 },
+	{ 65819382, 0x62996B, 0, 0xA23 },
+	{ 66785715, 0x640C00, 0, 0xA49 },
+	{ 67108863, 0x6487ED, 0, 0xA56 },
+};
+
+// The constant of the even (t squared) term, close to 4 pi at 2^19 but tuned for the multiplier.
+#define SH4_FSCA_KC 0x648340
+
+// The sine of angle on the 2^-26 grid, from -(2^26 - 1) to 2^26 - 1.
+static inline int64_t sh4FscaValue(uint32_t angle) {
+	const int64_t round = 1 << 19;
+	uint32_t a = angle & 0xFFFF, node = ((a + 512) >> 10) & 63, quadrant = node >> 4;
+	int t = (int) ((a + 512) & 1023) - 512;
+	// In the second and fourth quarters the node's own word and its complement swap, and the odd terms
+	// change sign; in the second half turn the result is negated.
+	bool odd = quadrant & 1;
+	int m = odd ? 16 - (int) (node & 15) : (int) (node & 15);
+	const struct Sh4FscaWord* own = &sh4FscaRom[m];
+	const struct Sh4FscaWord* other = &sh4FscaRom[16 - m];
+	int64_t dx = (int64_t) t * 8192;
+	int64_t square = sh4FiprLatch(dx, dx);  // 8 t^2
+	int64_t linear = sh4FiprAlign(sh4FiprMul(other->l, dx) + round, 23 + other->e);
+	int64_t cube = sh4FiprLatch(square, dx);
+	int64_t cubic = sh4FiprAlign(sh4FiprMul((int64_t) other->q * 32, cube) + round, 26);
+	int64_t kt = sh4FiprLatch(SH4_FSCA_KC, dx);
+	int64_t kt2 = sh4FiprLatch(dx, kt);
+	int64_t even = sh4FiprAlign(sh4FiprMul(own->l, kt2) + round, 27 + own->e);
+	int64_t v = (int64_t) own->c0 + (odd ? cubic - linear : linear - cubic) - even;
+	return quadrant & 2 ? -v : v;
+}
+
+// FSCA's result: the sine of angle as a single, rounded to nearest (ties to even) or toward zero. Zero is
+// +0, at both zero crossings. The cosine is the sine of angle + H'4000.
+static inline uint32_t sh4FscaSin(uint32_t angle, bool towardZero) {
+	int64_t v = sh4FscaValue(angle);
+	if (v == 0) {
+		return 0;
+	}
+	uint32_t sign = v < 0 ? 0x80000000u : 0;
+	uint64_t magnitude = (uint64_t) (v < 0 ? -v : v), mantissa;
+	int top = sh4FiprTop(magnitude);
+	if (top <= 23) {
+		mantissa = magnitude << (23 - top);
+	} else {
+		int shift = top - 23;
+		uint64_t rest = magnitude & ((1ull << shift) - 1), half = 1ull << (shift - 1);
+		mantissa = magnitude >> shift;
+		if (!towardZero && (rest > half || (rest == half && (mantissa & 1)))) {
+			if (++mantissa >> 24) {
+				mantissa >>= 1;
+				++top;
+			}
+		}
+	}
+	return sign | (uint32_t) (127 - 26 + top) << 23 | ((uint32_t) mantissa & 0x7FFFFF);
+}
+
+// ---- FSRRA
+//
+// For a positive normal x = 1.m * 2^parity * 4^k, 1/sqrt(x) is 1/sqrt(1.m * 2^parity) * 2^-k: a table of
+// 17 nodes for each parity, and t, the 23-bit fraction m's signed offset from the nearest node (nodes
+// 2^19 apart). The sum is on a 2^-26 grid, from 2^25 to 2^26.
+
+// One word: c0, the value at the node; rec1, the slope as a 23-bit field shifted left e1 places; c2 and c3,
+// the square's and the cube's coefficients (14 and 9 bits).
+struct Sh4FsrraWord {
+	uint32_t c0, rec1;
+	int e1;
+	uint32_t c2, c3;
+};
+
+static const struct Sh4FsrraWord sh4FsrraRom[34] = {
+	// 1.m: nodes 0-16
+	{ 67108864, 0x400000, 2, 12296, 320 },
+	{ 65105160, 0x74DFA6, 1, 10566, 260 },
+	{ 63270842, 0x6B454D, 1, 9159, 212 },
+	{ 61583317, 0x62EA16, 1, 8000, 176 },
+	{ 60023991, 0x5B96DF, 1, 7037, 148 },
+	{ 58577421, 0x552032, 1, 6228, 124 },
+	{ 57230630, 0x4F6360, 1, 5545, 106 },
+	{ 55972662, 0x4A4474, 1, 4962, 90 },
+	{ 54794160, 0x45ACA4, 1, 4460, 78 },
+	{ 53687088, 0x418937, 1, 4029, 68 },
+	{ 52644524, 0x7B9555, 0, 3651, 58 },
+	{ 51660427, 0x74C814, 0, 3323, 52 },
+	{ 50729532, 0x6E94E4, 0, 3035, 46 },
+	{ 49847212, 0x68E955, 0, 2779, 40 },
+	{ 49009384, 0x63B5B8, 0, 2553, 36 },
+	{ 48212432, 0x5EEC9F, 0, 2352, 32 },
+	{ 47453132, 0x5A8279, 0, 2174, 28 },
+	// 1.m * 2: nodes 0-16
+	{ 47453132, 0x5A8279, 1, 8695, 226 },
+	{ 46036301, 0x52A463, 1, 7471, 183 },
+	{ 44739243, 0x4BDA13, 1, 6476, 151 },
+	{ 43545981, 0x45F16B, 1, 5658, 124 },
+	{ 42443371, 0x40C371, 1, 4976, 104 },
+	{ 41420491, 0x7862D1, 0, 4404, 87 },
+	{ 40468166, 0x704598, 0, 3921, 74 },
+	{ 39578650, 0x6907AB, 0, 3508, 63 },
+	{ 38745321, 0x6288D1, 0, 3154, 55 },
+	{ 37962507, 0x5CAE91, 0, 2847, 47 },
+	{ 37225301, 0x5762F9, 0, 2581, 41 },
+	{ 36529438, 0x5293B8, 0, 2350, 36 },
+	{ 35871196, 0x4E3168, 0, 2146, 32 },
+	{ 35247303, 0x4A2F01, 0, 1965, 28 },
+	{ 34654868, 0x468169, 0, 1805, 25 },
+	{ 34091336, 0x431F22, 0, 1664, 22 },
+	{ 33554432, 0x400000, 0, 1537, 20 },
+};
+
+// 1/sqrt(1.m * 2^parity) on the 2^-26 grid.
+static inline int64_t sh4FsrraValue(uint32_t fraction, int parity) {
+	const int64_t round = 1 << 19;
+	int64_t m = fraction & 0x7FFFFF, node = (m + (1 << 18)) >> 19, t = m - node * (1 << 19);
+	const struct Sh4FsrraWord* w = &sh4FsrraRom[(parity ? 17 : 0) + (int) node];
+	int64_t dx = t * 16;
+	int64_t square = (sh4FiprMul(dx, dx) + round) >> 23;  // never negative
+	int64_t linear = sh4FiprAlign(sh4FiprMul(w->rec1, dx) + round, 26 - w->e1);
+	int64_t quadratic = sh4FiprAlign(sh4FiprMul((int64_t) w->c2 * 512, square) + round, 29);
+	int64_t c3t2 = (sh4FiprMul((int64_t) w->c3 * 256, square) + round) >> 23;  // never negative
+	int64_t cubic = sh4FiprAlign(sh4FiprMul(dx, c3t2) + round, 27);
+	return (int64_t) w->c0 - linear + quadratic - cubic;
+}
+
+// FSRRA's result for a positive normal x, rounded to nearest (ties to even, on the sum's two bits below
+// the result) or toward zero. Its exponent depends only on x's.
+static inline uint32_t sh4FsrraNormal(uint32_t x, bool towardZero) {
+	int e = (int) ((x >> 23) & 0xFF) - 127, parity = e & 1, k = (e - parity) / 2;
+	uint64_t w = (uint64_t) sh4FsrraValue(x & 0x7FFFFF, parity);
+	int top = w >> 26 ? 26 : 25, shift = top - 23;  // 2^26 only for x a power of 4
+	uint64_t q = w >> shift;
+	if (!towardZero) {
+		uint64_t rest = w & ((1ull << shift) - 1), half = 1ull << (shift - 1);
+		if (rest > half || (rest == half && (q & 1))) {
+			if (++q >> 24) {
+				q >>= 1;
+				++top;
+			}
+		}
+	}
+	return (uint32_t) (top - 26 - k + 127) << 23 | ((uint32_t) q & 0x7FFFFF);
+}
+
+// FSRRA on any operand: the result, and in *cause the cause bits (measured on a console). A positive
+// normal number is always inexact, even 1.0; +-0, and a denormalized number with dn, give +-infinity and
+// divide by zero; +infinity gives +0 and nothing; a negative number, -infinity and a signaling NaN are
+// invalid, and any NaN gives the quiet NaN (no sign or payload kept); a positive denormalized number
+// without dn is the FPU error (E, which always traps), a negative one invalid.
+static inline uint32_t sh4Fsrra(uint32_t x, bool towardZero, bool dn, unsigned* cause) {
+	uint32_t sign = x >> 31, exp = (x >> 23) & 0xFF, fraction = x & 0x7FFFFF;
+	if (exp == 0xFF && fraction) {
+		*cause = fraction & 0x400000 ? 16 : 0;
+		return SH4_FIPR_QNAN;
+	}
+	if (exp == 0xFF) {
+		*cause = sign ? 16 : 0;
+		return sign ? SH4_FIPR_QNAN : 0;
+	}
+	if (exp == 0 && (fraction == 0 || dn)) {
+		*cause = 8;
+		return sign << 31 | 0x7F800000;
+	}
+	if (exp == 0) {
+		*cause = sign ? 16 : 32;
+		return SH4_FIPR_QNAN;
+	}
+	if (sign) {
+		*cause = 16;
+		return SH4_FIPR_QNAN;
+	}
+	*cause = 1;
+	return sh4FsrraNormal(x, towardZero);
+}

@@ -33,10 +33,10 @@ Against what arqDC does (section numbers are the SH-4 Software Manual's):
 | FPU exceptions, FPSCR's cause and flag bits | None. Rounding mode and DN are set on the host's FPU | All of section 6, with the host left in round to nearest |
 | NaNs | The host's, unless built with STRICT_MODE (then the SH-4's H'7FBFFFFF) | The SH-4's, always |
 | FTRC | NaN gives H'80000000; above H'7FFFFF80 gives H'7FFFFFFF; no invalid exception | The same values, with the exception |
-| FIPR, FTRV | Products and sum in double, rounded to single | The manual's description (`docs/OPEN.md` 8) |
-| FCNVSD, FCNVDS with PR clear; FSCA, FSRRA, FIPR with PR set | A warning in the log, nothing done | The defined form (`docs/OPEN.md` 5), but FSCA does nothing, as measured on a console |
-| FSCA | A table of 32768 sines for half a turn (angles 0 to H'7FFF), the other half built by negating it, cosines by a quarter-turn offset. The table is the same as `fsca-table.bin` in the BIOS folder, said to be read from a console. No FPSCR change | The chip's method (`src/sh4/sh4fsca.h`, `docs/OPEN.md` 6), the same values as that table, and inexact always |
-| FSRRA | `1.f / sqrtf(x)` on the host | 1/sqrt(x) in double, rounded to nearest |
+| FIPR, FTRV | Products and sum in double, rounded to single | The chip's method (`src/sh4/sh4fipr.h`, `docs/OPEN.md` 8): truncated products, aligned by truncation, rounded once, and the FPSCR behaviour measured on a console |
+| FCNVSD, FCNVDS with PR clear; FSCA, FSRRA, FIPR with PR set | A warning in the log, nothing done | The defined form for FCNVSD and FCNVDS (`docs/OPEN.md` 5); FSCA, FSRRA and FIPR do nothing (but trap if inexact is enabled), as measured on a console |
+| FSCA | A table of 32768 sines for half a turn (angles 0 to H'7FFF), the other half built by negating it, cosines by a quarter-turn offset. The table is the same as `fsca-table.bin` in the BIOS folder, said to be read from a console. No FPSCR change | The chip's method (`src/sh4/sh4fipr.h`, `docs/OPEN.md` 6), the same values as that table, and inexact always |
+| FSRRA | `1.f / sqrtf(x)` on the host | The chip's method (`src/sh4/sh4fipr.h`, `docs/OPEN.md` 7), and the FPSCR behaviour measured on a console |
 
 On FSCA's table: arqDC's values are the same as all 32768 of it, computed by the chip's method rather than
 read from a table (`docs/OPEN.md` 6). Where Flycast and the chip differ is outside the table: a comment

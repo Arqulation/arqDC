@@ -48,8 +48,8 @@ beside it that holds the other CRCs.
 
 - **Interpreter**, from the SH-4 Software Manual: one flat state struct as `docs/STRUCTURE.md` asks,
   with the bus as macros the machine defines, and each instruction's issue group and latency from the
-  manual's pipeline chapter for Exact. It has the integer and FPU instructions (single, double and paired moves, FIPR,
-  FTRV, FSCA by the chip's own method, FSRRA), the MMU and its TLB (used by the Windows CE games),
+  manual's pipeline chapter for Exact. It has the integer and FPU instructions (single, double and paired moves, and
+  FIPR, FTRV, FSCA and FSRRA by the chip's own method), the MMU and its TLB (used by the Windows CE games),
   store queues, the operand cache's RAM mode, and the on-chip units: CCN, BSC, DMAC, INTC, TMU, RTC,
   SCI and SCIF, CPG, UBC. The instruction cache and operand cache as caches are for Exact.
 - **The SH-2 is a relative, not a share.** arqSAT's (Mednafen) and arqGEN's (ares) SH-2s and the SH-4
