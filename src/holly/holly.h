@@ -50,8 +50,8 @@ enum {
 	HOLLY_INT_EXTERNAL = 0x103,
 };
 
-// The DMA engines Holly runs itself, each with its end interrupt; while one runs, its end is a clock.
-enum { HOLLY_DMA_MAPLE, HOLLY_DMA_GD, HOLLY_DMA_AICA, HOLLY_DMA_EXT1, HOLLY_DMA_EXT2, HOLLY_DMA_DEV, HOLLY_DMA_PVR, HOLLY_DMA_CH2, HOLLY_DMA_COUNT };
+// What Holly does at a time of its own: the end of a DMA transfer or of a render.
+enum { HOLLY_EVENT_CH2_DMA, HOLLY_EVENT_RENDER, HOLLY_EVENT_COUNT };
 
 struct Holly {
 	// The system block's registers, a word each from H'005F6800 (sb[0]) to H'005F7FFF; the PowerVR2's,
@@ -68,9 +68,17 @@ struct Holly {
 	uint8_t field;
 	uint64_t fields;  // fields begun since power-on
 
-	// When each running DMA ends (HOLLY_NEVER for none), and the earliest thing Holly has to do.
-	uint64_t dmaEnd[HOLLY_DMA_COUNT];
+	// When each of those comes (HOLLY_NEVER for none), and the earliest thing Holly has to do.
+	uint64_t eventAt[HOLLY_EVENT_COUNT];
 	uint64_t nextEvent;
+
+	// The tile accelerator: the list it is taking (TA_LIST_NONE between lists), how many 32-byte blocks
+	// to pass over (a 64-byte parameter's second half), whether its vertices take 64 bytes; and the
+	// words the CPU has written into its FIFO toward the next 32 bytes.
+	uint8_t taList, taSkip;
+	bool taVertex64;
+	uint8_t taFill;
+	uint32_t taBlock[8];
 
 	// The video RAM, 8 MB, kept as the 64-bit path (H'04000000) sees it.
 	uint8_t vram[HOLLY_VRAM_SIZE];

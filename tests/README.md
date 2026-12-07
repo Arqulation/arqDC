@@ -61,7 +61,11 @@ which bits each register keeps, the reset key, the video RAM's two paths; the in
 masks, clearing by writing 1, the external and error bits in SB_ISTNRM's top bits; and KallistiOS's
 video modes (`hardware/video.c`): NTSC interlaced (fields of 263 and 262 lines of 858 clocks at
 13.5 MHz), VGA (525 lines at 27 MHz) and PAL interlaced (625 lines, 40 ms a frame), their vblank-in
-and vblank-out interrupts, SPG_STATUS, and hblank every line. It needs nothing outside the repository.
+and vblank-out interrupts, SPG_STATUS, and hblank every line. Then the tile accelerator: which
+parameters take 64 bytes (KallistiOS's `dc/pvr.h`), each list's end-of-list interrupt, the error for an
+illegal parameter, the CPU's words gathered into 32 bytes, and the texture paths by SB_LMMODE0; the
+ch2 DMA's length, interrupt and registers after it, and a render's end. It needs nothing outside the
+repository.
 
 ## The manuals
 

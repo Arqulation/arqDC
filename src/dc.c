@@ -50,6 +50,8 @@ static void dcSchedule(struct DC* dc) {
 #define HOLLY_IRL(H, level) sh4SetIrl(&DC_OF_HOLLY(H)->cpu, level)
 #define HOLLY_SCHEDULE(H) dcSchedule(DC_OF_HOLLY(H))
 #define HOLLY_SYSTEM_RESET(H) (DC_OF_HOLLY(H)->resetPending = true)
+#define HOLLY_CH2_DMA(H) dcCh2Dma(DC_OF_HOLLY(H))
+static void dcCh2Dma(struct DC* dc);
 #define AICA_NOW(A) (DC_OF_AICA(A)->cpu.cycles)
 #define AICA_HZ DC_CPU_HZ
 #include "aica/aica.inc"
@@ -144,15 +146,9 @@ static bool dcIoWrite(struct DC* dc, uint32_t a, unsigned size, uint32_t v) {
 		return false;
 	}
 	case 4:
-		// the tile accelerator's direct path to texture memory (H'11000000, and H'13000000 as
-		// SB_LMMODE1 says): SB_LMMODE0 picks the 64-bit path (0) or the 32-bit one (1)
-		if ((a & 0x03000000) == 0x01000000 || (a & 0x03000000) == 0x03000000) {
-			bool path32 = HOLLY_SB(&dc->holly, (a & 0x02000000) ? SB_LMMODE1 : SB_LMMODE0) & 1;
-			uint32_t offset = a & (HOLLY_VRAM_SIZE - 1);
-			memcpy(dc->holly.vram + (path32 ? hollyVram32(offset) : offset), &v, size);
-			return true;
-		}
-		return false;
+		// the tile accelerator's area: its FIFO, the YUV converter, the paths to texture memory
+		hollyTaWrite(&dc->holly, a, size, v);
+		return true;
 	}
 	return false;
 }
@@ -226,11 +222,41 @@ static inline void dcSerialOut(struct DC* dc, uint8_t byte) {
 	dc->serial[dc->serialLength++] = (char) byte;
 }
 
+// The ch2 DMA: the CPU's DMA channel 2 reads RAM from its SAR2 and Holly takes it to SB_C2DSTAT, 32 bytes
+// at a time; then channel 2 has moved on as if it had counted the transfer out (SAR2 past it, DMATCR2
+// at 0, CHCR2.TE set). Its own end interrupt (DMTE2) isn't raised yet.
+static void dcCh2Dma(struct DC* dc) {
+	struct SH4* S = &dc->cpu;
+	uint32_t source = S->sar[2], destination = HOLLY_SB(&dc->holly, SB_C2DSTAT), length = HOLLY_SB(&dc->holly, SB_C2DLEN);
+	for (uint32_t i = 0; i < length; i += 32) {
+		uint32_t block[8];
+		for (unsigned k = 0; k < 8; ++k) {
+			block[k] = dcRead(dc, (source + i + 4 * k) & 0x1FFFFFFF, 4);
+		}
+		hollyTaInput(&dc->holly, (destination & 0x01000000) ? destination + i : destination, block);
+	}
+	S->sar[2] = source + length;
+	S->dmatcr[2] = 0;
+	S->chcr[2] |= 2;
+}
+
+// A store queue's 32 bytes: to the tile accelerator's area together, elsewhere a word at a time.
+static void dcSqBurst(struct DC* dc, uint32_t a, const uint32_t* data) {
+	if ((a >> 26) == 4) {
+		hollyTaInput(&dc->holly, a, data);
+		return;
+	}
+	for (unsigned i = 0; i < 8; ++i) {
+		dcWrite(dc, a + 4 * i, 4, data[i]);
+	}
+}
+
 // P4 registers no module of the SH-4 has
 #define SH4_IO_READ(S, a, size) (dcUnmapped(DC_OF(S), a, size, false), 0u)
 #define SH4_IO_WRITE(S, a, size, v) dcUnmapped(DC_OF(S), a, size, true)
 #define SH4_PORT_A(S) dcPortA(DC_OF(S))
 #define SH4_SERIAL_OUT(S, byte) dcSerialOut(DC_OF(S), byte)
+#define SH4_SQ_BURST(S, a, data) dcSqBurst(DC_OF(S), a, data)
 #include "sh4/sh4.inc"
 
 struct DC* dcCreate(void) {

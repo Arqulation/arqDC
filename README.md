@@ -14,9 +14,10 @@ It is at the start. What there is:
   The MMU's translation, the caches as caches and DMA transfers are not in yet.
 - **A machine around it**: the boot ROM, the flash and the main RAM; Holly's system block (its
   interrupt controller and registers), the PowerVR2's registers with the video timing (SPG) and the
-  video RAM; the AICA's registers, clock and sound RAM; and the GD-ROM drive, with no disc. The BIOS
-  sets everything up, runs its main program and sends the tile accelerator its first lists, where it
-  waits: the DMA transfers, the tile accelerator, rendering, Maple, discs and the AICA's ARM are next.
+  video RAM; the ch2 DMA, and the tile accelerator following its lists to their end-of-list interrupts;
+  the AICA's registers, clock and sound RAM; and the GD-ROM drive, with no disc. The BIOS sets
+  everything up and runs its main loop, sending the tile accelerator its lists and starting a render
+  every field, then waits on its sound driver: the AICA's ARM, rendering, Maple and discs are next.
 - **The libretro core**, which loads and runs that machine (a black picture, no sound, no discs yet), and
   **dcrun**, which runs it headless, says where the CPU got to and can save the framebuffer.
 

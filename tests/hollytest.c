@@ -12,11 +12,12 @@
 #include "holly/holly.h"
 
 static uint64_t now;
-static unsigned irl, resets;
+static unsigned irl, resets, ch2;
 #define HOLLY_NOW(H) now
 #define HOLLY_IRL(H, level) (irl = (level))
 #define HOLLY_SCHEDULE(H) ((void) 0)
 #define HOLLY_SYSTEM_RESET(H) (++resets)
+#define HOLLY_CH2_DMA(H) (++ch2)
 #include "holly/holly.inc"
 
 static int checks, failures;
@@ -189,6 +190,131 @@ static void testSpg(struct Holly* H) {
 	CHECK("hblank-in every line", sbRead(H, SB_ISTNRM) & 32, 32);
 }
 
+// A 32-byte block into the tile accelerator's FIFO, its first word pcw.
+static void taBlock(struct Holly* H, uint32_t pcw) {
+	uint32_t block[8] = { pcw };
+	hollyTaInput(H, 0x10000000, block);
+}
+
+static uint32_t listEnds(struct Holly* H) {
+	uint32_t v = sbRead(H, SB_ISTNRM) & (1u << 7 | 1u << 8 | 1u << 9 | 1u << 10 | 1u << 21);
+	hollySbWrite(H, SB_ISTNRM, v);
+	return v;
+}
+
+// The tile accelerator following its lists: which parameters take 64 bytes (KallistiOS's pvr.h), and
+// each list's end-of-list interrupt.
+static void testTa(struct Holly* H) {
+	now = 0;
+	hollyReset(H);
+	hollyPvrWrite(H, PVR_TA_NEXT_OPB_INIT, 0x123400);
+	hollyPvrWrite(H, PVR_TA_ISP_BASE, 0x5600);
+	hollyPvrWrite(H, PVR_TA_LIST_INIT, 0x80000000);
+	CHECK("TA_LIST_INIT: TA_NEXT_OPB from TA_NEXT_OPB_INIT", pvrRead(H, PVR_TA_NEXT_OPB), 0x123400);
+	CHECK("TA_LIST_INIT: TA_ITP_CURRENT from TA_ISP_BASE", pvrRead(H, PVR_TA_ITP_CURRENT), 0x5600);
+	// opaque: a packed-colour polygon, three 32-byte vertices
+	taBlock(H, 0x80000000);
+	taBlock(H, 0xE0000000);
+	taBlock(H, 0xE0000000);
+	taBlock(H, 0xF0000000);
+	CHECK("opaque: no end yet", listEnds(H), 0);
+	taBlock(H, 0);
+	CHECK("opaque: its end", listEnds(H), 1u << 7);
+	// translucent, textured with floating colour: 64-byte vertices, whose second half isn't a parameter
+	taBlock(H, 0x82000000 | 0x10 | 0x08);
+	taBlock(H, 0xF0000000);
+	taBlock(H, 0);
+	CHECK("64-byte vertex: its second half passed over", listEnds(H), 0);
+	taBlock(H, 0);
+	CHECK("translucent: its end", listEnds(H), 1u << 9);
+	// punch-through, textured intensity with an offset colour: a 64-byte header, 32-byte vertices
+	taBlock(H, 0x84000000 | 0x20 | 0x08 | 0x04);
+	taBlock(H, 0);
+	CHECK("64-byte header: its second half passed over", listEnds(H), 0);
+	taBlock(H, 0xF0000000);
+	taBlock(H, 0);
+	CHECK("punch-through: its end", listEnds(H), 1u << 21);
+	// two volumes, intensity: a 64-byte header; not textured, so 32-byte vertices
+	taBlock(H, 0x80000000 | 0x40 | 0x20);
+	taBlock(H, 0);
+	taBlock(H, 0xF0000000);
+	taBlock(H, 0);
+	CHECK("two volumes: 64-byte header, 32-byte vertices", listEnds(H), 1u << 7);
+	// opaque modifier volumes: a 32-byte header, 64-byte triangles
+	taBlock(H, 0x81000000);
+	taBlock(H, 0xE0000000);
+	taBlock(H, 0);
+	CHECK("modifier volume: 64-byte triangles", listEnds(H), 0);
+	taBlock(H, 0);
+	CHECK("opaque modifier volumes: their end", listEnds(H), 1u << 8);
+	// a sprite in the translucent list: 64-byte corners
+	taBlock(H, 0xA2000000);
+	taBlock(H, 0xF0000000);
+	taBlock(H, 0);
+	CHECK("sprite: 64-byte corners", listEnds(H), 0);
+	taBlock(H, 0);
+	CHECK("sprite's list: its end", listEnds(H), 1u << 9);
+	// a polygon in a list carries on that list, whatever its own list field says
+	taBlock(H, 0x83000000);
+	taBlock(H, 0x80000000);
+	taBlock(H, 0);
+	CHECK("the list's first polygon picks it", listEnds(H), 1u << 10);
+	// type 3 isn't a parameter: an error
+	taBlock(H, 0x60000000);
+	CHECK("an illegal parameter: SB_ISTERR bit 4", sbRead(H, SB_ISTERR) & 16, 16);
+	hollySbWrite(H, SB_ISTERR, 16);
+	// the CPU's word writes are gathered into 32 bytes
+	for (unsigned i = 0; i < 8; ++i) {
+		hollyTaWrite(H, 0x10000000 + 4 * i, 4, i == 0 ? 0x80000000 : 0);
+	}
+	for (unsigned i = 0; i < 7; ++i) {
+		hollyTaWrite(H, 0x10000000 + 4 * i, 4, 0);
+	}
+	CHECK("seven words of the end: nothing", listEnds(H), 0);
+	hollyTaWrite(H, 0x1000001C, 4, 0);
+	CHECK("the eighth: the end", listEnds(H), 1u << 7);
+	// the direct paths to texture memory: SB_LMMODE0 picks the 64-bit path or the 32-bit one
+	uint32_t block[8] = { 0x11111111, 0x22222222 };
+	hollyTaInput(H, 0x11000100, block);
+	CHECK("64-bit path: as it is", H->vram[0x104], 0x22);
+	hollySbWrite(H, SB_LMMODE0, 1);
+	hollyTaInput(H, 0x11400100, block);
+	CHECK("32-bit path: bank 1, interleaved", H->vram[hollyVram32(0x400104)], 0x22);
+	CHECK("32-bit path: word 1 is 8 bytes on", hollyVram32(0x400104), 0x20C);
+	hollyTaWrite(H, 0x11400200, 4, 0x33333333);
+	CHECK("a word by the 32-bit path", H->vram[hollyVram32(0x400200)], 0x33);
+}
+
+// The ch2 DMA's timing and registers, and a render's end.
+static void testDma(struct Holly* H) {
+	now = 0;
+	hollyReset(H);
+	hollySbWrite(H, SB_C2DSTAT, 0x11000020);
+	hollySbWrite(H, SB_C2DLEN, 0x400);
+	hollySbWrite(H, SB_C2DST, 1);
+	CHECK("ch2: running", sbRead(H, SB_C2DST), 1);
+	runTo(H, 0x400 / 4 + 15);
+	CHECK("ch2: not yet done", sbRead(H, SB_ISTNRM) & (1u << 19), 0);
+	CHECK("ch2: not yet moved", ch2, 0);
+	runTo(H, 0x400 / 4 + 16);
+	CHECK("ch2: moved once", ch2, 1);
+	CHECK("ch2: its interrupt", sbRead(H, SB_ISTNRM) & (1u << 19), 1u << 19);
+	CHECK("ch2: SB_C2DST back to 0", sbRead(H, SB_C2DST), 0);
+	CHECK("ch2: SB_C2DLEN 0", sbRead(H, SB_C2DLEN), 0);
+	CHECK("ch2: a texture path counts up", sbRead(H, SB_C2DSTAT), 0x11000420);
+	hollySbWrite(H, SB_C2DSTAT, 0x10000000);
+	hollySbWrite(H, SB_C2DLEN, 0x20);
+	hollySbWrite(H, SB_C2DST, 1);
+	runTo(H, now + 0x20 / 4 + 16);
+	CHECK("ch2: the FIFO stays", sbRead(H, SB_C2DSTAT), 0x10000000);
+	hollySbWrite(H, SB_ISTNRM, 0xFFFFFFFF);
+	hollyPvrWrite(H, PVR_STARTRENDER, 0xFFFFFFFF);
+	runTo(H, now + HOLLY_RENDER_CLOCKS - 1);
+	CHECK("render: not yet done", sbRead(H, SB_ISTNRM) & 7, 0);
+	runTo(H, now + 1);
+	CHECK("render: the video's, the ISP's and the TSP's ends", sbRead(H, SB_ISTNRM) & 7, 7);
+}
+
 int main(void) {
 	struct Holly* H = calloc(1, sizeof(*H));
 	if (!H) {
@@ -197,6 +323,8 @@ int main(void) {
 	testRegisters(H);
 	testInterrupts(H);
 	testSpg(H);
+	testTa(H);
+	testDma(H);
 	printf("hollytest: %d checks, %d failed\n", checks, failures);
 	free(H);
 	return failures != 0;

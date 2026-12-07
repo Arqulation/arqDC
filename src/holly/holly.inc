@@ -8,16 +8,21 @@
 //   HOLLY_IRL(H, level)   the interrupt level Holly puts on the CPU's IRL pins: 6, 4, 2 or 0 for none
 //   HOLLY_SCHEDULE(H)     H->nextEvent changed: the machine calls hollyEvents() at that clock
 //   HOLLY_SYSTEM_RESET(H) SB_SFRES was written with its key: the whole machine resets
+//   HOLLY_CH2_DMA(H)      the ch2 DMA's transfer: SB_C2DLEN bytes from the CPU's DMA channel 2's source
+//                         to SB_C2DSTAT, through hollyTaInput(); the machine moves channel 2 on too
 // and calls hollyReset() at power-on, hollyEvents() when HOLLY_NOW() reaches H->nextEvent, and
 // hollySbRead/Write() and hollyPvrRead/Write() for the registers (32-bit accesses; the machine answers
 // for addresses these say they don't know).
 //
 // Register names are the ones the community's notes use (SB_ for the system block). Not here yet: the
-// DMA transfers, the tile accelerator, rendering, the light gun latch.
+// other DMA engines, the tile accelerator's object lists and parameters in video RAM, the YUV converter,
+// rendering, the light gun latch.
 
 #ifndef HOLLY_NEVER
 #define HOLLY_NEVER UINT64_MAX
 #endif
+// A render's length until there is a renderer to time it: half a millisecond
+#define HOLLY_RENDER_CLOCKS 100000
 
 // The system block's registers, by offset from H'005F6800
 enum {
@@ -76,6 +81,15 @@ enum {
 #define HOLLY_SB(H, r) ((H)->sb[(r) >> 2])
 #define HOLLY_PVR(H, r) ((H)->pvr[(r) >> 2])
 
+// ---- The video RAM
+
+// Its two 4 MB banks: the 64-bit path (H'04000000) alternates between them a word at a time, the 32-bit
+// path (H'05000000) has bank 0's then bank 1's. VRAM is kept as the 64-bit path sees it; this is where
+// a 32-bit path offset is.
+static inline uint32_t hollyVram32(uint32_t a) {
+	return ((a & 0x3FFFFC) << 1) | ((a >> 20) & 4) | (a & 3);
+}
+
 // ---- The interrupt controller
 
 // The level on the CPU's IRL pins: 6, 4 or 2 for the highest level whose masks let a status bit
@@ -130,12 +144,19 @@ static inline uint64_t hollyClockOf(uint64_t spgClock) {
 
 static void hollySchedule(struct Holly* H) {
 	uint64_t next = hollyClockOf(H->lineStart + hollyLineLength(H));
-	for (unsigned i = 0; i < HOLLY_DMA_COUNT; ++i) {
-		next = H->dmaEnd[i] < next ? H->dmaEnd[i] : next;
+	for (unsigned i = 0; i < HOLLY_EVENT_COUNT; ++i) {
+		next = H->eventAt[i] < next ? H->eventAt[i] : next;
 	}
 	H->nextEvent = next;
 	HOLLY_SCHEDULE(H);
 }
+
+static void hollyAt(struct Holly* H, unsigned event, uint64_t clock) {
+	H->eventAt[event] = clock;
+	hollySchedule(H);
+}
+
+#include "ta.inc"
 
 // A line begins: the interrupts set for it. SPG_VBLANK_INT's two lines (vblank-in in bits 0-9,
 // vblank-out in 16-25) and SPG_HBLANK_INT's (its line in bits 0-9; bits 12-13: 0 that line only, 1
@@ -188,10 +209,40 @@ static uint32_t hollySpgStatus(const struct Holly* H) {
 
 // ---- Events
 
+// The ch2 DMA's end: the transfer itself (done here, at its end, all at once), the registers moved on,
+// and its interrupt.
+static void hollyCh2End(struct Holly* H) {
+	HOLLY_CH2_DMA(H);
+	uint32_t destination = HOLLY_SB(H, SB_C2DSTAT);
+	if ((destination & 0x01000000) != 0) {
+		// the texture paths count up; the tile accelerator's FIFO stays where it is
+		HOLLY_SB(H, SB_C2DSTAT) = ((destination + HOLLY_SB(H, SB_C2DLEN)) & 0x03FFFFE0) | 0x10000000;
+	}
+	HOLLY_SB(H, SB_C2DLEN) = 0;
+	HOLLY_SB(H, SB_C2DST) = 0;
+	hollyRaise(H, HOLLY_INT_CH2_DMA);
+}
+
+// A render's end: the ISP, the TSP and the video's end-of-render interrupts. Nothing is drawn yet.
+static void hollyRenderEnd(struct Holly* H) {
+	hollyRaise(H, HOLLY_INT_RENDER_ISP);
+	hollyRaise(H, HOLLY_INT_RENDER_TSP);
+	hollyRaise(H, HOLLY_INT_RENDER_VIDEO);
+}
+
 static void hollyEvents(struct Holly* H) {
 	uint64_t at = HOLLY_NOW(H);
 	while (hollyClockOf(H->lineStart + hollyLineLength(H)) <= at) {
 		hollyLine(H);
+	}
+	for (unsigned i = 0; i < HOLLY_EVENT_COUNT; ++i) {
+		if (H->eventAt[i] <= at) {
+			H->eventAt[i] = HOLLY_NEVER;
+			switch (i) {
+			case HOLLY_EVENT_CH2_DMA: hollyCh2End(H); break;
+			case HOLLY_EVENT_RENDER: hollyRenderEnd(H); break;
+			}
+		}
 	}
 	hollySchedule(H);
 }
@@ -219,9 +270,10 @@ static void hollyReset(struct Holly* H) {
 	H->lineStart = HOLLY_NOW(H) * 27;
 	H->line = 0;
 	H->field = 0;
-	for (unsigned i = 0; i < HOLLY_DMA_COUNT; ++i) {
-		H->dmaEnd[i] = HOLLY_NEVER;
+	for (unsigned i = 0; i < HOLLY_EVENT_COUNT; ++i) {
+		H->eventAt[i] = HOLLY_NEVER;
 	}
+	hollyTaReset(H);
 	hollyUpdateIrl(H);
 	hollySchedule(H);
 }
@@ -401,6 +453,14 @@ static bool hollySbWrite(struct Holly* H, uint32_t r, uint32_t v) {
 		}
 		return true;
 	case SB_C2DSTAT: H->sb[r >> 2] = (v & bits) | 0x10000000; return true;
+	case SB_C2DST:
+		// a start: the transfer takes a quarter of a clock a byte (32 bytes in 4 clocks of the 100 MHz,
+		// 64-bit bus), and ends with its interrupt. docs/OPEN.md 16.
+		if ((v & 1) && !(H->sb[r >> 2] & 1)) {
+			H->sb[r >> 2] = 1;
+			hollyAt(H, HOLLY_EVENT_CH2_DMA, HOLLY_NOW(H) + HOLLY_SB(H, SB_C2DLEN) / 4 + 16);
+		}
+		return true;
 	case SB_SDSTAW:
 	case SB_SDBAAW: H->sb[r >> 2] = (v & bits) | 0x08000000; return true;
 	case SB_TFREM:
@@ -456,6 +516,22 @@ static bool hollyPvrWrite(struct Holly* H, uint32_t r, uint32_t v) {
 	case PVR_TA_NEXT_OPB:
 	case PVR_TA_ITP_CURRENT:
 	case PVR_TA_YUV_TEX_CNT: return true;  // read only
+	case PVR_STARTRENDER:
+		// a render, which for now draws nothing and ends after a fixed time (docs/OPEN.md 16)
+		hollyAt(H, HOLLY_EVENT_RENDER, HOLLY_NOW(H) + HOLLY_RENDER_CLOCKS);
+		return true;
+	case PVR_TA_LIST_INIT:
+		H->pvr[r >> 2] = v & 0x80000000;
+		if (v & 0x80000000) {
+			hollyTaInit(H, false);
+		}
+		return true;
+	case PVR_TA_LIST_CONT:
+		H->pvr[r >> 2] = v & 0x80000000;
+		if (v & 0x80000000) {
+			hollyTaInit(H, true);
+		}
+		return true;
 	case PVR_SPG_LOAD:
 	case PVR_SPG_CONTROL:
 	case PVR_FB_R_CTRL: {
@@ -474,13 +550,4 @@ static bool hollyPvrWrite(struct Holly* H, uint32_t r, uint32_t v) {
 	}
 	H->pvr[r >> 2] = v;
 	return true;
-}
-
-// ---- The video RAM
-
-// Its two 4 MB banks: the 64-bit path (H'04000000) alternates between them a word at a time, the 32-bit
-// path (H'05000000) has bank 0's then bank 1's. VRAM is kept as the 64-bit path sees it; this is where
-// a 32-bit path offset is.
-static inline uint32_t hollyVram32(uint32_t a) {
-	return ((a & 0x3FFFFC) << 1) | ((a >> 20) & 4) | (a & 3);
 }

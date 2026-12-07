@@ -119,6 +119,15 @@ settles is listed, with what arqDC does.
 15. **The AICA's clock** starts at 00:00:00 on 1 January 2000, the same every run, until the frontend
    sets it. Its registers (H'00710000 the upper 16 bits of the seconds since 1950, H'00710004 the lower,
    H'00710008 bit 0 to allow writing) are the community's.
+16. **The ch2 DMA's and a render's timing.** The ch2 DMA (the CPU's DMA channel 2 into the tile
+   accelerator or the texture paths) is taken as moving 32 bytes every 4 CPU clocks (a quarter of a clock
+   a byte, the 100 MHz bus 64 bits wide), plus 16 clocks to start; the bytes all arrive at its end,
+   where SB_C2DSTAT has moved on by the length for the texture paths and stayed put for the tile
+   accelerator's FIFO, SB_C2DLEN is 0, and the interrupt is raised. MAME also takes a quarter of a clock
+   a byte and calls it a guess; the real figure would come from timing it on a console. Until there is
+   a renderer, a render ends 100,000 CPU clocks (half a millisecond) after STARTRENDER, with the ISP's,
+   the TSP's and the video's end-of-render interrupts together (MAME times the ISP's from the scene). Which parameters take 64 bytes is KallistiOS's (`dc/pvr.h`) and
+   the community's notes; type 3 and 6 parameter words raise SB_ISTERR bit 4, as those notes say.
 
 ## Not done yet
 
@@ -132,8 +141,9 @@ settles is listed, with what arqDC does.
   refresh timer and port A, the clocks, the interrupt controller and the timer unit are in. A timer
   counts from its start, not from its prescaler's phase.
 - The video cable is composite (port A, pins 8 and 9) until the core has an option for it.
-- Holly's DMA engines (ch2, sort, Maple, GD, the four G2 channels, PVR): their registers keep what is
-  written, nothing moves. The BIOS's first wait is on the ch2 DMA it starts to the tile accelerator,
-  which comes next with the tile accelerator's lists and the render's end, then Maple.
+- Holly's other DMA engines (sort, Maple, GD, the four G2 channels, PVR): their registers keep what is
+  written, nothing moves. The ch2 DMA moves, but the CPU's channel 2 doesn't raise its DMTE2 interrupt.
+- The tile accelerator follows its lists and raises their ends, but doesn't build the object lists or
+  the parameters in video RAM yet; the YUV converter.
 - Rendering (milestone 3), the light gun latch, the AICA's ARM, channels, DSP and timers, discs, the
   flash's write commands, the modem (the BIOS reads H'00600004 once).
