@@ -42,6 +42,7 @@ build/dcrun --bios <folder> --frames 60 --trace 100
 
 ## Licenses
 
-arqDC is GPL-2.0-or-later (`LICENSE`). No other emulator's code is in it. The Arqulators submodule is
+arqDC is GPL-2.0-or-later (`LICENSE`). No other emulator's code is in it: Flycast is read for notes
+(`docs/notes/flycast.md`), and the code is written from the manuals and those notes. The Arqulators submodule is
 GPL-2.0-or-later, with the licenses of its own third-party parts in its `LICENSES` folder. The
 SingleStepTests set the tests use is MIT and is not part of this repository.

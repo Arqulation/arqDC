@@ -6,7 +6,7 @@ Section numbers are the SH-4 Software Manual's (REJ09B0318-0600).
 
 ## The manual against itself
 
-1. **MAC.L with SR.S set** (9.54). The description says only MAC's lower 48 bits count and the result
+1. **MAC.L with SR.S set** (9.54). Flycast doesn't do either MAC with SR.S set: it stops. The description says only MAC's lower 48 bits count and the result
    saturates at 48 bits. The code adds MACH's sign the wrong way round (it adds `MACH | 0xFFFF0000` when
    bit 15 is clear) and keeps MACH's upper 16 bits. arqDC follows the description for the sum (the lower
    48 bits, sign-extended) and the code for MACH's upper 16 bits (kept).
@@ -25,17 +25,25 @@ Section numbers are the SH-4 Software Manual's (REJ09B0318-0600).
    FSCA and FSRRA with it set; FPSCR.PR and FPSCR.SZ both set. arqDC does the defined form (the double
    conversions; the single arithmetic; FMOV's pairs). The SingleStepTests set does nothing for FCNVSD and
    FCNVDS. A test on a console would settle it.
-6. **FSCA's values.** The SH7091 reads its sine from a table in the chip. arqDC computes the same angles
-   (a Taylor series in double precision, no library calls, so every host gets the same bits) and rounds
-   them to single; the chip's table may differ in the last bit. A table read from a console by a test
-   program would settle it.
-7. **FSRRA's values.** arqDC gives 1/sqrt(x) rounded to nearest. The chip's is an approximation whose
-   error the manual doesn't give.
+6. **FSCA's values.** The SH7091 has its own method. arqDC computes the sines (a Taylor series in double
+   precision, no library calls, so every host gets the same bits) and rounds them to single. Flycast
+   uses a table of the chip's values for half a turn, the same as `fsca-table.bin` in the BIOS folder and
+   said to be read from a console: about half of arqDC's values match it, the rest are off by up to
+   1.2e-7, which near zero is up to 2011 units in the last place (`docs/notes/flycast.md`). Choices:
+   keep computing; read the table from the system folder like a BIOS file when it is there; or work out
+   the chip's method from the table and test it bit for bit against the file. The last gives exact
+   results with nothing extra for players to supply, and is what I'd do. Also open: the sine of a half
+   turn (H'8000) is +0 here and -0 in Flycast, and the table doesn't cover it.
+7. **FSRRA's values.** arqDC gives 1/sqrt(x) rounded to nearest; so does Flycast (single precision on
+   the host). The chip's is an approximation whose error the manual doesn't give.
 8. **FIPR and FTRV** (9.31, 9.47). The manual describes the steps (products cut to 28 bits, aligned to
    30, added, rounded) and says the result differs from FMUL and FADD. arqDC follows the description.
    Where the SingleStepTests set's result is more than its tolerance away, sh4sst checks that arqDC's is
-   within two units in the last place of the exact sum (or overflows where that does). Console results
-   would pin the last bit.
+   within two units in the last place of the exact sum (or overflows where that does). Flycast sums in
+   double precision and rounds once. Console results would pin the last bit.
+9. **LDC.L @Rm+,SR when the bank changes** (9.50). The manual's code loads SR, then adds 4 to Rm, which
+   read literally is the new bank's Rm, as Flycast does. arqDC adds 4 to the Rm it loaded from, in the
+   bank that was current, as the SingleStepTests set does. A test on a console would settle it.
 
 ## Where the SingleStepTests set departs from the manual
 

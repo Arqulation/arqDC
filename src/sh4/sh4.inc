@@ -822,7 +822,8 @@ static uint32_t sh4FiprValue(struct SH4* S, const uint32_t* v, const uint32_t* w
 
 // FSCA's sine and cosine of an angle in 1/65536ths of a turn, worked out once with ordinary double
 // arithmetic (no library functions, so every host gets the same table) and rounded to single. The
-// SH7091's own table may differ from these in the last bit.
+// SH7091's own values come from a method of its own and are within about 2^-23 of these; about half
+// are the same (docs/OPEN.md, 6).
 static float sh4SinTable[16385];
 
 static void sh4SinInit(void) {
