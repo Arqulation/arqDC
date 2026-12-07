@@ -7,10 +7,11 @@
 // registers (H'005F8000-H'005F9FFF) with the sync pulse generator (SPG) that times the video, and the
 // video RAM. Its state is here; holly.inc is the code, which the machine includes.
 //
-// Sega's hardware manual isn't public. The registers are written from KallistiOS's drivers
-// (BSD-3-Clause: dc/asic.h, hardware/asic.c, dc/pvr/pvr_regs.h, hardware/video.c, dc/fifo.h,
-// hardware/g2dma.c, dc/maple.h) and the community's register notes, with Flycast and MAME read as
-// places to look (docs/notes/flycast.md); docs/OPEN.md says where they disagree.
+// The PowerVR2's registers, the tile accelerator and the renderer follow Sega's "Dreamcast/Dev.Box
+// System Architecture" manual (segaretro.org has it). The system block's registers were written from
+// KallistiOS's drivers (BSD-3-Clause: dc/asic.h, hardware/asic.c, dc/pvr/pvr_regs.h, hardware/video.c,
+// dc/fifo.h, hardware/g2dma.c, dc/maple.h) and the community's register notes, with Flycast and MAME
+// read as places to look (docs/notes/flycast.md); docs/OPEN.md says where they disagree.
 
 #pragma once
 
@@ -18,6 +19,10 @@
 #include <stdint.h>
 
 enum { HOLLY_VRAM_SIZE = 8 << 20 };
+
+// The tile accelerator's tiles: at most 40 across and 15 down (TA_GLOB_TILE_CLIP), 32 pixels square.
+enum { HOLLY_TILES = 40 * 15, HOLLY_TA_FULL = 0xFF };
+#define HOLLY_TA_NONE 0xFFFFFFFFu
 
 // The interrupt sources: the status register in bits 8-9 (0 SB_ISTNRM, 1 SB_ISTEXT, 2 SB_ISTERR) and
 // the bit in it below, as KallistiOS's asic.h numbers them.
@@ -72,14 +77,60 @@ struct Holly {
 	uint64_t eventAt[HOLLY_EVENT_COUNT];
 	uint64_t nextEvent;
 
-	// The tile accelerator: the list it is taking (TA_LIST_NONE between lists), how many 32-byte blocks
-	// to pass over (a 64-byte parameter's second half), whether its vertices take 64 bytes; and the
-	// words the CPU has written into its FIFO toward the next 32 bytes.
-	uint8_t taList, taSkip;
-	bool taVertex64;
+	// The tile accelerator (ta.inc). The list it is taking (TA_LIST_NONE between lists); the words the
+	// CPU has written into its FIFO toward the next 32 bytes; a 64-byte parameter's first half while its
+	// second comes (taHalf).
+	uint8_t taList;
+	bool taHalf;
 	uint8_t taFill;
 	uint32_t taBlock[8];
+	uint32_t taParam[16];
+	// The global parameters in force: the parameter control word, the ISP/TSP instruction word as it goes
+	// into memory, the TSP instruction and texture control words of each volume, the face colours of each
+	// volume and the face offset colour (floats' bits: alpha, red, green, blue), a sprite's base and offset
+	// colours; what the vertices are (TA_VERTEX_*); the strip's length in triangles; the user clip's mode
+	// and its tiles (x and y least, x and y most).
+	uint32_t taPcw, taIsp, taTsp[2], taTcw[2];
+	uint32_t taFace[2][4], taFaceOffset[4];
+	uint32_t taSpriteBase, taSpriteOffset;
+	uint8_t taVertexKind, taStripLength, taClipMode;
+	uint8_t taClip[4];
+	// The strip being taken: its vertices as they go into memory, their x and y, how many; how many of
+	// the strip's triangles went before them. A modifier volume's tiles so far (x and y least, most).
+	uint32_t taVertex[8][11];
+	float taX[8], taY[8];
+	uint8_t taCount, taTriangles;
+	int8_t taVolume[4];
+	// Each tile's object list in the list being taken: where its next entry goes (a 32-bit path offset),
+	// the entry written last (HOLLY_TA_NONE before one), the polygon that entry was last for, and how many
+	// more entries its block holds (HOLLY_TA_FULL when the lists' memory ran out). The polygons stored
+	// since the list began.
+	uint32_t taNext[HOLLY_TILES], taPrev[HOLLY_TILES], taSerial[HOLLY_TILES];
+	uint8_t taRoom[HOLLY_TILES];
+	uint32_t taPolygons;
 
 	// The video RAM, 8 MB, kept as the 64-bit path (H'04000000) sees it.
 	uint8_t vram[HOLLY_VRAM_SIZE];
+};
+
+// The renderer's scratch (core.inc), which isn't the machine's state: what a render works with. The
+// tile's buffers: depth, the polygon each pixel shows (its tag), the primary and secondary
+// accumulation buffers (ARGB), the pixels the tile's lists changed, the modifier volumes' area 1 and
+// a volume's inside so far; the translucent layers' sort, the layer drawn last and the one being found;
+// the polygons set up for the tile; the screen for the scaler (allocated when it is first needed) and
+// how much of it the render drew; how much more the render may read (a region array or object list
+// that never ends stops there). The machine frees polys and screen.
+struct HollyCorePoly;
+struct HollyCore {
+	float depth[1024];
+	uint32_t tag[1024];
+	uint32_t colour[2][1024];
+	uint8_t dirty[1024], area[1024], inside[1024];
+	float lastZ[1024], layerZ[1024];
+	uint32_t lastPoly[1024], layerPoly[1024];
+	struct HollyCorePoly* polys;
+	uint32_t count, capacity;
+	uint32_t* screen;
+	unsigned screenWidth, screenHeight;
+	uint32_t budget;
 };

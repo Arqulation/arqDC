@@ -75,6 +75,9 @@ beside it that holds the other CRCs.
   its lists into polygons (opaque, punch-through, translucent, and the modifier volumes), the region
   array, the texture formats (twiddled, VQ, 4 and 8 bit palettes, YUV, bump maps), render to texture
   and framebuffer writes back to VRAM.
+- **Software renderer** (`src/holly/core.inc`): the CORE as Sega's System Architecture manual describes
+  it, tile by tile on the CPU, every pixel the same on every host. It is the reference the GPU renderer
+  is checked against, and what the core shows until that is in.
 - **Renderer**: written on Arqulators' `gfx/`, so one renderer runs on Vulkan and on GLES 3.0. It
   is made for small GPUs: translucent polygons sorted per triangle
   on the CPU, modifier volumes through the stencil buffer, textures decoded once into a cache and

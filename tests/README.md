@@ -58,15 +58,28 @@ bit; ctest runs it when CMake was given `-DARQ_DC_FSCA=<file>`.
 
 Holly's interrupt controller, the SPG's timing and the system block's registers: the identity registers,
 which bits each register keeps, the reset key, the video RAM's two paths; the interrupt levels from the
-masks, clearing by writing 1, the external and error bits in SB_ISTNRM's top bits; and KallistiOS's
-video modes (`hardware/video.c`): NTSC interlaced (fields of 263 and 262 lines of 858 clocks at
-13.5 MHz), VGA (525 lines at 27 MHz) and PAL interlaced (625 lines, 40 ms a frame), their vblank-in
-and vblank-out interrupts, SPG_STATUS, and hblank every line. Then the tile accelerator: which
-parameters take 64 bytes (KallistiOS's `dc/pvr.h`), each list's end-of-list interrupt, the error for an
-illegal parameter, the CPU's words gathered into 32 bytes, and the texture paths by SB_LMMODE0; the
+masks, clearing by writing 1, the external and error bits in SB_ISTNRM's top bits; and KallistiOS's video
+modes (`hardware/video.c`): NTSC interlaced (fields of 263 and 262 lines of 858 clocks at 13.5 MHz), VGA
+(525 lines at 27 MHz) and PAL interlaced (625 lines, 40 ms a frame), their vblank-in and vblank-out
+interrupts, SPG_STATUS, and hblank every line. Then the tile accelerator: which parameters take 64 bytes
+(KallistiOS's `dc/pvr.h`), each list's end-of-list interrupt, the error for a parameter other than a
+vertex inside a strip, the CPU's words gathered into 32 bytes, and the texture paths by SB_LMMODE0; the
 ch2 DMA's length, interrupt and registers after it; the Maple DMA's start (only with SB_MDEN set, not
-again while it runs, and at each vblank-in with SB_MDTSEL set) and its end; and a render's end. It needs nothing outside the
-repository.
+again while it runs, and at each vblank-in with SB_MDTSEL set) and its end; and a render's end. It needs
+nothing outside the repository.
+
+## coretest
+
+The tile accelerator and the renderer, from Sega's System Architecture manual, with scenes sent the way
+KallistiOS's pvr driver sends them (its polygon headers, vertices, sprites' and modifier volumes' layout,
+and a region array like `pvr_init`'s) into a 640 by 480 frame buffer in 8888: each tile's first object
+pointer block where Fig. 3-64's worked example puts it; the background; a triangle's edges (a sample on
+a top or left edge in, on the others out); depth, culling and the strips' flat colour; Gouraud shading
+at a point; twiddled and scanned 565 textures (their colours' low bits filled and zeroed), modulate, a
+4-bit palette and VQ; translucent polygons sorted from the back, and the same pre-sorted; a
+punch-through texture's alpha test; an inclusion volume in the intensity volume mode; the fog table;
+565 with the halving scaler and the clip; an object list running into a second block; TA_ISP_LIMIT's
+error; and two passes into the same tiles. It needs nothing outside the repository.
 
 ## aicatest
 

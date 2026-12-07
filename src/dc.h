@@ -68,6 +68,8 @@ struct DC {
 	uint8_t ram[DC_RAM_SIZE];
 	uint8_t bios[DC_BIOS_SIZE];
 	uint8_t flash[DC_FLASH_SIZE];
+	// The renderer's scratch, not part of the machine's state
+	struct HollyCore core;
 };
 
 // A machine with nothing loaded, or NULL without the memory for one.

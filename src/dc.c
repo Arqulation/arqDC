@@ -55,6 +55,7 @@ static void dcSchedule(struct DC* dc) {
 static void dcCh2Dma(struct DC* dc);
 #define HOLLY_MAPLE_DMA(H) dcMapleDma(DC_OF_HOLLY(H))
 static uint64_t dcMapleDma(struct DC* dc);
+#define HOLLY_RENDER(H) hollyRender(H, &DC_OF_HOLLY(H)->core)
 #include "holly/holly.inc"
 #define AICA_NOW(A) (DC_OF_AICA(A)->cpu.cycles)
 #define AICA_HZ DC_CPU_HZ
@@ -293,6 +294,10 @@ struct DC* dcCreate(void) {
 }
 
 void dcDestroy(struct DC* dc) {
+	if (dc) {
+		free(dc->core.polys);
+		free(dc->core.screen);
+	}
 	free(dc);
 }
 

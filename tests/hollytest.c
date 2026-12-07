@@ -20,6 +20,8 @@ static unsigned irl, resets, ch2;
 #define HOLLY_CH2_DMA(H) (++ch2)
 static unsigned mapleDmas;
 #define HOLLY_MAPLE_DMA(H) (++mapleDmas, 5000u)
+static struct HollyCore core;
+#define HOLLY_RENDER(H) hollyRender(H, &core)
 #include "holly/holly.inc"
 
 static int checks, failures;
@@ -261,10 +263,18 @@ static void testTa(struct Holly* H) {
 	taBlock(H, 0x80000000);
 	taBlock(H, 0);
 	CHECK("the list's first polygon picks it", listEnds(H), 1u << 10);
-	// type 3 isn't a parameter: an error
+	// type 3 isn't a parameter, and the manual names no error for it
+	hollySbWrite(H, SB_ISTERR, 0xFFFFFFFF);
 	taBlock(H, 0x60000000);
-	CHECK("an illegal parameter: SB_ISTERR bit 4", sbRead(H, SB_ISTERR) & 16, 16);
-	hollySbWrite(H, SB_ISTERR, 16);
+	CHECK("type 3: nothing", sbRead(H, SB_ISTERR) & 16, 0);
+	// a parameter other than a vertex in a strip that hasn't ended: the illegal parameter error
+	taBlock(H, 0x80000000);
+	taBlock(H, 0xE0000000);
+	taBlock(H, 0x80000000);
+	CHECK("an open strip: SB_ISTERR bit 4", sbRead(H, SB_ISTERR) & 16, 16);
+	hollySbWrite(H, SB_ISTERR, 0xFFFFFFFF);
+	taBlock(H, 0);
+	listEnds(H);
 	// the CPU's word writes are gathered into 32 bytes
 	for (unsigned i = 0; i < 8; ++i) {
 		hollyTaWrite(H, 0x10000000 + 4 * i, 4, i == 0 ? 0x80000000 : 0);

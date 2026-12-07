@@ -12,18 +12,18 @@
 //                         to SB_C2DSTAT, through hollyTaInput(); the machine moves channel 2 on too
 //   HOLLY_MAPLE_DMA(H)    the Maple DMA's transfers, the list at SB_MDSTAR; gives the CPU's clocks
 //                         they take
+//   HOLLY_RENDER(H)       STARTRENDER was written: hollyRender() with the machine's struct HollyCore
 // and calls hollyReset() at power-on, hollyEvents() when HOLLY_NOW() reaches H->nextEvent, and
 // hollySbRead/Write() and hollyPvrRead/Write() for the registers (32-bit accesses; the machine answers
 // for addresses these say they don't know).
 //
-// Register names are the ones the community's notes use (SB_ for the system block). Not here yet: the
-// other DMA engines, the tile accelerator's object lists and parameters in video RAM, the YUV converter,
-// rendering, the light gun latch.
+// Register names are the manual's (SB_ for the system block). Not here yet: the other DMA engines, the
+// YUV converter, the light gun latch.
 
 #ifndef HOLLY_NEVER
 #define HOLLY_NEVER UINT64_MAX
 #endif
-// A render's length until there is a renderer to time it: half a millisecond
+// A render's length: half a millisecond, whatever it draws, until the renderer is timed (docs/OPEN.md 16)
 #define HOLLY_RENDER_CLOCKS 100000
 
 // The system block's registers, by offset from H'005F6800
@@ -159,6 +159,7 @@ static void hollyAt(struct Holly* H, unsigned event, uint64_t clock) {
 }
 
 #include "ta.inc"
+#include "core.inc"
 
 static void hollyMapleStart(struct Holly* H);
 
@@ -289,6 +290,12 @@ static void hollyReset(struct Holly* H) {
 	HOLLY_PVR(H, PVR_ID) = 0x17FD11DB;
 	HOLLY_PVR(H, PVR_REVISION) = 0x11;
 	HOLLY_PVR(H, PVR_SPG_LOAD) = 262u << 16 | 857;
+	// the manual's defaults: the samples at the pixels' centres, the scaler at 1, punch-through's alpha
+	// reference 1.0, the translucent cache 0x100 vertices and punch-through's chunks 0x200
+	HOLLY_PVR(H, PVR_HALF_OFFSET) = 7;
+	HOLLY_PVR(H, PVR_SCALER_CTL) = 0x400;
+	HOLLY_PVR(H, PVR_PT_ALPHA_REF) = 0xFF;
+	HOLLY_PVR(H, PVR_ISP_FEED_CFG) = 0x100 << 14 | 0x200 << 4;
 	HOLLY_PVR(H, PVR_SPG_VBLANK_INT) = 21u << 16 | 260;
 	H->lineStart = HOLLY_NOW(H) * 27;
 	H->line = 0;
@@ -546,8 +553,16 @@ static bool hollyPvrWrite(struct Holly* H, uint32_t r, uint32_t v) {
 	case PVR_TA_ITP_CURRENT:
 	case PVR_TA_YUV_TEX_CNT: return true;  // read only
 	case PVR_STARTRENDER:
-		// a render, which for now draws nothing and ends after a fixed time (docs/OPEN.md 16)
+		// a render, drawn at once; its end comes after a fixed time (docs/OPEN.md 16)
+		HOLLY_RENDER(H);
 		hollyAt(H, HOLLY_EVENT_RENDER, HOLLY_NOW(H) + HOLLY_RENDER_CLOCKS);
+		return true;
+	case PVR_SOFTRESET:
+		// bit 0 resets the tile accelerator (bit 1 the renderer, which keeps nothing between renders)
+		H->pvr[r >> 2] = v & 7;
+		if (v & 1) {
+			hollyTaReset(H);
+		}
 		return true;
 	case PVR_TA_LIST_INIT:
 		H->pvr[r >> 2] = v & 0x80000000;
@@ -574,7 +589,7 @@ static bool hollyPvrWrite(struct Holly* H, uint32_t r, uint32_t v) {
 		return true;
 	}
 	}
-	if (r >= PVR_TA_OL_POINTERS && r < PVR_TA_OL_POINTERS + 0x100) {
+	if (r >= PVR_TA_OL_POINTERS && r < PVR_TA_OL_POINTERS + 4 * HOLLY_TILES) {
 		return true;  // read only
 	}
 	H->pvr[r >> 2] = v;

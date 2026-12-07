@@ -11,8 +11,8 @@
 
 // The libretro core. For now it boots the Dreamcast's BIOS from the system folder (dc/dc_boot.bin,
 // and dc/dc_flash.bin if it is there) and runs the machine a frame at a time, with the RetroPads as
-// controllers. The picture is the framebuffer as it stands in video RAM, which stays black until the
-// PowerVR2 renders; the sound is silent until the AICA's channels are in, and discs aren't read yet.
+// controllers. The picture is the framebuffer as it stands in video RAM, which the software renderer
+// draws; the sound is silent until the AICA's channels are in, and discs aren't read yet.
 
 #ifndef ARQ_DC_VERSION
 #define ARQ_DC_VERSION "0.1"

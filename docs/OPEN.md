@@ -124,10 +124,10 @@ manual, with Flycast and MAME as places to look; what they don't settle is liste
    a byte, the 100 MHz bus 64 bits wide), plus 16 clocks to start; the bytes all arrive at its end,
    where SB_C2DSTAT has moved on by the length for the texture paths and stayed put for the tile
    accelerator's FIFO, SB_C2DLEN is 0, and the interrupt is raised. MAME also takes a quarter of a clock
-   a byte and calls it a guess; the real figure would come from timing it on a console. Until there is
-   a renderer, a render ends 100,000 CPU clocks (half a millisecond) after STARTRENDER, with the ISP's,
-   the TSP's and the video's end-of-render interrupts together (MAME times the ISP's from the scene). Which parameters take 64 bytes is KallistiOS's (`dc/pvr.h`) and
-   the community's notes; type 3 and 6 parameter words raise SB_ISTERR bit 4, as those notes say.
+   a byte and calls it a guess; the real figure would come from timing it on a console. A render is
+   drawn all at once when STARTRENDER is written, and ends 100,000 CPU clocks (half a millisecond)
+   later, with the ISP's, the TSP's and the video's end-of-render interrupts together (MAME times the
+   ISP's from the scene). Timing it from what it draws would need a console to measure against.
 
 17. **The AICA's ARM, timers and interrupts.** Sega's AICA manual (Ver. 1.00, July 1997) and KallistiOS
    disagree on ARMRST: the manual has 0 hold the ARM7DI in reset and 1 let it go, but KallistiOS's
@@ -161,6 +161,54 @@ manual, with Flycast and MAME as places to look; what they don't settle is liste
    analogue triggers and the stick). Sega's own Maple documents (in the Kochise dreamcast-docs
    collection) would settle these.
 
+19. **The tile accelerator and the renderer.** Sega's "Dreamcast/Dev.Box System Architecture" manual
+   (§3.4-§3.7, the registers in §8.4) describes both; arqDC follows it and chooses where it is silent:
+   - *Parameters in memory.* A polygon with two volumes is stored as the ISP/TSP word, TSP 0, texture 0,
+     TSP 1, texture 1, then its vertices (the manual's figure shows three header words, but the second
+     volume's words have to be somewhere). An object list's address counts words from the megabyte
+     TA_ISP_BASE is in, which PARAM_BASE gives the renderer. Strip length 1 makes single triangles,
+     stored as triangle arrays, the odd ones with their first two vertices swapped so that all face the
+     strip's way; arrays next to each other merge up to 16. Polygons wholly outside the global tile
+     clip aren't stored. Floats become 8-bit colours clamped to 0-1, times 255, the fraction dropped;
+     intensity takes the face colour's red, green and blue times the intensity and its alpha as it is
+     (with two volumes and an offset colour, the face offset colour from the last type 2 parameter).
+   - *The object lists' memory.* TA_OL_POINTERS reads give only bit 31 and the tile's next entry's
+     address. With OPB_Mode (TA_ALLOC_CTRL bit 20) TA_NEXT_OPB moves down a block and the new block
+     starts there. At TA_OL_LIMIT the tile's list ends where it is, SB_ISTERR bit 3 is raised, and the
+     tile takes nothing more. An end of list with no list open does nothing. Type 3 and 6 parameter
+     words do nothing (the manual names no error for them; an earlier guess raised SB_ISTERR bit 4,
+     which is now raised only for a parameter other than a vertex inside a strip, as the manual says).
+     The user clip takes effect at once, not a polygon late as the manual's errata (§9) say it does.
+   - *Coverage and depth.* Samples at the pixel's centre (HALF_OFFSET); a sample exactly on an edge
+     belongs to the polygon whose top or left edge it is; worked in doubles. Depth is kept as floats (the
+     manual drops ISP_BACKGND_D's low four bits; whether the depth buffer keeps fewer bits isn't said).
+     U, V and the colours are perspective-correct (each times Z, over Z) and rounded to the nearest.
+   - *Punch-through* is drawn in the order given with greater-or-equal and the alpha test, which comes
+     to the same pixels as the manual's front-to-back sort; its alpha test takes area 0's parameters
+     (the manual draws area 1's pixels again afterwards).
+   - *Translucent, auto-sorted*: in each chunk, layers from the back, a polygon counting where its Z is
+     at least the depth buffer's, as §3.4.2.1 says. Fig. 3-10 suggests a translucent polygon identical to
+     a punch-through one isn't drawn again where that was; greater-or-equal draws it again.
+   - *Modifier volumes*: a triangle counts where its Z is at least the pixel's; an inclusion volume puts
+     the pixels inside it in area 1, an exclusion volume takes them out. The intensity volume mode scales
+     the base and offset colours' red, green and blue, not their alpha, by FPU_SHAD_SCALE over 256.
+   - *Shading.* Use Alpha clear makes the base colour's alpha 1 and leaves the offset colour's (the
+     vertex fog's coefficient) as it is. The mipmap level: the largest of how far U and V move across
+     and down a pixel, in texels, times the D adjust; its power of two is the level and the rest
+     tri-linear's fraction. The fog table's entry comes from Z times FOG_DENSITY (its exponent's low
+     three bits and its mantissa's top four), and the mantissa's next four bits go between the entry's
+     coefficient and the next one's (bits 8-15 and 0-7). Products are a times b over 255, rounded, and
+     each channel is held at 255. Bump maps' sines come from a series, so every host gets the same.
+   - *The frame buffer.* No dither: the low bits are dropped. FB_X_CLIP and FB_Y_CLIP clip the frame
+     buffer's coordinates, after the halving across. With SCALER_CTL's interlace bit the second field
+     goes to FB_W_SOF2, from the lines (2j + field) times the factor over 2048.
+   - *A render that never ends*: a render reads at most as many words of object lists as video RAM
+     holds, each region entry counting as 1024, so a region array or an object list with no end (video
+     RAM's zeros, say) stops there instead of holding the machine up.
+   - *At power-on* the registers the manual gives defaults for have them: HALF_OFFSET 7, SCALER_CTL
+     H'400, PT_ALPHA_REF H'FF, ISP_FEED_CFG with a translucent cache of H'100 vertices and punch-through
+     chunks of H'200.
+
 ## Not done yet
 
 - The MMU's translation (MMUCR.AT): addresses go through as if it were off, and the store queues always
@@ -175,9 +223,9 @@ manual, with Flycast and MAME as places to look; what they don't settle is liste
 - The video cable is composite (port A, pins 8 and 9) until the core has an option for it.
 - Holly's other DMA engines (sort, Maple, GD, the four G2 channels, PVR): their registers keep what is
   written, nothing moves. The ch2 DMA moves, but the CPU's channel 2 doesn't raise its DMTE2 interrupt.
-- The tile accelerator follows its lists and raises their ends, but doesn't build the object lists or
-  the parameters in video RAM yet; the YUV converter.
-- Rendering (milestone 3), the light gun latch, the AICA's channels, DSP, DMA and MIDI, discs, the
-  flash's write commands, the modem (the BIOS reads H'00600004 once).
+- The tile accelerator's YUV converter, palette textures with the VQ bit, and the renderer on the GPU
+  (milestone 3); the software renderer isn't timed and draws a frame at a time.
+- The light gun latch, the AICA's channels, DSP, DMA and MIDI, discs, the flash's write commands, the
+  modem (the BIOS reads H'00600004 once).
 - Maple's other devices (the memory card, the vibration pack, the keyboard, the mouse, the light gun's
   latch): only the standard controller answers.
