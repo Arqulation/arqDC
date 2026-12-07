@@ -61,6 +61,12 @@ Section numbers are the SH-4 Software Manual's (REJ09B0318-0600).
 9. **LDC.L @Rm+,SR when the bank changes** (9.50). The manual's code loads SR, then adds 4 to Rm, which
    read literally is the new bank's Rm, as Flycast does. arqDC adds 4 to the Rm it loaded from, in the
    bank that was current, as the SingleStepTests set does. A test on a console would settle it.
+10. **Port A's pins 0 and 1** (the board, not the manual). The BIOS checks them early, in a routine
+   it runs from RAM: it drives pin 0 and expects pin 1 to read the same, then the other way round, with
+   the pull-up holding both high when neither drives, and stops for good (a SLEEP loop at H'8C000000) if
+   they differ. So arqDC has them joined to each other. Flycast answers the same reads with values it
+   took from another emulator, without saying why; this is our reading of the BIOS's code, not a
+   measurement. Nothing else on the pins is known yet.
 
 ## Where the SingleStepTests set departs from the manual
 
@@ -82,6 +88,12 @@ arqDC follows the manual in all of them:
   use QACR0 and QACR1. Needed for the Windows CE games.
 - The caches as caches, the operand cache's RAM mode, and the pipeline's stalls (an instruction takes
   its issue clocks).
-- The on-chip modules besides the CCN: BSC, DMAC, CPG, RTC, INTC, TMU, SCIF, UBC. The BIOS's first wait
-  is on the BSC's refresh counter (RFCR at H'FF800028), after setting BCR1, BCR2, WCR1, WCR2, MCR,
-  RTCSR, RTCOR and SDMR3.
+- Of the other on-chip modules (`src/sh4/sh4mod.inc`): the watchdog and the real-time clock counting,
+  DMA transfers, the serial interfaces' receiving and their interrupts, ICR.IRLM (the IRL pins as four
+  separate interrupts), NMI, the user break and the GPIO interrupt. The bus state controller with the
+  refresh timer and port A, the clocks, the interrupt controller and the timer unit are in. A timer
+  counts from its start, not from its prescaler's phase.
+- The video cable is composite (port A, pins 8 and 9) until the core has an option for it.
+- Holly, the AICA and the rest of the machine. The BIOS now sets up the SH-4 and Holly's system block
+  (H'005F6800 up) and loads the AICA's program into sound RAM (H'00800000 up), checking the G2 FIFO
+  (H'005F688C) and writing the ARM's reset register (H'00702C00): those are next.

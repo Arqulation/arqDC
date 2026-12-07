@@ -5,10 +5,13 @@
 The SH-4 interpreter against the SH-4 Software Manual: the examples of section 9 (DIV1's divisions,
 MAC.L's table), the exceptions of section 5 (TRAPA, illegal and slot illegal instructions, address
 errors, the FPU disabled, a manual reset when SR.BL is set), the delay slots, the register banks, RTE,
-SLEEP and interrupts, the CCN's registers and the store queues, and the FPU's rounding, exceptions,
-conversions, FSCA (a few of the chip's values, rounding toward zero, its inexact and its trap, PR set),
-FIPR, FTRV and FSRRA (a few values, and their cause bits and traps as measured on a console, PR set) and
-paired moves. It needs nothing outside the repository.
+SLEEP and interrupts, the CCN's registers and the store queues, the other on-chip modules from the
+SH7750 hardware manual (reset values, the refresh timer and its write keys, the timer unit's counting,
+underflows and interrupts, the interrupt controller's priorities, a sleep woken by a timer, the clocks
+from FRQCR, port A), and the FPU's rounding, exceptions, conversions, FSCA (a few of the chip's values,
+rounding toward zero, its inexact and its trap, PR set), FIPR, FTRV and FSRRA (a few values, and their
+cause bits and traps as measured on a console, PR set) and paired moves. It needs nothing outside the
+repository.
 
 ## sh4sst
 

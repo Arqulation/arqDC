@@ -15,15 +15,20 @@
 
 static void dcUnmapped(struct DC* dc, uint32_t a, unsigned size, bool write) {
 	++dc->unmappedCount;
-	for (uint32_t i = 0; i < dc->unmappedKept; ++i) {
+	uint32_t i = ((a * 0x9E3779B1u) ^ size ^ (uint32_t) write << 4) >> 20;
+	for (uint32_t probes = 0; probes < DC_UNMAPPED_KEPT; ++probes, i = (i + 1) & (DC_UNMAPPED_KEPT - 1)) {
 		struct DCUnmapped* u = &dc->unmapped[i];
+		if (!u->count) {
+			if (dc->unmappedKept * 4 < DC_UNMAPPED_KEPT * 3) {  // up to three quarters full
+				*u = (struct DCUnmapped) { a, (uint8_t) size, write, 1 };
+				++dc->unmappedKept;
+			}
+			return;
+		}
 		if (u->address == a && u->size == size && u->write == write) {
 			++u->count;
 			return;
 		}
-	}
-	if (dc->unmappedKept < DC_UNMAPPED_KEPT) {
-		dc->unmapped[dc->unmappedKept++] = (struct DCUnmapped) { a, (uint8_t) size, write, 1 };
 	}
 }
 
@@ -82,14 +87,42 @@ static inline void dcWrite64(struct DC* dc, uint32_t a, uint64_t v) {
 #define SH4_WRITE16(S, a, v) dcWrite(DC_OF(S), a, 2, v)
 #define SH4_WRITE32(S, a, v) dcWrite(DC_OF(S), a, 4, v)
 #define SH4_WRITE64(S, a, v) dcWrite64(DC_OF(S), a, v)
-// The on-chip modules other than the CCN (BSC, DMAC, CPG, RTC, INTC, TMU, SCIF, UBC) aren't here yet
+// Port A as the board wires it: the cable on pins 8 and 9, and pins 0 and 1 joined to each other. The
+// BIOS checks the second at its start: it drives pin 0 and reads pin 1, then the other way round, and
+// stops for good if they differ. With neither pin driving, the pair is high (on its pull-up, and
+// assumed high when that is off too; both driving, low wins). The other pins are left high.
+static inline uint16_t dcPortA(struct DC* dc) {
+	const struct SH4* S = &dc->cpu;
+	bool out0 = S->pctra & 1, out1 = (S->pctra >> 2) & 1;
+	unsigned pair = 1;
+	if (out0) {
+		pair &= S->pdtra & 1;
+	}
+	if (out1) {
+		pair &= (S->pdtra >> 1) & 1;
+	}
+	return (uint16_t) (0xFCFC | dc->cable << 8 | pair * 3);
+}
+
+static inline void dcSerialOut(struct DC* dc, uint8_t byte) {
+	if (dc->serialLength == DC_SERIAL_KEPT) {
+		memmove(dc->serial, dc->serial + 1, DC_SERIAL_KEPT - 1);
+		--dc->serialLength;
+	}
+	dc->serial[dc->serialLength++] = (char) byte;
+}
+
+// P4 registers no module of the SH-4 has
 #define SH4_IO_READ(S, a, size) (dcUnmapped(DC_OF(S), a, size, false), 0u)
 #define SH4_IO_WRITE(S, a, size, v) dcUnmapped(DC_OF(S), a, size, true)
+#define SH4_PORT_A(S) dcPortA(DC_OF(S))
+#define SH4_SERIAL_OUT(S, byte) dcSerialOut(DC_OF(S), byte)
 #include "sh4/sh4.inc"
 
 struct DC* dcCreate(void) {
 	struct DC* dc = calloc(1, sizeof(*dc));
 	if (dc) {
+		dc->cable = DC_CABLE_COMPOSITE;
 		dcReset(dc);
 	}
 	return dc;
@@ -119,11 +152,14 @@ void dcReset(struct DC* dc) {
 	memset(dc->ram, 0, sizeof(dc->ram));
 	dc->frames = 0;
 	dc->unmappedCount = dc->unmappedKept = 0;
+	memset(dc->unmapped, 0, sizeof(dc->unmapped));
+	dc->serialLength = 0;
 	sh4Reset(&dc->cpu);
 }
 
 void dcRunFrame(struct DC* dc) {
 	uint64_t end = dc->cpu.cycles + DC_FRAME_CLOCKS;
+	sh4StopBy(&dc->cpu, end);
 	while (dc->cpu.cycles < end) {
 		sh4Step(&dc->cpu);
 	}

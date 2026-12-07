@@ -25,8 +25,15 @@ enum {
 #define DC_CPU_HZ 200000000
 #define DC_FRAME_CLOCKS 3336667
 
-// The accesses no part of the machine answers yet: how many, and the first few distinct addresses.
-enum { DC_UNMAPPED_KEPT = 32 };
+// The video cable, as the console reads it on port A's pins 8 and 9.
+enum { DC_CABLE_VGA = 0, DC_CABLE_RGB = 2, DC_CABLE_COMPOSITE = 3 };
+
+// What the SH-4's serial port (SCIF) has sent, the latest DC_SERIAL_KEPT bytes.
+enum { DC_SERIAL_KEPT = 4096 };
+
+// The accesses no part of the machine answers yet: how many, and the first DC_UNMAPPED_KEPT distinct
+// ones (address, size and direction) with their counts, kept as a hash table (count 0: a free slot).
+enum { DC_UNMAPPED_KEPT = 4096 };  // a power of 2
 struct DCUnmapped {
 	uint32_t address;
 	uint8_t size;
@@ -38,6 +45,9 @@ struct DCUnmapped {
 struct DC {
 	struct SH4 cpu;
 	uint64_t frames;
+	uint8_t cable;  // DC_CABLE_*: composite unless the frontend says otherwise
+	uint32_t serialLength;
+	char serial[DC_SERIAL_KEPT];
 	uint32_t unmappedCount;
 	uint32_t unmappedKept;
 	struct DCUnmapped unmapped[DC_UNMAPPED_KEPT];

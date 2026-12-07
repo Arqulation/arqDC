@@ -80,6 +80,14 @@ struct SH4Regs {
 	uint32_t xf[16];
 };
 
+// One channel of the timer unit (TMU): TCNT as it was at the clock `since`, which is the last count
+// while it runs.
+struct SH4Timer {
+	uint32_t tcor, tcnt;
+	uint16_t tcr;
+	uint64_t since;
+};
+
 // The CPU's state: one flat struct, saved and loaded as it stands.
 struct SH4 {
 	struct SH4Regs regs;
@@ -93,4 +101,40 @@ struct SH4 {
 	uint64_t cycles;  // clocks of the CPU core (Iφ) spent so far
 	uint32_t at;      // where an exception taken now returns to: the instruction, or for its delay slot the branch
 	bool sleeping;    // SLEEP ran; an interrupt wakes it
+
+	// The on-chip modules (sh4mod.inc). The bus state controller (BSC), with the refresh timer's RTCNT
+	// and RFCR as they were at the clock refreshSince, the last count while it runs.
+	uint32_t bcr1, wcr1, wcr2, wcr3, mcr, pctra, pctrb;
+	uint16_t bcr2, pcr, rtcsr, rtcnt, rtcor, rfcr, pdtra, pdtrb, gpioic;
+	uint64_t refreshSince;
+	// The clock pulse generator (CPG) and the watchdog timer, and the core clocks (Iφ) in a clock of
+	// the bus (Bφ, CKIO) and of the peripheral modules (Pφ), from FRQCR.
+	uint16_t frqcr;
+	uint8_t stbcr, stbcr2, wtcnt, wtcsr;
+	uint32_t busClocks, peripheralClocks;
+	// The real-time clock's registers (R64CNT to RCR2, by address), not counting yet.
+	uint16_t rtc[16];
+	// The interrupt controller (INTC): ICR, IPRA-IPRC; the level on the IRL pins (0-15, decoded); and
+	// the request it would take now, if any (level 0 for none).
+	uint16_t icr, ipr[3];
+	uint8_t irl;
+	uint8_t interruptLevel;
+	uint16_t interruptCode;
+	// The timer unit (TMU)
+	uint8_t tocr, tstr;
+	struct SH4Timer tmu[3];
+	uint32_t tcpr2;
+	// The DMA controller's registers (DMAC), channels 0-3; it doesn't transfer yet.
+	uint32_t sar[4], dar[4], dmatcr[4], chcr[4], dmaor;
+	// The serial interface (SCI) and the one with FIFOs (SCIF).
+	uint8_t scsmr1, scbrr1, scscr1, sctdr1, scssr1, scrdr1, scscmr1, scsptr1;
+	uint16_t scsmr2, scscr2, scfsr2, scfcr2, scsptr2, sclsr2;
+	uint8_t scbrr2;
+	// The user break controller (UBC) and the debug interface (H-UDI): registers only.
+	uint32_t bara, barb, bdrb, bdmrb, sddr;
+	uint16_t bbra, bbrb, brcr, sdir;
+	uint8_t bamra, bamrb;
+	// The next clock a module needs looking at (a timer's underflow with its interrupt enabled), and
+	// the latest the machine has asked to be called back by (sh4StopBy()).
+	uint64_t nextEvent, deadline;
 };

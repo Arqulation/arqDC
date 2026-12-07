@@ -4,8 +4,9 @@
 
 // The SH-4 interpreter: every instruction as section 9 of the SH-4 Software Manual describes it, the
 // exceptions of section 5, the FPU of section 6, the store queues and the cache and TLB controller's
-// registers. An instruction takes the clocks of its issue (section 9's execution states); the
-// pipeline's stalls, the caches as caches and the MMU's translation are not here yet.
+// registers, with the other on-chip modules in sh4mod.inc. An instruction takes the clocks of its issue
+// (section 9's execution states); the pipeline's stalls, the caches as caches and the MMU's translation
+// are not here yet.
 //
 // The includer defines, before including this:
 //   SH4_FETCH(S, address)                       an instruction (16 bits)
@@ -15,8 +16,9 @@
 //   SH4_WRITE8/16/32/64(S, address, value)      data writes
 // and optionally:
 //   SH4_IO_READ(S, address, size), SH4_IO_WRITE(S, address, size, value)
-//                                               the on-chip modules in P4 (0xFF000000 up) other than the
-//                                               cache and TLB controller's registers, which are here
+//                                               P4 control registers (0xFF000000 up) that neither the
+//                                               cache and TLB controller nor a module (sh4mod.inc) has
+//   SH4_PORT_A(S), SH4_SERIAL_OUT(S, byte)       port A's pins and the SCIF's output (see sh4mod.inc)
 //   SH4_SQ_BURST(S, address, data)              a store queue's 32 bytes sent out by PREF (default: 8 writes)
 //   SH4_ON_EXCEPTION(S, code)                   called as a general exception is taken (for debuggers and tests)
 //   SH4_FLAT                                    the bus sees every address as the program gives it: no
@@ -24,7 +26,8 @@
 //                                               (for the instruction tests, which model memory that way)
 // Without SH4_FLAT, the bus gets the 29-bit physical address of areas 0 to 7.
 //
-// The machine runs it with sh4Reset() and sh4Step(), and raises interrupts with sh4Interrupt().
+// The machine runs it with sh4Reset() and sh4Step(), puts its interrupt level on the IRL pins with
+// sh4SetIrl(), and says how far the CPU may run before coming back with sh4StopBy() (sh4mod.inc).
 
 #include <float.h>
 #include <string.h>
@@ -149,6 +152,8 @@ static inline uint32_t* sh4Pair(struct SH4* S, unsigned n) {
 	return n & 1 ? &S->regs.xf[n & 14] : &S->regs.fr[n & 14];
 }
 
+#include "sh4mod.inc"
+
 // ---- Resets and exceptions
 
 // A reset's registers (table 2.4 and 5.6.1): privileged mode, bank 1, exceptions blocked, all interrupts
@@ -163,6 +168,7 @@ static void sh4ResetTo(struct SH4* S, uint32_t code) {
 	S->mmucr = 0;
 	S->ccr = 0;
 	S->sleeping = false;
+	sh4ModulesReset(S, code == SH4_EXC_POWER_ON);
 }
 
 // The power-on reset. The registers the manual leaves undefined start at 0.
@@ -238,8 +244,8 @@ static inline bool sh4DataOk(struct SH4* S, uint32_t a, unsigned size, bool writ
 	return true;
 }
 
-// P4 (H'E0000000 up): the store queues, and the control registers. Of these, the cache and TLB
-// controller's are here and the rest go to the machine. The cache and TLB arrays read as 0.
+// P4 (H'E0000000 up): the store queues, and the control registers: the cache and TLB controller's here,
+// the other modules' in sh4mod.inc, and any other to the machine. The cache and TLB arrays read as 0.
 static uint32_t sh4P4Read(struct SH4* S, uint32_t a, unsigned size) {
 	if (a < 0xFF000000) {
 		return 0;
@@ -258,7 +264,9 @@ static uint32_t sh4P4Read(struct SH4* S, uint32_t a, unsigned size) {
 	case 0xFF000038: return S->qacr[0];
 	case 0xFF00003C: return S->qacr[1];
 	}
-	return SH4_IO_READ(S, a, size);
+	bool known;
+	uint32_t v = sh4ModuleRead(S, a, size, &known);
+	return known ? v : SH4_IO_READ(S, a, size);
 }
 
 static void sh4P4Write(struct SH4* S, uint32_t a, unsigned size, uint32_t v) {
@@ -283,7 +291,9 @@ static void sh4P4Write(struct SH4* S, uint32_t a, unsigned size, uint32_t v) {
 	case 0xFF000038: S->qacr[0] = v & 0x1C; return;
 	case 0xFF00003C: S->qacr[1] = v & 0x1C; return;
 	}
-	SH4_IO_WRITE(S, a, size, v);
+	if (!sh4ModuleWrite(S, a, size, v)) {
+		SH4_IO_WRITE(S, a, size, v);
+	}
 }
 
 // Areas 0-7 by their 29-bit physical address. The MMU (MMUCR.AT) isn't translated yet: addresses go
@@ -1629,10 +1639,18 @@ static bool sh4Execute(struct SH4* S, uint32_t pc, uint32_t op, bool slot) {
 #undef LOAD
 #undef STORE
 
-// One instruction (with a delayed branch's slot). A sleeping CPU does nothing; an interrupt wakes it.
+// One instruction (with a delayed branch's slot), after the modules' events that are due and the
+// interrupt the INTC asks for if SR lets it in. A sleeping CPU does nothing but wait for an interrupt:
+// it goes on to the next event, or a clock at a time when there is none.
 static void sh4Step(struct SH4* S) {
+	if (S->cycles >= S->nextEvent) {
+		sh4ModuleEvents(S);
+	}
+	if (S->interruptLevel) {
+		sh4Interrupt(S, S->interruptCode, S->interruptLevel);
+	}
 	if (S->sleeping) {
-		S->cycles += 1;
+		S->cycles = S->nextEvent != SH4_NEVER && S->nextEvent > S->cycles ? S->nextEvent : S->cycles + 1;
 		return;
 	}
 	uint32_t pc = S->regs.pc;

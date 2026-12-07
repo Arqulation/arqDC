@@ -451,6 +451,106 @@ static void testP4(void) {
 	CHECK("no exception", exceptions, 0);
 }
 
+// ---- The on-chip modules (the hardware manual's sections, appendix A for the reset values)
+
+static void testModules(void) {
+	// power-on values
+	fresh();
+	CHECK("FRQCR's power-on value", sh4Rd16(&cpu, 0xFFC00000), 0x0E0A);
+	CHECK("BCR2's power-on value", sh4Rd16(&cpu, 0xFF800004), 0x3FFC);
+	CHECK("WCR1's power-on value", sh4Rd32(&cpu, 0xFF800008), 0x77777777);
+	CHECK("TCOR0's power-on value", sh4Rd32(&cpu, 0xFFD80008), 0xFFFFFFFF);
+	CHECK("SCFSR2's power-on value", sh4Rd16(&cpu, 0xFFE80010), 0x0060);
+	CHECK("RCR2's power-on value", sh4Rd8(&cpu, 0xFFC8003C), 0x09);
+	CHECK("the bus at half the CPU's clock", cpu.busClocks, 2);
+	CHECK("the peripherals at a quarter", cpu.peripheralClocks, 4);
+
+	// the refresh timer (13.2.11-13.2.15): RTCOR 10 and CKIO / 4, so a match every 80 CPU clocks
+	fresh();
+	sh4Wr16(&cpu, 0xFF800024, 0xA50A);  // RTCOR
+	sh4Wr16(&cpu, 0xFF800028, 0xA400);  // RFCR
+	sh4Wr16(&cpu, 0xFF80001C, 0xA508);  // RTCSR: CKIO / 4
+	cpu.cycles += 830;
+	CHECK("RFCR counts matches", sh4Rd16(&cpu, 0xFF800028), 10);
+	CHECK("RTCNT counts on", sh4Rd16(&cpu, 0xFF800020), 3);
+	CHECK("CMF", sh4Rd16(&cpu, 0xFF80001C) & SH4_RTCSR_CMF, SH4_RTCSR_CMF);
+	sh4Wr16(&cpu, 0xFF800024, 0x0005);  // no key
+	sh4Wr8(&cpu, 0xFF800024, 0x05);     // not a word
+	CHECK("RTCOR wants its key, in a word", sh4Rd16(&cpu, 0xFF800024), 10);
+	sh4Wr16(&cpu, 0xFF80001C, 0xA508);  // CMF written 0
+	CHECK("CMF cleared by a 0", sh4Rd16(&cpu, 0xFF80001C) & SH4_RTCSR_CMF, 0);
+	// past 512 with LMTS: cleared, and OVF
+	sh4Wr16(&cpu, 0xFF80001C, 0xA509);
+	sh4Wr16(&cpu, 0xFF800020, 0xA500);
+	sh4Wr16(&cpu, 0xFF800028, 0xA400 | 510);
+	cpu.cycles += 160;
+	CHECK("RFCR cleared past 512", sh4Rd16(&cpu, 0xFF800028), 0);
+	CHECK("OVF", sh4Rd16(&cpu, 0xFF80001C) & SH4_RTCSR_OVF, SH4_RTCSR_OVF);
+
+	// TMU0 (12): Pφ / 4 is 16 CPU clocks a count; TCNT counts down from 99 and takes TCOR past 0
+	fresh();
+	wr(0x8C000600, 0x0009, 2);  // a NOP at the interrupt vector
+	sh4Wr32(&cpu, 0xFFD80008, 99);              // TCOR0
+	sh4Wr32(&cpu, 0xFFD8000C, 99);              // TCNT0
+	sh4Wr16(&cpu, 0xFFD80010, SH4_TCR_UNIE);    // TCR0
+	sh4Wr16(&cpu, 0xFFD00004, 0x5000);          // IPRA: TMU0 at level 5
+	sh4Wr8(&cpu, 0xFFD80004, 1);                // TSTR: start
+	cpu.cycles += 16 * 50;
+	CHECK("TCNT0 counts down", sh4Rd32(&cpu, 0xFFD8000C), 49);
+	CHECK("no underflow yet", sh4Rd16(&cpu, 0xFFD80010) & SH4_TCR_UNF, 0);
+	cpu.regs.sr = (cpu.regs.sr & ~SH4_SR_IMASK) | (5 << 4);
+	cpu.cycles += 16 * 50;
+	one(0x0009);
+	CHECK("TCNT0 reloaded from TCOR0", sh4Rd32(&cpu, 0xFFD8000C), 99);
+	CHECK("UNF", sh4Rd16(&cpu, 0xFFD80010) & SH4_TCR_UNF, SH4_TCR_UNF);
+	CHECK("level 5 under IMASK 5: not taken", cpu.regs.pc, CODE + 2);
+	cpu.regs.sr &= ~SH4_SR_IMASK;
+	one(0x0009);
+	CHECK("TUNI0 taken", cpu.intevt, 0x400);
+	CHECK("TUNI0's SPC", cpu.regs.spc, CODE);
+	sh4Wr16(&cpu, 0xFFD80010, SH4_TCR_UNIE);  // UNF written 0
+	CHECK("UNF cleared", sh4Rd16(&cpu, 0xFFD80010) & SH4_TCR_UNF, 0);
+	CHECK("no request left", cpu.interruptLevel, 0);
+	// the same level: TMU0 before TMU1 (table 19.5), and IRL before both
+	fresh();
+	cpu.tmu[0].tcr = cpu.tmu[1].tcr = SH4_TCR_UNIE | SH4_TCR_UNF;
+	sh4Wr16(&cpu, 0xFFD00004, 0x5500);
+	CHECK("TMU0 first", cpu.interruptCode, 0x400);
+	sh4SetIrl(&cpu, 5);
+	CHECK("IRL level 5 first", cpu.interruptCode, 0x340);
+	sh4SetIrl(&cpu, 9);
+	CHECK("IRL level 9", cpu.interruptCode, 0x2C0);
+	// a sleeping CPU skips to the underflow that wakes it
+	fresh();
+	wr(0x8C000600, 0x0009, 2);
+	sh4Wr32(&cpu, 0xFFD8000C, 999);
+	sh4Wr16(&cpu, 0xFFD80010, SH4_TCR_UNIE | 2);  // Pφ / 64: 256 CPU clocks a count
+	sh4Wr16(&cpu, 0xFFD00004, 0x1000);
+	sh4Wr8(&cpu, 0xFFD80004, 1);
+	uint64_t start = cpu.cycles;
+	one(0x001B);  // SLEEP
+	for (int i = 0; i < 4 && cpu.sleeping; ++i) {
+		sh4Step(&cpu);
+	}
+	CHECK("woken by TUNI0", cpu.intevt, 0x400);
+	CHECK("at the underflow", cpu.cycles - start >= 1000 * 256 && cpu.cycles - start < 1000 * 256 + 8, 1);
+
+	// FRQCR H'0E13: the bus at a third of the CPU's clock, the peripherals at a sixth (table 10.4)
+	fresh();
+	sh4Wr16(&cpu, 0xFFC00000, 0x0E13);
+	CHECK("bus clock from FRQCR", cpu.busClocks, 3);
+	CHECK("peripheral clock from FRQCR", cpu.peripheralClocks, 6);
+	sh4Wr16(&cpu, 0xFFC00000, 0x0E0A);
+	CHECK("FRQCR H'0E0A: the bus at a half", cpu.busClocks, 2);
+	CHECK("FRQCR H'0E0A: the peripherals at a quarter", cpu.peripheralClocks, 4);
+
+	// port A (18.2.2): an output pin reads what was written, an input the pin (high here)
+	fresh();
+	sh4Wr32(&cpu, 0xFF80002C, 0x00000005);  // pins 0 and 1 outputs
+	sh4Wr16(&cpu, 0xFF800030, 0x0002);
+	CHECK("PDTRA", sh4Rd16(&cpu, 0xFF800030), 0xFFFE);
+}
+
 // ---- The FPU (6)
 
 static void fpscr(uint32_t v) {
@@ -839,6 +939,7 @@ int main(void) {
 	testExceptions();
 	testRteSleep();
 	testP4();
+	testModules();
 	testRounding();
 	testFpuExceptions();
 	testConversions();

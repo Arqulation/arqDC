@@ -92,9 +92,30 @@ int main(int argc, char** argv) {
 			(unsigned) r->r[i + 2], i + 3, (unsigned) r->r[i + 3]);
 	}
 	printf("  last exception EXPEVT %03X, interrupt INTEVT %03X\n", (unsigned) dc->cpu.expevt, (unsigned) dc->cpu.intevt);
-	printf("%u accesses nothing answers yet; the first %u places:\n", (unsigned) dc->unmappedCount, (unsigned) dc->unmappedKept);
-	for (uint32_t i = 0; i < dc->unmappedKept; ++i) {
-		const struct DCUnmapped* u = &dc->unmapped[i];
+	if (dc->serialLength) {
+		printf("serial port (the last %u bytes):\n%.*s\n", (unsigned) dc->serialLength, (int) dc->serialLength, dc->serial);
+	}
+	// the busiest first, then by address
+	static struct DCUnmapped sorted[DC_UNMAPPED_KEPT];
+	uint32_t kept = 0;
+	for (uint32_t i = 0; i < DC_UNMAPPED_KEPT; ++i) {
+		if (dc->unmapped[i].count) {
+			sorted[kept++] = dc->unmapped[i];
+		}
+	}
+	for (uint32_t i = 1; i < kept; ++i) {
+		struct DCUnmapped u = sorted[i];
+		uint32_t j = i;
+		for (; j > 0 && (sorted[j - 1].count < u.count || (sorted[j - 1].count == u.count && sorted[j - 1].address > u.address)); --j) {
+			sorted[j] = sorted[j - 1];
+		}
+		sorted[j] = u;
+	}
+	uint32_t shown = kept < 40 ? kept : 40;
+	printf("%u accesses nothing answers yet, at %u%s places; the busiest %u:\n", (unsigned) dc->unmappedCount, (unsigned) kept,
+		kept * 4 >= DC_UNMAPPED_KEPT * 3 ? " or more" : "", (unsigned) shown);
+	for (uint32_t i = 0; i < shown; ++i) {
+		const struct DCUnmapped* u = &sorted[i];
 		printf("  %-5s %u bytes at %08X  x%u\n", u->write ? "write" : "read", (unsigned) u->size, (unsigned) u->address, (unsigned) u->count);
 	}
 	dcDestroy(dc);

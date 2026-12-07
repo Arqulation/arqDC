@@ -49,10 +49,12 @@ inexact.
 The BIOS's first wait is on this unit (dcrun stops there).
 
 - RFCR (H'FF800028), the refresh count, is a constant 17 in Flycast and read-only. The BIOS waits for it
-  to count past a value; the hardware manual has it counting refreshes, which arqDC will do (a count per
-  RTCOR compare match).
-- PDTRA (H'FF800030), port A's data: bits 8-9 are the video cable (Flycast's setting), and bits 0-3
-  answer a handshake on PCTRA's lowest bits with values Flycast took from another emulator, without
-  explanation. To work out from the BIOS's code before writing. On NAOMI the port reads the board's ID.
+  to count past 16; arqDC counts refreshes as the hardware manual says (one per RTCOR compare match, the
+  refresh timer counting on CKIO).
+- PDTRA (H'FF800030), port A's data: bits 8-9 are the video cable (Flycast's setting: 0 VGA, 2 RGB, 3
+  composite; arqDC's is composite for now), and bits 0-3 answer a handshake on PCTRA's lowest bits with
+  values Flycast took from another emulator, without explanation. arqDC's reading of the BIOS's code is
+  simpler: the BIOS drives pins 0 and 1 in turn and expects the other to follow, so the board joins them
+  (`docs/OPEN.md` 10). On NAOMI the port reads the board's ID.
 - The other registers are plain storage with the manual's reset values and writable bits (BCR1 writable
   bits H'033EFFFD, BCR2 H'3FFD, WCR1 H'77777777, WCR2 H'FFFEEFFF).

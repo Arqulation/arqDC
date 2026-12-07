@@ -8,10 +8,13 @@ It is at the start. What there is:
 
 - **The SH-4** (the SH7091): an interpreter of every instruction, written from Renesas's manuals, with
   the exceptions, the register banks, the FPU in single and double precision (rounded the same way on
-  every host), FIPR, FTRV, FSCA and FSRRA by the chip's own method (bit for bit), the store queues and
-  the cache and TLB controller's registers. The MMU's translation and the caches as caches are not in yet.
+  every host), FIPR, FTRV, FSCA and FSRRA by the chip's own method (bit for bit), the store queues, the
+  cache and TLB controller's registers, and the on-chip modules the BIOS uses first: the bus state
+  controller with its refresh timer and port A, the clocks, the interrupt controller and the timer unit.
+  The MMU's translation, the caches as caches and DMA transfers are not in yet.
 - **A machine around it**: the boot ROM, the flash and the main RAM. Holly, the PowerVR2, the AICA, the
-  GD-ROM and Maple are not in yet, so the BIOS starts and stops where it first waits for one of them.
+  GD-ROM and Maple are not in yet: the BIOS sets up the SH-4 and gets as far as loading the AICA's
+  program into sound RAM.
 - **The libretro core**, which loads and runs that machine (a black picture, no sound, no discs yet), and
   **dcrun**, which runs it headless and says where the CPU got to.
 
