@@ -417,6 +417,27 @@ static void testTiming(struct GDROM* G) {
 	CHECK("a third of the stroke: 250 ms", gdromSeekTime(45150, 45150 + 183050), HZ / 4);
 }
 
+// The parts of a CD-ROM XA's sectors a read takes: Form 1's 2048 bytes by a Form 1 read, by "any" and
+// by a Mode 1 read (docs/OPEN.md 13); a Form 2 sector by a Form 2 read, not by a Mode 1 one
+static void testXaSectors(void) {
+	static uint8_t raw[2352], out[2352];
+	memset(raw + 1, 0xFF, 10);
+	raw[15] = 2;
+	for (unsigned i = 0; i < 2048; ++i) {
+		raw[24 + i] = userByte(11976, i);
+	}
+	CHECK("Form 1 read as Form 1: its data", gdromSectorPart(0x28, false, raw, out), 2048);
+	CHECK("from after the subheader", out[0], userByte(11976, 0));
+	CHECK("read as any type", gdromSectorPart(0x20, false, raw, out), 2048);
+	CHECK("read as Mode 1", gdromSectorPart(0x24, false, raw, out), 2048);
+	CHECK("its data from after the subheader", out[2047], userByte(11976, 2047));
+	CHECK("as Form 2: not that type", gdromSectorPart(0x2A, false, raw, out), (uint64_t) -1);
+	CHECK("as Mode 2: subheader and all", gdromSectorPart(0x26, false, raw, out), 2336);
+	raw[18] = raw[22] = 0x20;
+	CHECK("Form 2 read as Form 2", gdromSectorPart(0x2A, false, raw, out), 2324);
+	CHECK("as Mode 1: not that type", gdromSectorPart(0x24, false, raw, out), (uint64_t) -1);
+}
+
 int main(void) {
 	struct GDROM* G = calloc(1, sizeof(*G));
 	if (!G) {
@@ -433,6 +454,7 @@ int main(void) {
 	testPlay(G);
 	testLid(G);
 	testTiming(G);
+	testXaSectors();
 	printf("gdromtest: %d checks, %d failed\n", checks, failures);
 	free(G);
 	return failures != 0;

@@ -28,7 +28,8 @@ static const uint16_t layoutSize[] = { 2352, 2048, 2336, 2048, 2324 };
 struct ImageTrack {
 	uint32_t fad, frames;
 	uint8_t layout;
-	uint16_t size;          // a frame's bytes in the file (a .chd's are CHD_FRAME apart)
+	uint16_t size;          // a frame's bytes as the layout keeps them
+	uint16_t stride;        // and how far apart they are in a file (a .chd's are CHD_FRAME apart)
 	bool swapped;           // audio samples most significant byte first (a .chd's)
 	struct InPlaceFile* file;
 	int64_t offset;         // bytes into the file, or frames into the .chd, of the track's first frame
@@ -108,6 +109,13 @@ static void makeHeader(uint8_t* sector, uint32_t fad, uint8_t mode) {
 	sector[13] = bcd(fad / 75 % 60);
 	sector[14] = bcd(fad % 75);
 	sector[15] = mode;
+}
+
+// A half-made image's files, when it can't be opened; a .zip it reads from is its caller's to close
+static struct GdImage* dropImage(struct GdImage* g) {
+	g->zip = NULL;
+	gdImageClose(g);
+	return NULL;
 }
 
 // ---- .chd
@@ -223,8 +231,7 @@ static struct GdImage* openGdiText(char* text, const char* folder, struct InPlac
 		if (sscanf(line, " %d %ld %d %d %n", &track, &lba, &type, &size, &used) < 4 || track < 1 || track > 99 || lba < 0 ||
 		    (size != 2352 && size != 2048 && size != 2336)) {
 			snprintf(error, errorSize, "The GDI's track lines can't be read");
-			gdImageClose(g);
-			return NULL;
+			return dropImage(g);
 		}
 		char name[1024];
 		const char* p = line + used;
@@ -248,13 +255,12 @@ static struct GdImage* openGdiText(char* text, const char* folder, struct InPlac
 		}
 		if (!file) {
 			snprintf(error, errorSize, "The GDI's track %d file is missing: %s", track, name);
-			gdImageClose(g);
-			return NULL;
+			return dropImage(g);
 		}
 		struct ImageTrack* t = &g->tracks[g->count++];
 		t->fad = (uint32_t) lba + GDROM_FAD_START;
 		t->layout = size == 2352 ? LAYOUT_RAW : size == 2048 ? LAYOUT_MODE1 : LAYOUT_MODE2;
-		t->size = (uint16_t) size;
+		t->size = t->stride = (uint16_t) size;
 		t->frames = (uint32_t) (inPlaceFileSize(file) / size);
 		t->file = file;
 		struct GDROMTrack* q = &g->toc.track[track];
@@ -266,8 +272,7 @@ static struct GdImage* openGdiText(char* text, const char* folder, struct InPlac
 	}
 	if (!g->count) {
 		snprintf(error, errorSize, "The GDI lists no tracks");
-		gdImageClose(g);
-		return NULL;
+		return dropImage(g);
 	}
 	g->toc.format = gd ? GDROM_FORMAT_GDROM : GDROM_FORMAT_CDROM;
 	finishToc(&g->toc, lengths, false);
@@ -308,26 +313,190 @@ static struct GdImage* openGdi(const char* path, char* error, size_t errorSize) 
 	return g;
 }
 
-// A .zip with a .gdi in it, read where it is; NULL with error empty when it has none.
-static struct GdImage* openZippedGdi(const char* path, char* error, size_t errorSize) {
+// ---- .cdi
+
+// DiscJuggler's .cdi, which has no manual (docs/OPEN.md 20 says what it's read from): the disc's
+// sectors from its first (FAD 0, the first track's pregap), each track's as it keeps them, pregaps and
+// all, end to end from the file's start; then a description of its sessions and tracks. The file's last
+// 8 bytes are the version and where the description starts: from the file's start (versions 2 and 3),
+// or back from its end (3.5).
+enum { CDI_V2 = 0x80000004, CDI_V3 = 0x80000005, CDI_V35 = 0x80000006 };
+
+static uint16_t le16(const uint8_t* p) {
+	return (uint16_t) (p[0] | p[1] << 8);
+}
+
+static uint32_t le32(const uint8_t* p) {
+	return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t) p[3] << 24;
+}
+
+// Each track's description starts with these 12 bytes
+static bool cdiMark(const uint8_t* h, size_t n, size_t at) {
+	static const uint8_t mark[12] = { 0xFF, 0xFF, 0, 0, 1, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF };
+	return at + sizeof(mark) <= n && !memcmp(h + at, mark, sizeof(mark));
+}
+
+// The description's tracks (h, n bytes) into g, their sectors in file up to dataEnd; NULL, or what is
+// wrong. The number of sessions, then each session's: its number of tracks (none after the last), 12
+// bytes, and its tracks' descriptions.
+static const char* cdiTracks(struct GdImage* g, struct InPlaceFile* file, const uint8_t* h, size_t n, bool v35, int64_t dataEnd,
+                             uint32_t* lengths, bool* xa) {
+	static const uint16_t strides[] = { 2048, 2336, 2352, 2368, 2448 };  // by the read mode
+	const char* unreadable = "A CDI track's description can't be read";
+	int64_t offset = 0;
+	size_t pos = 2;
+	for (unsigned session = 1; session <= GDROM_SESSIONS; ++session) {
+		// version 3.5's may have a byte before (docs/OPEN.md 20)
+		unsigned tracks = 0;
+		if (cdiMark(h, n, pos + 14)) {
+			tracks = le16(h + pos);
+		} else if (cdiMark(h, n, pos + 15)) {
+			tracks = le16(h + ++pos);
+		}
+		if (!tracks) {
+			break;
+		}
+		pos += 14;
+		for (unsigned i = 0; i < tracks; ++i) {
+			if (!cdiMark(h, n, pos)) {
+				return unreadable;
+			}
+			if (g->count == 99) {
+				return "The CDI has more than 99 tracks";
+			}
+			// The mark, 4 bytes, the length of the name of the file the image was made as and the name,
+			// 19 bytes and the disc's capacity (8 more in version 3.5); the number of indices and each one's
+			// length, the first INDEX 00's (the pregap); the number of CD-Text blocks.
+			size_t p = pos + 0x28 + h[pos + 0x10] + (v35 ? 8 : 0);
+			unsigned indices = p + 2 <= n ? le16(h + p) : 0;
+			p += 2;
+			if (!indices || p + 4u * indices + 4 > n) {
+				return unreadable;
+			}
+			uint32_t pregap = indices > 1 ? le32(h + p) : 0;
+			p += 4u * indices;
+			if (le32(h + p)) {
+				return "A CDI with CD-Text can't be read yet";
+			}
+			p += 4;
+			// Then: 2 bytes, the track's mode (0 audio, 1 Mode 1, 2 Mode 2), 7 bytes, its session and
+			// number on the disc (from 0), the frame address of its first sector in the file and their
+			// count, 16 bytes, the read mode (how a sector is kept), the control (Q's, 4 for data), a
+			// byte, the count again, 4 bytes, the ISRC and whether it has one; then the rest, which
+			// arqDC doesn't use.
+			if (p + 0x4B > n) {
+				return unreadable;
+			}
+			unsigned mode = h[p + 2];
+			uint32_t start = le32(h + p + 0x12), frames = le32(h + p + 0x16), readMode = le32(h + p + 0x2A), control = le32(h + p + 0x2E);
+			if (mode > 2 || readMode > 4 || le32(h + p + 0x33) != frames || !frames || pregap >= frames ||
+			    start + pregap < GDROM_FAD_START || start > 1000000 || frames > 1000000) {
+				return unreadable;
+			}
+			uint8_t layout = readMode >= 2 ? LAYOUT_RAW
+			                 : readMode == 1 ? (mode == 2 ? LAYOUT_MODE2 : 0xFF)
+			                 : mode == 1 ? LAYOUT_MODE1
+			                 : mode == 2 ? LAYOUT_FORM1
+			                             : 0xFF;
+			if (layout == 0xFF) {
+				return "A CDI track's sectors are kept in a way arqDC can't read";
+			}
+			struct ImageTrack* t = &g->tracks[g->count++];
+			t->fad = start;
+			t->frames = frames;
+			t->layout = layout;
+			t->size = layoutSize[layout];
+			t->stride = strides[readMode];
+			t->file = file;
+			t->offset = offset;
+			offset += (int64_t) frames * t->stride;
+			if (offset > dataEnd) {
+				return "The CDI's tracks run past its sectors";
+			}
+			struct GDROMTrack* q = &g->toc.track[g->count];
+			q->fad = start + pregap;
+			q->control = (uint8_t) (control & 0x0F);
+			q->session = (uint8_t) session;
+			lengths[g->count] = frames - pregap;
+			*xa |= mode == 2;
+			pos = p + (v35 ? 0xAE : 0x57);
+		}
+	}
+	return g->count ? NULL : "The CDI has no tracks";
+}
+
+// A .cdi in file (its own, or a member of zip, which stays the caller's to close if it can't be read)
+static struct GdImage* openCdiFile(struct InPlaceFile* file, struct InPlace* zip, const char* path, char* error, size_t errorSize) {
+	struct GdImage* g = calloc(1, sizeof(*g));
+	g->zip = zip;
+	if (!zip) {
+		g->files[g->fileCount++] = file;
+	}
+	int64_t size = inPlaceFileSize(file);
+	uint8_t tail[8];
+	uint32_t version = 0, where = 0;
+	if (size > 8 && inPlaceFileRead(file, size - 8, tail, 8)) {
+		version = le32(tail);
+		where = le32(tail + 4);
+	}
+	int64_t at = version == CDI_V35 ? size - where : where;
+	if ((version != CDI_V2 && version != CDI_V3 && version != CDI_V35) || at <= 0 || at >= size - 8 || size - at > (1 << 20)) {
+		fail(error, errorSize, "Not a CDI that can be read", path);
+		return dropImage(g);
+	}
+	size_t n = (size_t) (size - at);
+	uint8_t* h = malloc(n);
+	uint32_t lengths[100] = { 0 };
+	bool xa = false;
+	const char* why = inPlaceFileRead(file, at, h, n) ? cdiTracks(g, file, h, n, version == CDI_V35, at, lengths, &xa) : "The CDI can't be read";
+	free(h);
+	if (why) {
+		fail(error, errorSize, why, path);
+		return dropImage(g);
+	}
+	g->toc.format = GDROM_FORMAT_CDROM;
+	finishToc(&g->toc, lengths, xa);
+	return g;
+}
+
+static struct GdImage* openCdi(const char* path, char* error, size_t errorSize) {
+	struct InPlaceFile* file = inPlaceFileOpen(path);
+	if (!file) {
+		fail(error, errorSize, "The CDI can't be read", path);
+		return NULL;
+	}
+	return openCdiFile(file, NULL, path, error, errorSize);
+}
+
+// A .zip with a .gdi or a .cdi in it, read where it is; NULL with error empty when it has neither.
+static struct GdImage* openZipped(const char* path, char* error, size_t errorSize) {
 	error[0] = 0;
 	struct InPlace* zip = inPlaceOpen(path);
 	if (!zip) {
 		return NULL;
 	}
 	for (int i = 0; i < inPlaceCount(zip); ++i) {
+		struct GdImage* g = NULL;
 		if (hasExtension(inPlaceName(zip, i), ".gdi")) {
 			char* text = inPlaceText(zip, i);
-			struct GdImage* g = text ? openGdiText(text, "", zip, error, errorSize) : NULL;
+			g = text ? openGdiText(text, "", zip, error, errorSize) : NULL;
 			free(text);
-			if (!g && !error[0]) {
-				fail(error, errorSize, "The GDI in the zip can't be read", path);
+		} else if (hasExtension(inPlaceName(zip, i), ".cdi")) {
+			struct InPlaceFile* file = inPlaceMember(zip, i);
+			g = file ? openCdiFile(file, zip, path, error, errorSize) : NULL;
+			if (g) {
+				inPlaceIndex(zip);
 			}
-			if (!g) {
-				inPlaceClose(zip);
-			}
-			return g;
+		} else {
+			continue;
 		}
+		if (!g && !error[0]) {
+			fail(error, errorSize, "The disc image in the zip can't be read", path);
+		}
+		if (!g) {
+			inPlaceClose(zip);
+		}
+		return g;
 	}
 	inPlaceClose(zip);
 	return NULL;
@@ -446,11 +615,10 @@ struct GdImage* gdImageOpen(const char* path, char* error, size_t errorSize) {
 		return openGdi(path, error, errorSize);
 	}
 	if (hasExtension(path, ".cdi")) {
-		fail(error, errorSize, "CDI images aren't read yet", path);
-		return NULL;
+		return openCdi(path, error, errorSize);
 	}
 	if (hasExtension(path, ".zip")) {
-		struct GdImage* g = openZippedGdi(path, error, errorSize);
+		struct GdImage* g = openZipped(path, error, errorSize);
 		if (g || error[0]) {
 			return g;
 		}
@@ -507,7 +675,7 @@ bool gdImageRead(struct GdImage* g, uint32_t fad, uint8_t* sector) {
 	uint32_t frame = fad - t->fad;
 	static const uint8_t start[] = { 0, 16, 16, 24, 24 };
 	uint8_t* data = sector + start[t->layout];
-	bool ok = t->file ? inPlaceFileRead(t->file, t->offset + (int64_t) frame * t->size, data, t->size) : readChd(g, t->offset + frame, data, t->size);
+	bool ok = t->file ? inPlaceFileRead(t->file, t->offset + (int64_t) frame * t->stride, data, t->size) : readChd(g, t->offset + frame, data, t->size);
 	if (!ok) {
 		memset(sector, 0, 2352);
 		return false;

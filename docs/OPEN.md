@@ -127,6 +127,10 @@ manual, with Flycast and MAME as places to look; what they don't settle is liste
      after the header, Form 1's and Form 2's the 2048 or 2324 after the subheader, and "any" a Mode 2
      sector's Form 1 or Form 2 data. An audio sector is always its 2352 bytes and only "any" or CD-DA
      reads it. A sector of another type ends the read with "illegal mode for this track" (H'5, H'64).
+     A Mode 1 read takes a Mode 2 Form 1 sector's 2048 bytes too: the SPI's table says only that a
+     sector that isn't of "2048 byte (Yellow Book)" is an error, and the BIOS reads a CD-ROM XA's
+     IP.BIN as Form 1 for its first 7 sectors and as Mode 1 for the other 9, which would end the boot
+     of every such CD otherwise.
      CD_READ2's pre-read address isn't used.
    - *GET_SCD*'s raw subchannel (format 0) has P set in the pause before a track and Q's 96 bits (BCD
      times, its CRC) in each byte's bit 6; R-W are 0. There is no catalogue number and no ISRC. Play's
@@ -250,9 +254,30 @@ manual, with Flycast and MAME as places to look; what they don't settle is liste
      whose PGTYPE starts with V is in the file, the track's INDEX 01 after it; any other is silence the
      file hasn't. Audio is most significant byte first and swapped; MODE1 and MODE2 tracks keep the user
      data at the frame's start. CD metadata (CHT2, CHTR) is read the same way, in one session.
+   - *.cdi* (DiscJuggler's; in a .zip too) has no manual. arqDC reads it from nocash's notes ("CDROM
+     Disk Images CDI (DiscJuggler)", problemkaputt.de), which describe version 3.5, and from a version 2
+     image here (a two-session boot disc), which differs from them:
+     - The file's last 8 bytes are the version (H'80000004 for 2, H'80000005 for 3, H'80000006 for 3.5)
+       and where the description starts: from the file's start in versions 2 and 3, back from its end
+       in 3.5 (nocash's footer size).
+     - The sectors come first, from FAD 0, every track's pregap included, end to end. A track keeps
+       them as its read mode says: 2048 bytes (Mode 1's data, or Form 1's in a Mode 2 track), 2336
+       (Mode 2's), 2352, or 2352 with 16 or 96 bytes of subchannel after, which arqDC skips.
+     - The description: the number of sessions (the version 2 image counts the empty block that ends
+       them too), then each session's number of tracks and 12 bytes, then its tracks'. A track's starts
+       with FF FF 00 00 01 00 00 00 FF FF FF FF; then come the name of the file it was made as, the
+       disc's capacity, the indices' lengths (the first the pregap's), CD-Text, and then its mode,
+       session, number, first sector, sector count, read mode and control.
+     - Version 2 has 8 bytes fewer than nocash's 3.5 before the indices, and 87 fewer after the ISRC.
+       Its start address is the frame address of the track's first sector in the file, the pregap's:
+       read so, the image's ISO 9660 directory is where its volume descriptor says.
+     - Version 3 is read as 2, and 3.5 as nocash gives it, with a byte before a session's number of
+       tracks when the marks fall so. Neither has been tried. A CDI with CD-Text isn't read.
+     - The version 2 image's audio track reads smoother most significant byte first. arqDC takes audio
+       as kept, least significant byte first as a .gdi's, until an image whose audio is known settles it.
    - *Other CDs* (.cue, .iso, .ccd, .mds, .ecm, and in .zip or .7z) go through Arqulators' disc library,
-     as one session. *.cdi* (DiscJuggler) isn't read yet. *.m3u*, or a folder named .m3u holding one of
-     that name, lists discs: the first goes in, and the frontend's disk control changes them.
+     as one session. *.m3u*, or a folder named .m3u holding one of that name, lists discs: the first goes
+     in, and the frontend's disk control changes them.
    The Dreamcast sets here are all CHGD CHDs; gdinfo shows a TOC and sectors as arqDC reads them.
 21. **The drive's timing.** The SPI gives speeds and an access time, not a model: a packet takes 0.1 ms
    to its reply or to its work starting. The disc turns at a constant 2000 rpm: 4x at a CD's start
@@ -283,6 +308,6 @@ manual, with Flycast and MAME as places to look; what they don't settle is liste
   once).
 - The flash's write commands: the BIOS's settings aren't kept, so it asks for the date at every boot
   (the flash it was tried with holds settings; it doesn't read the clock before asking).
-- Discs: .cdi images, CD-DA's sound, and the drive's answer to H'71.
+- Discs: CD-DA's sound, a .cdi with CD-Text, and the drive's answer to H'71.
 - Maple's other devices (the memory card, the vibration pack, the keyboard, the mouse, the light gun's
   latch): only the standard controller answers.

@@ -122,12 +122,15 @@ The GD-ROM drive against Sega's SPI specification, with a made-up GD-ROM: the AT
 signature, nIEN, SET FEATURES, IDENTIFY, an aborted command), the packet flow (DRQ for the packet, busy,
 the data a block at a time with its interrupt, the final status), REQ_STAT, REQ_MODE and SET_MODE,
 REQ_ERROR's sense, GET_TOC of both areas and REQ_SES, CD_READ by PIO and by DMA with the data selects
-and the wrong-type and bad-address errors, CD_PLAY with GET_SCD's subchannel Q and play's end, CD_SEEK,
+and the wrong-type and bad-address errors, the parts of a CD-ROM XA's Form 1 and Form 2 sectors each
+read type takes, CD_PLAY with GET_SCD's subchannel Q and play's end, CD_SEEK,
 and the timing `docs/OPEN.md` 21 chooses. It needs nothing outside the repository.
 
 ## gdimagetest
 
 The disc image reader: it writes a GD-ROM as a `.gdi` (a track of whole sectors, an audio track whose
-file name has a space, a high-density track of 2048-byte sectors) and an `.m3u` in the folder it is
-given (ctest gives `gdimagetest-disc` in the build folder), and checks the table of contents and the
-sectors, with the headers made for the 2048-byte ones.
+file name has a space, a high-density track of 2048-byte sectors), an `.m3u`, and a CD in two sessions
+as a version 2 `.cdi` (an audio track with 16 bytes of subchannel a sector, a Mode 2 track of 2336-byte
+sectors with its pregap, a Form 1 track of 2048-byte ones) in the folder it is given (ctest gives
+`gdimagetest-disc` in the build folder). It checks the tables of contents and the sectors, with the
+headers made for those that keep only the user data.

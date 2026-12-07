@@ -23,9 +23,9 @@ It is at the start. What there is:
   GD-DMA. The BIOS sets everything up, starts its sound driver on the ARM, reads the controllers, draws
   its boot logo and menus, and boots a disc: it checks it, loads its program and runs it. The flash's
   writes aren't in yet, so the BIOS asks for the date at every boot. The AICA's sound is next.
-- **Disc images** (`src/disc/`): `.gdi` (in a `.zip` too), GD-ROM and CD `.chd`, the CD images
-  Arqulators' disc library reads (`.cue`, `.iso`, `.ccd`, `.mds`, `.ecm`), and `.m3u` for several discs,
-  changed through the frontend's disk control. `.cdi` isn't read yet.
+- **Disc images** (`src/disc/`): `.gdi` and DiscJuggler's `.cdi` (in a `.zip` too), GD-ROM and CD
+  `.chd`, the CD images Arqulators' disc library reads (`.cue`, `.iso`, `.ccd`, `.mds`, `.ecm`), and
+  `.m3u` for several discs, changed through the frontend's disk control.
 - **The libretro core**, which loads and runs that machine with the disc it is given (or none) and the
   RetroPads as controllers and shows its framebuffer (no sound yet); **dcrun**, which runs it headless,
   says where the CPU got to, can save the framebuffer, press buttons and show the drive's packets; and

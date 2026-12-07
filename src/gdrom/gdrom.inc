@@ -254,7 +254,8 @@ static void gdromReceive(struct GDROM* G, uint32_t length, uint8_t after) {
 // data and "other" (all 2352 bytes), and the expected data type in bits 1-3) into out: its length, or -1
 // when the sector isn't of the type asked for. An audio sector is always all of it. A Mode 2 read (type
 // 3, or 6 for a disc that isn't XA) has the 2336 bytes after the header, the subheader at their start;
-// Form 1 and Form 2 reads have the user data after the subheader. docs/OPEN.md 13.
+// Form 1 and Form 2 reads have the user data after the subheader, and so does a Mode 1 read of a Form 1
+// sector. docs/OPEN.md 13.
 static int gdromSectorPart(uint8_t select, bool audio, const uint8_t* raw, uint8_t* out) {
 	unsigned type = (select >> 1) & 7, parts = select >> 4;
 	if (audio || (parts & 1)) {
@@ -277,11 +278,11 @@ static int gdromSectorPart(uint8_t select, bool audio, const uint8_t* raw, uint8
 			length = 2048;
 		}
 		break;
-	case 2:  // Mode 1
-		if (mode != 1) {
+	case 2:  // Mode 1, or Mode 2 Form 1's 2048 bytes (the BIOS reads a CD-ROM XA's IP.BIN so)
+		if (mode != 1 && (mode != 2 || form2)) {
 			return -1;
 		}
-		start = 16;
+		start = mode == 1 ? 16 : 24;
 		length = 2048;
 		break;
 	case 3:  // Mode 2

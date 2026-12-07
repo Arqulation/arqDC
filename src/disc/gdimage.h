@@ -6,7 +6,7 @@
 // The kinds it opens:
 //   .gdi    a GD-ROM's tracks, a file each (2352-byte sectors, or 2048 for a data track); in a .zip too
 //   .chd    MAME's compressed discs: a GD-ROM (its tracks under the CHGD tag) or a CD (CHT2, CHTR)
-//   .cdi    DiscJuggler's images of CDs, in one or more sessions
+//   .cdi    DiscJuggler's images of CDs, in one or more sessions; in a .zip too
 //   .cue, .iso, .ccd, .mds, .ecm, and these in a .zip or .7z: a CD, through Arqulators' disc library
 //   .m3u    a list of discs, or a folder named .m3u holding one of that name: its first disc, or the
 //           one asked for
