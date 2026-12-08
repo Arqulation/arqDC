@@ -11,8 +11,8 @@ It is at the start. What there is:
   every host), FIPR, FTRV, FSCA and FSRRA by the chip's own method (bit for bit), the store queues, the
   cache and TLB controller's registers, and the on-chip modules the BIOS uses first: the bus state
   controller with its refresh timer and port A, the clocks, the interrupt controller and the timer unit.
-  The operand cache's RAM is in; the MMU's translation, the caches as caches and DMA transfers are not
-  yet.
+  The operand cache's RAM and the MMU (its two TLBs, the exceptions, the memory-mapped arrays) are in;
+  the caches as caches and DMA transfers are not yet.
 - **A machine around it**: the boot ROM, the flash and the main RAM; Holly's system block (its interrupt
   controller and registers), the PowerVR2's registers with the video timing (SPG) and the video RAM; the
   ch2 DMA; the tile accelerator, building the object lists and the polygons' parameters in video RAM; and
@@ -38,6 +38,8 @@ It is at the start. What there is:
   runs it headless, says where the CPU got to, can save the framebuffer and the sound, press buttons,
   show the drive's packets, the AICA's register writes and a VMU's screen; and **gdinfo**, which shows what the drive reads from an image.
 
+- **The standalone app**: Arqulators' SDL2 app as `arq_dc` (`app.cmake` names it and its keys, and
+  `app/hooks.c` gives the achievements' disc reader and the files it opens), with `-DARQ_DC_APP=ON`.
 - **The recompiler** (`src/jit/`), for x86-64 and AArch64, below.
 - **The GPU renderer** (`src/gpu/`), on Vulkan or GL and GLES 3.0, below.
 
@@ -69,10 +71,16 @@ the instructions an event falls in, the code map and self-modifying code by 64 K
 memory in stretches with hot and cold parts, and waiting loops skipped. `jit.c` is shared;
 `x64/backend.c` and `a64/backend.c` emit the code. The integer instructions, loads and stores, and the
 branches with their delay slots are compiled; the FPU's instructions, the MMU's and the cache's, and
-those that write SR run on the interpreter's own code from compiled code. Its pictures and sound are the
-interpreter's, frame for frame: `dcrun --jit --hashes n` shows hashes of main RAM and video RAM every n
+those that write SR run on the interpreter's own code from compiled code. While the MMU translates
+(MMUCR.AT), the interpreter runs instead. Its pictures and sound are the interpreter's, frame for frame: `dcrun --jit --hashes n` shows hashes of main RAM and video RAM every n
 frames to check that. The core's System: CPU Emulation option turns it off; on other hosts the
 interpreter runs everything.
+
+How fast it is (8 December, the Retroid Pocket Nova's Cortex-X3 with Vulkan, 1200 frames from a state
+in play): three games of four at 72 to 161 frames a second, a 3D fighting game at 33. In that one a
+third of the time goes to the FPU's instructions run on the interpreter's code and nearly as much to
+FTRV's inner products by the chip's method (`sh4fipr.h`, about 200,000 a frame); compiling the FPU's
+instructions is the next step.
 
 Some of arqGBA's mechanisms have nothing to do on the Dreamcast and are left out:
 
@@ -121,6 +129,15 @@ new one; 30 days after, it asks), so the real date set once holds while the core
 then. dcrun reads the same two files from the folder it is given, or the flash from `--flash <file>`,
 which it writes back when the console has changed it:
 
+The console's region and TV standard are in the flash too. A console starts only the discs made for its
+region (the disc's IP.BIN says which), and shows its standard's video. The core's System options set
+them: Region's Auto keeps the flash's region when the disc is made for it, and otherwise takes one the
+disc is made for (the USA first, then Japan, then Europe); TV Standard's Auto takes the region's (PAL
+for Europe, NTSC for the others). They go into the running machine's flash alone: the files keep their
+own. The frontend paces by the rate the video timing runs at (59.94 or 50 fields a second), told again
+when a game changes it. dcrun takes `--region` (auto, japan, usa or europe) and `--tv` (auto, ntsc or
+pal) the same way.
+
 ```sh
 build/dcrun --bios <folder> --frames 60 --trace 100 --shot picture.ppm
 build/dcrun --bios <folder> --disc <image> --frames 1500 --packets --press right@620 --press a@730
@@ -133,6 +150,19 @@ for 6 frames (the BIOS's date screen wants the cursor moved to its Select and A)
 the AICA's clock to the host's time (or `--clock <seconds since 1950>`), `--flash <file>` keeps the
 flash in a file of its own, `--wav <file>` records the sound, and `--aica-writes <n>` shows the first n
 writes to the AICA's registers.
+
+## Save states
+
+The core saves and loads states, so the frontend's run-ahead, rewind and netplay work. A state is the
+whole machine as it stands, 28,968,424 bytes: the CPU, Holly with the video RAM, the AICA with its RAM,
+the drive, the Maple devices with the VMUs, the RAM and the flash. The VMUs and the flash are in it
+because the game's RAM holds what it read from them, so loading a state also takes back what was saved
+since (a VMU every game shares included). A state loads into a build of the same layout (its tag says
+which). Loading one keeps the recompiler's code and the GPU's textures for what didn't change, so
+run-ahead costs little more than its second frame (on the desktop, 2.9 ms to save and 4.2 ms to load),
+and gives the same frames as running without it (checked over 1200 frames: RAM and pictures, both
+renderers, the recompiler and the interpreter). dcrun saves one with `--state-save frame:file`, starts
+from one with `--state-load file`, and runs as run-ahead does with `--runahead`.
 
 ## Controllers and VMUs
 

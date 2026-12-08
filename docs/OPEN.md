@@ -400,11 +400,21 @@ manual, with Flycast and MAME as places to look; what they don't settle is liste
    the machine's bus, and ends it (the interrupt, SB_ADST 0, the counters moved on) after 8 of the CPU's
    clocks a byte: the G2 bus's 16 bits every two of its clocks at about 25 MHz (the AICA's MCCK, 98.4
    MHz / 4). Hardware triggers and suspend aren't in: a start is the CPU's.
+25. **The console's region.** No manual of Sega's here says where the console keeps its region.
+   KallistiOS's flashrom.c reads it from the start of the flash's system partition (H'1A000): the five
+   characters "00000" for Japan, "00110" for the USA and "00211" for Europe, anything else unknown. arqDC
+   takes the third as the region (0, 1, 2) and the fifth as the TV standard (0 NTSC, 1 PAL), since a
+   flash reading "00111" made the boot ROM start only discs marked U (IP.BIN's area symbols) and set the
+   video up for PAL; the fourth (0 for Japan, 1 for the others) is written as the region's code has it,
+   its meaning not known. The flash used here keeps a second copy of the partition's first bytes at
+   H'1A0A0 (its code reading "00211" there); arqDC writes the code there too when the console's name
+   follows it as at H'1A000. Which copy the boot ROM reads isn't known.
 
 ## Not done yet
 
-- The MMU's translation (MMUCR.AT): addresses go through as if it were off, and the store queues always
-  use QACR0 and QACR1. Needed for the Windows CE games.
+- The MMU's multiple hit (two UTLB entries for one address): the manual makes it a reset (H'140); arqDC
+  takes the first entry. Nor are the TLB's settings while AT is set compiled: the recompiler hands over
+  to the interpreter until AT is cleared.
 - The caches as caches and the pipeline's stalls (an instruction takes its issue clocks). The operand
   cache's RAM (CCR.ORA) is in: a disc's bootstrap keeps its stack there.
 - Of the other on-chip modules (`src/sh4/sh4mod.inc`): the watchdog and the real-time clock counting,

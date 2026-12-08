@@ -19,15 +19,16 @@
 
 #define DC_OF(S) ((struct DC*) (S))
 
-static void dcUnmapped(struct DC* dc, uint32_t a, unsigned size, bool write) {
-	++dc->unmappedCount;
+// An access counted in a table of DC_UNMAPPED_KEPT (unmapped[] or io[])
+static void dcTally(struct DCUnmapped* table, uint32_t* kept, uint32_t* count, uint32_t a, unsigned size, bool write) {
+	++*count;
 	uint32_t i = ((a * 0x9E3779B1u) ^ size ^ (uint32_t) write << 4) >> 20;
 	for (uint32_t probes = 0; probes < DC_UNMAPPED_KEPT; ++probes, i = (i + 1) & (DC_UNMAPPED_KEPT - 1)) {
-		struct DCUnmapped* u = &dc->unmapped[i];
+		struct DCUnmapped* u = &table[i];
 		if (!u->count) {
-			if (dc->unmappedKept * 4 < DC_UNMAPPED_KEPT * 3) {  // up to three quarters full
+			if (*kept * 4 < DC_UNMAPPED_KEPT * 3) {  // up to three quarters full
 				*u = (struct DCUnmapped) { a, (uint8_t) size, write, 1 };
-				++dc->unmappedKept;
+				++*kept;
 			}
 			return;
 		}
@@ -36,6 +37,10 @@ static void dcUnmapped(struct DC* dc, uint32_t a, unsigned size, bool write) {
 			return;
 		}
 	}
+}
+
+static void dcUnmapped(struct DC* dc, uint32_t a, unsigned size, bool write) {
+	dcTally(dc->unmapped, &dc->unmappedKept, &dc->unmappedCount, a, size, write);
 }
 
 #define DC_OF_HOLLY(H) ((struct DC*) ((char*) (H) - offsetof(struct DC, holly)))
@@ -214,6 +219,9 @@ static inline uint32_t dcRead(struct DC* dc, uint32_t a, unsigned size) {
 		dcUnmapped(dc, a, size, false);
 		return 0;
 	}
+	if (dc->ioWatch) {
+		dcTally(dc->io, &dc->ioKept, &dc->ioCount, a, size, false);
+	}
 	if (size < 4) {
 		v = (v >> ((a & 3) * 8)) & (size == 1 ? 0xFFu : 0xFFFFu);
 	}
@@ -233,6 +241,8 @@ static inline void dcWrite(struct DC* dc, uint32_t a, unsigned size, uint32_t v)
 		}
 	} else if (!dcIoWrite(dc, a, size, v)) {
 		dcUnmapped(dc, a, size, true);
+	} else if (dc->ioWatch) {
+		dcTally(dc->io, &dc->ioKept, &dc->ioCount, a, size, true);
 	}
 }
 
@@ -500,6 +510,213 @@ void dcReset(struct DC* dc) {
 	dcResetParts(dc);
 }
 
+// ---- Save states
+//
+// The tag (its number goes up when the layout changes), then each part's flat state as it stands: the
+// CPU, the machine's clocks, Holly with the video RAM, the AICA with its RAM, the drive, Maple with the
+// VMUs, the RAM, and the flash with its command state. The VMUs and the flash are in it because the
+// program's RAM holds what it read from them: a state that took the RAM back and left a card as it is
+// would have the game write a card it no longer knows (and run-ahead, which loads a state every frame,
+// would see each frame's saves before it made them). So loading a state takes back what was saved
+// since, as on a console's own memory card. Left out: the boot ROM, which a state never changes, and
+// what isn't the machine's state (the recompiler's code, the renderer's scratch, what the runner is
+// shown).
+static const char dcStateTag[8] = "arqDC01";
+
+struct DCStateClocks {
+	uint64_t frames, limit, nextEvent;
+	uint8_t resetPending;
+	uint8_t spare[7];
+};
+
+size_t dcStateSize(void) {
+	return sizeof(dcStateTag) + sizeof(struct SH4) + sizeof(struct DCStateClocks) + sizeof(struct Holly) + sizeof(struct AICA) +
+	       sizeof(struct GDROM) + sizeof(struct Maple) + DC_RAM_SIZE + DC_FLASH_SIZE + sizeof(struct FlashChip);
+}
+
+static uint8_t* dcPut(uint8_t* p, const void* from, size_t size) {
+	memcpy(p, from, size);
+	return p + size;
+}
+
+static const uint8_t* dcTake(const uint8_t* p, void* to, size_t size) {
+	memcpy(to, p, size);
+	return p + size;
+}
+
+void dcStateSave(const struct DC* dc, void* data) {
+	struct DCStateClocks clocks = { dc->frames, dc->limit, dc->nextEvent, dc->resetPending, { 0 } };
+	uint8_t* p = dcPut(data, dcStateTag, sizeof(dcStateTag));
+	p = dcPut(p, &dc->cpu, sizeof(dc->cpu));
+	p = dcPut(p, &clocks, sizeof(clocks));
+	p = dcPut(p, &dc->holly, sizeof(dc->holly));
+	p = dcPut(p, &dc->aica, sizeof(dc->aica));
+	p = dcPut(p, &dc->gdrom, sizeof(dc->gdrom));
+	p = dcPut(p, &dc->maple, sizeof(dc->maple));
+	p = dcPut(p, dc->ram, DC_RAM_SIZE);
+	p = dcPut(p, dc->flash, DC_FLASH_SIZE);
+	dcPut(p, &dc->flashChip, sizeof(dc->flashChip));
+}
+
+// The RAM from a state: the compiled code made from a word that changes goes (what didn't change keeps
+// its code, so run-ahead doesn't compile everything again every frame).
+static void dcTakeRam(struct DC* dc, const uint8_t* from) {
+	enum { PAGE = 4096 };
+	for (uint32_t page = 0; page < DC_RAM_SIZE; page += PAGE) {
+		if (!memcmp(dc->ram + page, from + page, PAGE)) {
+			continue;
+		}
+		if (dc->jit) {
+			for (uint32_t word = page; word < page + PAGE; word += 4) {
+				if (dc->ramCode[word >> 2] && memcmp(dc->ram + word, from + word, 4)) {
+					jitInvalidate(dc, 0x0C000000u | word, 4);
+				}
+			}
+		}
+		memcpy(dc->ram + page, from + page, PAGE);
+	}
+}
+
+// Holly from a state: a texture a renderer on the GPU made from a video RAM page that changes goes.
+static void dcTakeHolly(struct DC* dc, const uint8_t* from) {
+	const struct Holly* H = (const struct Holly*) from;
+	for (uint32_t page = 0; page < HOLLY_VRAM_SIZE >> 12; ++page) {
+		if (memcmp(dc->holly.vram + (page << 12), H->vram + (page << 12), 1u << 12)) {
+			dc->core.written[page] = dc->core.renders;
+		}
+	}
+	memcpy(&dc->holly, H, sizeof(dc->holly));
+}
+
+// Whether a card or the flash a state brings differs from what is there: then it is written again
+static bool dcDiffers(const void* now, const void* state, size_t size) {
+	return memcmp(now, state, size) != 0;
+}
+
+bool dcStateLoad(struct DC* dc, const void* data, size_t size) {
+	const uint8_t* p = data;
+	if (size < dcStateSize() || memcmp(p, dcStateTag, sizeof(dcStateTag))) {
+		return false;
+	}
+	p += sizeof(dcStateTag);
+	p = dcTake(p, &dc->cpu, sizeof(dc->cpu));
+	struct DCStateClocks clocks;
+	p = dcTake(p, &clocks, sizeof(clocks));
+	dc->frames = clocks.frames;
+	dc->limit = clocks.limit;
+	dc->nextEvent = clocks.nextEvent;
+	dc->resetPending = clocks.resetPending;
+	dcTakeHolly(dc, p);
+	p += sizeof(struct Holly);
+	// the AICA's trace stays the runner's
+	void (*regTrace)(void*, uint32_t, unsigned, uint32_t, bool) = dc->aica.regTrace;
+	void* regTraceUser = dc->aica.regTraceUser;
+	p = dcTake(p, &dc->aica, sizeof(dc->aica));
+	dc->aica.regTrace = regTrace;
+	dc->aica.regTraceUser = regTraceUser;
+	p = dcTake(p, &dc->gdrom, sizeof(dc->gdrom));
+	// the VMUs: a card or a screen that comes back different is written or drawn again
+	const struct Maple* M = (const struct Maple*) p;
+	bool cardChanged[MAPLE_PORTS][MAPLE_SOCKETS], lcdChanged[MAPLE_PORTS][MAPLE_SOCKETS];
+	for (unsigned port = 0; port < MAPLE_PORTS; ++port) {
+		for (unsigned socket = 0; socket < MAPLE_SOCKETS; ++socket) {
+			const struct MapleVmu* now = &dc->maple.port[port].socket[socket].vmu;
+			const struct MapleVmu* then = &M->port[port].socket[socket].vmu;
+			cardChanged[port][socket] = now->changed || dcDiffers(now->flash, then->flash, MAPLE_VMU_SIZE);
+			lcdChanged[port][socket] = now->lcdChanged || dcDiffers(now->lcd, then->lcd, MAPLE_VMU_LCD);
+		}
+	}
+	p = dcTake(p, &dc->maple, sizeof(dc->maple));
+	for (unsigned port = 0; port < MAPLE_PORTS; ++port) {
+		for (unsigned socket = 0; socket < MAPLE_SOCKETS; ++socket) {
+			struct MapleVmu* V = &dc->maple.port[port].socket[socket].vmu;
+			V->changed = cardChanged[port][socket];
+			V->lcdChanged = lcdChanged[port][socket];
+		}
+	}
+	dcTakeRam(dc, p);
+	p += DC_RAM_SIZE;
+	bool flashChanged = dc->flashChip.changed || dcDiffers(dc->flash, p, DC_FLASH_SIZE);
+	p = dcTake(p, dc->flash, DC_FLASH_SIZE);
+	dcTake(p, &dc->flashChip, sizeof(dc->flashChip));
+	dc->flashChip.changed = flashChanged;
+	return true;
+}
+
+// ---- The console's region
+
+static const char dcRegionCodes[3][DC_FLASH_REGION_CODE + 1] = { "00000", "00110", "00211" };
+
+int dcRegion(const struct DC* dc, int* tv) {
+	const uint8_t* code = dc->flash + DC_FLASH_SYSTEM;
+	if (tv) {
+		*tv = code[4] == '1' ? DC_TV_PAL : DC_TV_NTSC;
+	}
+	if (code[0] != '0' || code[1] != '0' || code[2] < '0' || code[2] > '2' || (code[3] != '0' && code[3] != '1') ||
+	    (code[4] != '0' && code[4] != '1')) {
+		return DC_REGION_UNKNOWN;
+	}
+	return code[2] - '0';
+}
+
+void dcSetRegion(struct DC* dc, int region, int tv) {
+	if (region < DC_REGION_JAPAN || region > DC_REGION_EUROPE) {
+		return;
+	}
+	char code[DC_FLASH_REGION_CODE + 1];
+	memcpy(code, dcRegionCodes[region], sizeof(code));
+	code[4] = tv == DC_TV_PAL ? '1' : '0';
+	memcpy(dc->flash + DC_FLASH_SYSTEM, code, DC_FLASH_REGION_CODE);
+	// the copy, where the area has one (the console's name follows the code in both)
+	if (!memcmp(dc->flash + DC_FLASH_SYSTEM_COPY + DC_FLASH_REGION_CODE, dc->flash + DC_FLASH_SYSTEM + DC_FLASH_REGION_CODE, 9)) {
+		memcpy(dc->flash + DC_FLASH_SYSTEM_COPY, code, DC_FLASH_REGION_CODE);
+	}
+}
+
+unsigned dcDiscRegions(struct DC* dc) {
+	const struct GDROMToc* toc = &dc->gdrom.toc;
+	if (!dc->discRead || !toc->sessions) {
+		return 0;
+	}
+	unsigned session = toc->sessions;
+	uint8_t sector[2352];
+	for (unsigned t = toc->sessionFirst[session - 1]; t >= 1 && t <= toc->last; ++t) {
+		const struct GDROMTrack* track = &toc->track[t];
+		if (!track->fad || track->session != session || !(track->control & 4)) {
+			continue;
+		}
+		if (!dc->discRead(dc->discUser, track->fad, sector)) {
+			return 0;
+		}
+		// the user data: after the header, and a mode 2 sector's subheader
+		const uint8_t* ip = sector + (sector[15] == 2 ? 24 : 16);
+		if (memcmp(ip, "SEGA SEGAKATANA ", 16)) {
+			return 0;
+		}
+		unsigned regions = 0;
+		for (unsigned i = 0; i < 8; ++i) {
+			regions |= ip[0x30 + i] == 'J' ? 1u << DC_REGION_JAPAN : ip[0x30 + i] == 'U' ? 1u << DC_REGION_USA : ip[0x30 + i] == 'E' ? 1u << DC_REGION_EUROPE : 0;
+		}
+		return regions;
+	}
+	return 0;
+}
+
+int dcAutoRegion(struct DC* dc) {
+	int own = dcRegion(dc, NULL);
+	unsigned disc = dcDiscRegions(dc);
+	if (own != DC_REGION_UNKNOWN && (!disc || disc & 1u << own)) {
+		return own;
+	}
+	static const int order[3] = { DC_REGION_USA, DC_REGION_JAPAN, DC_REGION_EUROPE };
+	for (unsigned i = 0; i < 3; ++i) {
+		if (disc & 1u << order[i]) {
+			return order[i];
+		}
+	}
+	return DC_REGION_USA;
+}
+
 void dcInsertDisc(struct DC* dc, const struct GDROMToc* toc, bool (*read)(void* user, uint32_t fad, uint8_t* sector), void* user) {
 	dc->discRead = read;
 	dc->discUser = user;
@@ -675,6 +892,15 @@ void dcRunFrame(struct DC* dc) {
 	dc->limit = SH4_NEVER;
 	dcSchedule(dc);
 	++dc->frames;
+}
+
+double dcFieldRate(const struct DC* dc) {
+	const struct Holly* H = &dc->holly;
+	double lines = (double) (((HOLLY_PVR(H, PVR_SPG_LOAD) >> 16) & 0x3FF) + 1);
+	if (HOLLY_PVR(H, PVR_SPG_CONTROL) & 0x10) {
+		lines /= 2;  // interlaced: the frame's lines shared by its two fields
+	}
+	return (double) DC_CPU_HZ * 27 / ((double) hollyLineLength(H) * lines);
 }
 
 bool dcSetRecompiler(struct DC* dc, bool on) {

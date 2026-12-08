@@ -162,6 +162,12 @@ discs and the recompiler don't depend on each other, so they can go to separate 
 4. **A core to play** (by 29 December): the libretro core's options as `docs/OPTIONS.md` lays them out,
    save states, VMU saves, the app's `app.cmake`; full speed on the Pi 5. A survey of every Dreamcast
    set, frames hashed.
+   - 8 December: the options, VMU saves, save states (checked by hashes, run-ahead included) and
+     `app.cmake` are in, the app run on the Nova. The survey of the 114 discs found three common
+     failures: the region (the console's was the flash's, so Japanese and European discs stopped at the
+     BIOS; now the disc's), the MMU (the Windows CE discs; now in, and they reach their own code) and
+     discs that wait with a black screen for something still unknown (about 20). Speed: on the Nova most
+     games run above 60 frames a second, 3D ones near half; next is compiling the FPU's instructions.
 5. **Arcade** (by 5 January): Atomiswave, then NAOMI's cartridges, JVS and the DIMM board, the 315-5881
    in Arqulators. The arcade sets surveyed.
 6. **NAOMI 2 and speed** (after): the Elan and the second CLX2; the RK3566 profile and its fixes; Exact,

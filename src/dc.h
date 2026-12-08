@@ -94,6 +94,12 @@ struct DC {
 	uint32_t unmappedCount;
 	uint32_t unmappedKept;
 	struct DCUnmapped unmapped[DC_UNMAPPED_KEPT];
+	// The accesses to the machine's registers (what isn't memory) while ioWatch is set, counted the same
+	// way: what a program waits on, for a runner to show
+	bool ioWatch;
+	uint32_t ioCount;
+	uint32_t ioKept;
+	struct DCUnmapped io[DC_UNMAPPED_KEPT];
 	struct Holly holly;
 	struct AICA aica;
 	struct GDROM gdrom;
@@ -124,8 +130,34 @@ void dcDestroy(struct DC* dc);
 // The boot ROM (2 MB) and the flash (128 KB). False when the size is wrong.
 bool dcLoadBios(struct DC* dc, const uint8_t* data, size_t size);
 bool dcLoadFlash(struct DC* dc, const uint8_t* data, size_t size);
+// The console's region and TV standard, as the flash's system area holds them: its first 5
+// characters, "00000" for Japan, "00110" for the USA and "00211" for Europe, the last one the
+// standard (0 NTSC, 1 PAL). The boot ROM starts only a disc made for its region (IP.BIN's area
+// symbols), and starts in the standard's video. dcRegion() is DC_REGION_UNKNOWN for codes of other
+// shapes; dcSetRegion() writes the region's code with the standard given (both copies the area keeps,
+// at its start and H'A0 on), and changes nothing else (flashChip.changed stays as it is).
+enum { DC_REGION_JAPAN, DC_REGION_USA, DC_REGION_EUROPE, DC_REGION_UNKNOWN };
+enum { DC_TV_NTSC, DC_TV_PAL };
+enum { DC_FLASH_SYSTEM = 0x1A000, DC_FLASH_SYSTEM_COPY = 0x1A0A0, DC_FLASH_REGION_CODE = 5 };
+int dcRegion(const struct DC* dc, int* tv);
+void dcSetRegion(struct DC* dc, int region, int tv);
+// The regions the disc in the drive is made for (a bit for each DC_REGION_*, from its IP.BIN's area
+// symbols, J, U and E), read from the first sector of its last session's first data track; 0 with no
+// disc or no IP.BIN there.
+unsigned dcDiscRegions(struct DC* dc);
+// The region a console would have to start the disc in the drive: the flash's own when the disc is made
+// for it (or there's no disc), and otherwise one the disc is made for, the USA first, then Japan, then
+// Europe (the USA when neither says)
+int dcAutoRegion(struct DC* dc);
 // The power-on reset: RAM cleared, the CPU at H'A0000000 (the boot ROM).
 void dcReset(struct DC* dc);
+// Save states: the machine as it stands in dcStateSize() bytes (the same for every machine of a
+// build), and back. A load takes a state saved by this layout (false otherwise). The VMUs and the flash
+// are in it, so a load takes back what was saved since; a card or the flash that comes back different
+// has its changed flag set, for the frontend to write.
+size_t dcStateSize(void);
+void dcStateSave(const struct DC* dc, void* data);
+bool dcStateLoad(struct DC* dc, const void* data, size_t size);
 // A disc in the drive, its lid closed: its table of contents, and how its sectors are read (the 2352
 // bytes at a frame address, false where it has none), as src/disc/gdimage.h gives them. It stays in
 // through resets. dcEjectDisc() takes it out (the drive has none, its lid closed); dcOpenLid() opens the
@@ -167,6 +199,8 @@ void dcSetKeys(struct DC* dc, unsigned port, uint8_t shift, const uint8_t* keys,
 unsigned dcVibration(struct DC* dc, unsigned port);
 // One field of the video, or one instruction.
 void dcRunFrame(struct DC* dc);
+// Fields a second as the SPG's registers stand now: 59.94 for NTSC, 50 for PAL (and VGA's 59.94)
+double dcFieldRate(const struct DC* dc);
 // The sound made since it was last taken (44,100 stereo samples a second, left then right), up to max
 // samples: how many. Take it each frame: the AICA keeps up to AICA_OUT_MAX.
 size_t dcTakeAudio(struct DC* dc, int16_t* lr, size_t max);

@@ -2,14 +2,16 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
-// dcrun --bios folder [--disc image] [--frames n] [--trace n] [--shot file.ppm] [--packets]
+// dcrun --bios folder [--disc image] [--frames n] [--trace n] [--trace-regs n] [--shot file.ppm] [--packets]
 //       [--press button@frame ...] [--clock now|seconds] [--device port=kind ...] [--socket A1=kind ...]
 //       [--vmu A1=file ...] [--lcd] [--flash file] [--wav file.wav] [--aica-writes n] [--jit] [--hashes n]
-//       [--gpu vulkan|gl] [--scale n]
+//       [--gpu vulkan|gl] [--scale n] [--state-save frame:file] [--state-load file] [--runahead] [--io-from frame]
+//       [--region auto|japan|usa|europe] [--tv auto|ntsc|pal]
 // Runs the Dreamcast headless from its boot ROM (dc_boot.bin, and dc_flash.bin if it is there, in the
 // folder given), with a disc in the drive if one is given (src/disc/gdimage.h's kinds), and says where
 // the CPU got to: its registers, and the addresses it read or wrote that no part of the machine
-// answers yet. With --trace, the first n instructions as they run; with --shot, the framebuffer at the
+// answers yet. With --trace, the first n instructions as they run (--trace-regs: with the registers
+// before each); with --shot, the framebuffer at the
 // end, as a PPM picture; with --packets, each packet command the drive takes, as it takes it. --press
 // holds a button of the controller on port 0 (a, b, x, y, start, up, down, left, right) for 6 fields
 // from the field given. --clock sets the AICA's clock: to the host's local time, or to seconds since
@@ -23,6 +25,9 @@
 // --wav writes the sound to a WAV file (44.1 kHz, 16-bit stereo); dcrun always says how loud it was.
 // --flash keeps the flash in a file of its own: read from it when it is there (else dc_flash.bin from the
 // BIOS's folder), and written to it at the end if the console changed the flash.
+// --region and --tv set the console's region and TV standard as the core's options do (auto: the flash's
+// region when the disc is made for it, else one the disc is made for; the region's standard), in the
+// machine's flash alone: a --flash file keeps its own code.
 // --lcd shows port A's first VMU's screen at the end, as it is stored (a game's reads turned half round:
 // the VMU sits upside down in a controller).
 // --jit runs the SH-4 recompiler (src/jit) where it can; --hashes shows, every n frames, the clocks, the
@@ -51,6 +56,13 @@ static void gfxSaid(void* user, const char* message) {
 #endif
 
 // FNV-1a, for --hashes
+// The monotonic clock in seconds
+static double seconds(void) {
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (double) t.tv_sec + (double) t.tv_nsec / 1e9;
+}
+
 static uint64_t hash(const uint8_t* data, size_t size) {
 	uint64_t h = 0xCBF29CE484222325ull;
 	for (size_t i = 0; i < size; ++i) {
@@ -88,6 +100,32 @@ static struct {
 	long field;
 } presses[PRESSES_MAX];
 static unsigned pressCount;
+
+// A table of accesses (struct DC's unmapped[] or io[]): the busiest first, then by address
+static void showTally(const struct DCUnmapped* table, uint32_t count, const char* what) {
+	static struct DCUnmapped sorted[DC_UNMAPPED_KEPT];
+	uint32_t kept = 0;
+	for (uint32_t i = 0; i < DC_UNMAPPED_KEPT; ++i) {
+		if (table[i].count) {
+			sorted[kept++] = table[i];
+		}
+	}
+	for (uint32_t i = 1; i < kept; ++i) {
+		struct DCUnmapped u = sorted[i];
+		uint32_t j = i;
+		for (; j > 0 && (sorted[j - 1].count < u.count || (sorted[j - 1].count == u.count && sorted[j - 1].address > u.address)); --j) {
+			sorted[j] = sorted[j - 1];
+		}
+		sorted[j] = u;
+	}
+	uint32_t shown = kept < 40 ? kept : 40;
+	printf("%u %s, at %u%s places; the busiest %u:\n", (unsigned) count, what, (unsigned) kept, kept * 4 >= DC_UNMAPPED_KEPT * 3 ? " or more" : "",
+		(unsigned) shown);
+	for (uint32_t i = 0; i < shown; ++i) {
+		const struct DCUnmapped* u = &sorted[i];
+		printf("  %-5s %u bytes at %08X  x%u\n", u->write ? "write" : "read", (unsigned) u->size, (unsigned) u->address, (unsigned) u->count);
+	}
+}
 
 static bool addPress(const char* arg) {
 	static const struct {
@@ -277,13 +315,25 @@ int main(int argc, char** argv) {
 	bool packets = false;
 	const char* clock = NULL;
 	const char* flashPath = NULL;
+	// --region, --tv
+	const char* regionName = "auto";
+	const char* tvName = "auto";
 	const char* wavPath = NULL;
 	long frames = 60, trace = 0;
+	bool traceRegs = false;
 	bool lcd = false;
 	bool jit = false;
 	long hashes = 0;
 	const char* gpuName = NULL;
 	int scale = 1;
+	// --state-load file, --state-save frame:file
+	const char* stateLoad = NULL;
+	const char* stateSave = NULL;
+	long stateSaveAt = 0;
+	// --runahead: each frame is run, taken back with a state and run again, as a frontend's run-ahead does
+	bool runAhead = false;
+	// --io-from frame: the machine's registers' accesses counted from then on
+	long ioFrom = -1;
 	// --device, --socket and --vmu, done once the machine is made
 	const char* later[64][2];
 	unsigned laterCount = 0;
@@ -313,6 +363,10 @@ int main(int argc, char** argv) {
 			scale = (int) strtol(argv[++i], NULL, 0);
 		} else if (!strcmp(argv[i], "--hashes") && i + 1 < argc) {
 			hashes = strtol(argv[++i], NULL, 0);
+		} else if (!strcmp(argv[i], "--region") && i + 1 < argc) {
+			regionName = argv[++i];
+		} else if (!strcmp(argv[i], "--tv") && i + 1 < argc) {
+			tvName = argv[++i];
 		} else if (!strcmp(argv[i], "--flash") && i + 1 < argc) {
 			flashPath = argv[++i];
 		} else if (!strcmp(argv[i], "--wav") && i + 1 < argc) {
@@ -325,9 +379,19 @@ int main(int argc, char** argv) {
 		} else if ((!strcmp(argv[i], "--device") || !strcmp(argv[i], "--socket") || !strcmp(argv[i], "--vmu")) && i + 1 < argc && laterCount < 64) {
 			later[laterCount][0] = argv[i];
 			later[laterCount++][1] = argv[++i];
+		} else if (!strcmp(argv[i], "--io-from") && i + 1 < argc) {
+			ioFrom = strtol(argv[++i], NULL, 0);
+		} else if (!strcmp(argv[i], "--runahead")) {
+			runAhead = true;
+		} else if (!strcmp(argv[i], "--state-load") && i + 1 < argc) {
+			stateLoad = argv[++i];
+		} else if (!strcmp(argv[i], "--state-save") && i + 1 < argc && strchr(argv[i + 1], ':')) {
+			stateSaveAt = strtol(argv[++i], NULL, 0);
+			stateSave = strchr(argv[i], ':') + 1;
 		} else if (!strcmp(argv[i], "--shot") && i + 1 < argc) {
 			shot = argv[++i];
-		} else if (!strcmp(argv[i], "--trace") && i + 1 < argc) {
+		} else if ((!strcmp(argv[i], "--trace") || !strcmp(argv[i], "--trace-regs")) && i + 1 < argc) {
+			traceRegs = !strcmp(argv[i], "--trace-regs");
 			trace = strtol(argv[++i], NULL, 0);
 		} else {
 			bios = NULL;
@@ -335,9 +399,10 @@ int main(int argc, char** argv) {
 		}
 	}
 	if (!bios) {
-		fprintf(stderr, "usage: dcrun --bios folder [--disc image] [--frames n] [--trace n] [--shot file.ppm] [--packets] [--press button@frame ...] [--clock now|seconds]\n"
+		fprintf(stderr, "usage: dcrun --bios folder [--disc image] [--frames n] [--trace n] [--trace-regs n] [--shot file.ppm] [--packets] [--press button@frame ...] [--clock now|seconds]\n"
 			"             [--device A=controller|arcade|twin|racing|pedals|fishing|gun|mouse|keyboard|none ...] [--socket A1=vmu|pack|empty ...] [--vmu A1=file ...] [--lcd] [--flash file] [--wav file.wav] [--aica-writes n] [--jit] [--hashes n]\n"
-			"             [--gpu vulkan|gl] [--scale n]\n");
+			"             [--region auto|japan|usa|europe] [--tv auto|ntsc|pal]\n"
+			"             [--gpu vulkan|gl] [--scale n] [--state-save frame:file] [--state-load file] [--runahead] [--io-from frame]\n");
 		return 2;
 	}
 	struct DC* dc = dcCreate();
@@ -383,6 +448,24 @@ int main(int argc, char** argv) {
 			return 2;
 		}
 	}
+	// the region and TV standard, in the machine's flash (a --flash file keeps its own code)
+	uint8_t flashCode[2][DC_FLASH_REGION_CODE];
+	memcpy(flashCode[0], dc->flash + DC_FLASH_SYSTEM, DC_FLASH_REGION_CODE);
+	memcpy(flashCode[1], dc->flash + DC_FLASH_SYSTEM_COPY, DC_FLASH_REGION_CODE);
+	static const char* const regionNames[] = { "japan", "usa", "europe", "auto" };
+	int region = DC_REGION_UNKNOWN;
+	for (int r = 0; r < 4; ++r) {
+		region = !strcmp(regionName, regionNames[r]) ? r : region;
+	}
+	if (region == DC_REGION_UNKNOWN && strcmp(regionName, "auto")) {
+		fprintf(stderr, "dcrun: --region takes auto, japan, usa or europe\n");
+		return 2;
+	}
+	region = region == DC_REGION_UNKNOWN ? dcAutoRegion(dc) : region;
+	int tv = !strcmp(tvName, "ntsc") ? DC_TV_NTSC : !strcmp(tvName, "pal") ? DC_TV_PAL : region == DC_REGION_EUROPE ? DC_TV_PAL : DC_TV_NTSC;
+	dcSetRegion(dc, region, tv);
+	printf("region: %s, %s (the disc is made for%s%s%s)\n", regionNames[region], tv == DC_TV_PAL ? "PAL" : "NTSC",
+		dcDiscRegions(dc) & 1 ? " Japan" : "", dcDiscRegions(dc) & 2 ? " the USA" : "", dcDiscRegions(dc) & 4 ? " Europe" : "");
 	dcReset(dc);
 	if (jit && !dcSetRecompiler(dc, true)) {
 		fprintf(stderr, "dcrun: the recompiler can't run on this host; the interpreter runs everything\n");
@@ -426,10 +509,37 @@ int main(int argc, char** argv) {
 		dc->aica.regTraceUser = dc;
 	}
 
+	// a state loaded goes on from its frame, the presses and hashes counting from there as from power-on
+	long first = 0;
+	if (stateLoad) {
+		size_t size = dcStateSize(), got = 0;
+		uint8_t* state = malloc(size);
+		FILE* f = state ? fopen(stateLoad, "rb") : NULL;
+		if (f) {
+			got = fread(state, 1, size, f);
+			fclose(f);
+		}
+		if (got != size || !dcStateLoad(dc, state, size)) {
+			fprintf(stderr, "dcrun: %s isn't a state of this build's\n", stateLoad);
+			free(state);
+			return 1;
+		}
+		free(state);
+		first = (long) dc->frames;
+		printf("state: loaded %s at frame %ld\n", stateLoad, first);
+	}
 	for (long i = 0; i < trace; ++i) {
 		uint32_t pc = dc->cpu.regs.pc;
 		uint16_t op = dcPeek(dc, pc);
-		printf("%08X  %04X  %s\n", (unsigned) pc, op, dcOpName(op));
+		printf("%08X  %04X  %-8s", (unsigned) pc, op, dcOpName(op));
+		// with --trace-regs, the registers before it runs, and T
+		for (int r = 0; traceRegs && r < 16; ++r) {
+			printf(" %08X", (unsigned) dc->cpu.regs.r[r]);
+		}
+		if (traceRegs) {
+			printf(" T%u", (unsigned) (dc->cpu.regs.sr & 1));
+		}
+		printf("\n");
 		dcStep(dc);
 	}
 	FILE* wav = wavPath ? fopen(wavPath, "wb") : NULL;
@@ -444,9 +554,33 @@ int main(int argc, char** argv) {
 	uint64_t soundSamples = 0, soundSquares = 0;
 	unsigned peak = 0;
 	long firstSound = -1;
-	for (long f = 0; f < frames; ++f) {
+	uint8_t* ahead = runAhead ? malloc(dcStateSize()) : NULL;
+	double aheadSave = 0, aheadLoad = 0, aheadRun = 0;
+	if (runAhead && !ahead) {
+		fprintf(stderr, "dcrun: no memory for the run-ahead's state\n");
+		return 1;
+	}
+	for (long f = first; f < frames; ++f) {
+		if (f == ioFrom || (f == first && ioFrom >= 0 && ioFrom < first)) {
+			dc->ioWatch = true;
+		}
 		if (pressCount) {
 			dcSetButtons(dc, 0, buttonsAt(f));
+		}
+		if (ahead) {
+			double t0 = seconds();
+			dcStateSave(dc, ahead);
+			double t1 = seconds();
+			dcRunFrame(dc);
+			dcTakeAudio(dc, sound, AICA_OUT_MAX);
+			double t2 = seconds();
+			if (!dcStateLoad(dc, ahead, dcStateSize())) {
+				fprintf(stderr, "dcrun: the run-ahead's state didn't load\n");
+				return 1;
+			}
+			aheadSave += t1 - t0;
+			aheadRun += t2 - t1;
+			aheadLoad += seconds() - t2;
 		}
 		dcRunFrame(dc);
 #ifdef ARQ_DC_GPU
@@ -472,6 +606,24 @@ int main(int argc, char** argv) {
 				(unsigned) dc->cpu.regs.pc, (unsigned long long) hash(dc->ram, DC_RAM_SIZE),
 				(unsigned long long) hash(dc->holly.vram, HOLLY_VRAM_SIZE));
 		}
+		if (stateSave && f + 1 == stateSaveAt) {
+			size_t size = dcStateSize();
+			uint8_t* state = malloc(size);
+			FILE* out = state ? fopen(stateSave, "wb") : NULL;
+			if (out) {
+				dcStateSave(dc, state);
+				bool ok = fwrite(state, 1, size, out) == size;
+				ok = fclose(out) == 0 && ok;
+				printf("state: %s %s at frame %ld (%zu bytes)\n", ok ? "saved in" : "couldn't write", stateSave, f + 1, size);
+			} else {
+				fprintf(stderr, "dcrun: can't write %s\n", stateSave);
+			}
+			free(state);
+		}
+	}
+	if (ahead) {
+		printf("run-ahead: saves %.2f s, frames run ahead %.2f s, loads %.2f s\n", aheadSave, aheadRun, aheadLoad);
+		free(ahead);
 	}
 	if (wav) {
 		writeWavHeader(wav, (uint32_t) soundSamples);
@@ -485,6 +637,8 @@ int main(int argc, char** argv) {
 	}
 	if (flashPath && dc->flashChip.changed) {
 		FILE* f = fopen(flashPath, "wb");
+		memcpy(dc->flash + DC_FLASH_SYSTEM, flashCode[0], DC_FLASH_REGION_CODE);
+		memcpy(dc->flash + DC_FLASH_SYSTEM_COPY, flashCode[1], DC_FLASH_REGION_CODE);
 		if (!f || fwrite(dc->flash, 1, DC_FLASH_SIZE, f) != DC_FLASH_SIZE) {
 			fprintf(stderr, "dcrun: can't write %s\n", flashPath);
 		}
@@ -597,28 +751,10 @@ int main(int argc, char** argv) {
 	if (dc->serialLength) {
 		printf("serial port (the last %u bytes):\n%.*s\n", (unsigned) dc->serialLength, (int) dc->serialLength, dc->serial);
 	}
-	// the busiest first, then by address
-	static struct DCUnmapped sorted[DC_UNMAPPED_KEPT];
-	uint32_t kept = 0;
-	for (uint32_t i = 0; i < DC_UNMAPPED_KEPT; ++i) {
-		if (dc->unmapped[i].count) {
-			sorted[kept++] = dc->unmapped[i];
-		}
-	}
-	for (uint32_t i = 1; i < kept; ++i) {
-		struct DCUnmapped u = sorted[i];
-		uint32_t j = i;
-		for (; j > 0 && (sorted[j - 1].count < u.count || (sorted[j - 1].count == u.count && sorted[j - 1].address > u.address)); --j) {
-			sorted[j] = sorted[j - 1];
-		}
-		sorted[j] = u;
-	}
-	uint32_t shown = kept < 40 ? kept : 40;
-	printf("%u accesses nothing answers yet, at %u%s places; the busiest %u:\n", (unsigned) dc->unmappedCount, (unsigned) kept,
-		kept * 4 >= DC_UNMAPPED_KEPT * 3 ? " or more" : "", (unsigned) shown);
-	for (uint32_t i = 0; i < shown; ++i) {
-		const struct DCUnmapped* u = &sorted[i];
-		printf("  %-5s %u bytes at %08X  x%u\n", u->write ? "write" : "read", (unsigned) u->size, (unsigned) u->address, (unsigned) u->count);
+	showTally(dc->unmapped, dc->unmappedCount, "accesses nothing answers yet");
+	if (ioFrom >= 0) {
+		printf("from frame %ld: ", ioFrom);
+		showTally(dc->io, dc->ioCount, "accesses to the machine's registers");
 	}
 #ifdef ARQ_DC_GPU
 	if (shot && gpu) {

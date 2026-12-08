@@ -59,6 +59,11 @@ static int16_t sound[2 * AICA_OUT_MAX];
 // The part of the frame's width the picture takes (for where the gun points), and the frame's shape
 static double shown = 1;
 static float aspect = 4.0f / 3.0f;
+// The frame rate the frontend was told (the SPG's, once it holds a new one for a while: followRate())
+static double fps = FPS;
+static unsigned rateFrames;
+// The flash's region code as its file has it (the options' code goes in the machine's alone)
+static uint8_t flashCode[2][DC_FLASH_REGION_CODE];
 
 static bool readSector(void* image, uint32_t fad, uint8_t* sector) {
 	return gdImageRead(image, fad, sector);
@@ -145,7 +150,7 @@ static bool addImage(void) {
 
 #define CHOICES(...) { __VA_ARGS__, { NULL, NULL } }
 static struct retro_core_option_v2_category categories[] = {
-	{ "system", "System", "How the CPU is emulated." },
+	{ "system", "System", "The console's region and TV standard, and how the CPU is emulated." },
 	{ "video", "Video", "The renderer, the video cable and the VMU's screen." },
 	{ "input", "Input", "What is in the controllers' sockets." },
 	{ "media", "Media and Saves", "The VMUs' files." },
@@ -163,6 +168,14 @@ static struct retro_core_option_v2_category categories[] = {
 		NULL, "input", CHOICES({ SOCKETS }), "Vibration Pack" }
 
 static struct retro_core_option_v2_definition optionDefinitions[] = {
+	{ "arq_dc_region", "Region", NULL,
+		"A console starts only the discs made for its own region. Auto keeps the flash's region when the disc is made for "
+		"it, and otherwise takes one the disc is made for. Applies on Restart.",
+		NULL, "system", CHOICES({ "Auto", NULL }, { "Japan", NULL }, { "USA", NULL }, { "Europe", NULL }), "Auto" },
+	{ "arq_dc_tv", "TV Standard", NULL,
+		"NTSC shows 60 fields a second, PAL 50, as a European console does. Auto takes the region's: PAL for Europe, "
+		"NTSC for the others. Applies on Restart.",
+		NULL, "system", CHOICES({ "Auto", NULL }, { "NTSC", NULL }, { "PAL", NULL }), "Auto" },
 	{ "arq_dc_cpu", "CPU Emulation", NULL,
 		"The recompiler is much faster; the interpreter is there for checking a problem. Applies on Restart.",
 		NULL, "system", CHOICES({ "Recompiler", NULL }, { "Interpreter", NULL }), "Recompiler" },
@@ -452,9 +465,57 @@ static void saveFlash(bool now) {
 	}
 	if (flashDirty && (now || flashQuiet >= 120)) {
 		flashDirty = false;
-		if (flashPath[0] && !vmuWriteWhole(flashPath, dc->flash, DC_FLASH_SIZE) && log_cb) {
+		// (with the region code the file had)
+		static uint8_t written[DC_FLASH_SIZE];
+		memcpy(written, dc->flash, DC_FLASH_SIZE);
+		memcpy(written + DC_FLASH_SYSTEM, flashCode[0], DC_FLASH_REGION_CODE);
+		memcpy(written + DC_FLASH_SYSTEM_COPY, flashCode[1], DC_FLASH_REGION_CODE);
+		if (flashPath[0] && !vmuWriteWhole(flashPath, written, DC_FLASH_SIZE) && log_cb) {
 			log_cb(RETRO_LOG_ERROR, "arqDC: couldn't save the flash in %s\n", flashPath);
 		}
+	}
+}
+
+// The console's region and TV standard as the options say, in the machine's flash. At load, the rate the
+// frontend paces by starts at the standard's (later, followRate() tells it).
+static void applyRegion(bool atLoad) {
+	static const struct OptionChoice regions[] = {
+		{ "Auto", -1 }, { "Japan", DC_REGION_JAPAN }, { "USA", DC_REGION_USA }, { "Europe", DC_REGION_EUROPE },
+	};
+	static const struct OptionChoice standards[] = { { "Auto", -1 }, { "NTSC", DC_TV_NTSC }, { "PAL", DC_TV_PAL } };
+	int region = optionChoice(environ_cb, "arq_dc_region", regions, 4, -1);
+	if (region < 0) {
+		region = dcAutoRegion(dc);
+	}
+	int tv = optionChoice(environ_cb, "arq_dc_tv", standards, 3, -1);
+	if (tv < 0) {
+		tv = region == DC_REGION_EUROPE ? DC_TV_PAL : DC_TV_NTSC;
+	}
+	dcSetRegion(dc, region, tv);
+	if (atLoad) {
+		fps = tv == DC_TV_PAL ? 50.0 : FPS;
+	}
+	rateFrames = 0;
+}
+
+// The SPG's rate, once it has held one of its own for half a second (the boot ROM and the games set the
+// video up in steps): the frontend is told, and paces by it. (The geometry goes again with the next
+// picture.)
+static void followRate(void) {
+	double rate = dcFieldRate(dc);
+	if (rate < 45 || rate > 65 || (rate > fps - 0.5 && rate < fps + 0.5)) {
+		rateFrames = 0;
+		return;
+	}
+	if (++rateFrames < 30) {
+		return;
+	}
+	rateFrames = 0;
+	fps = rate;
+	struct retro_system_av_info info;
+	retro_get_system_av_info(&info);
+	if (environ_cb(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &info)) {
+		aspect = 0;
 	}
 }
 
@@ -532,7 +593,7 @@ void retro_get_system_av_info(struct retro_system_av_info* info) {
 	info->geometry.max_width = MAX_FRAME_WIDTH * scale;
 	info->geometry.max_height = MAX_HEIGHT * scale;
 	info->geometry.aspect_ratio = 4.0f / 3.0f;
-	info->timing.fps = FPS;
+	info->timing.fps = fps;
 	info->timing.sample_rate = SAMPLE_RATE;
 }
 
@@ -543,6 +604,7 @@ void retro_set_controller_port_device(unsigned port, unsigned device) {
 void retro_reset(void) {
 	if (dc) {
 		dc->cable = (uint8_t) cableOption();
+		applyRegion(false);
 		dcReset(dc);
 	}
 }
@@ -615,6 +677,9 @@ bool retro_load_game(const struct retro_game_info* game) {
 	}
 	vmuOpen(dc, environ_cb, log_cb, name[0] ? name : NULL);
 	openFlash();
+	memcpy(flashCode[0], dc->flash + DC_FLASH_SYSTEM, DC_FLASH_REGION_CODE);
+	memcpy(flashCode[1], dc->flash + DC_FLASH_SYSTEM_COPY, DC_FLASH_REGION_CODE);
+	applyRegion(true);
 	shown = 1;
 	aspect = 4.0f / 3.0f;
 	return true;
@@ -648,6 +713,7 @@ void retro_run(void) {
 		readOptions();
 		controlsRead(dc, input_state_cb, shown);
 		dcRunFrame(dc);
+		followRate();
 		controlsRumble(dc);
 		vmuSave(dc, false);
 		saveFlash(false);
@@ -711,17 +777,19 @@ void retro_run(void) {
 }
 
 size_t retro_serialize_size(void) {
-	return 0;
+	return dc ? dcStateSize() : 0;
 }
 
 bool retro_serialize(void* data, size_t size) {
-	(void) data, (void) size;
-	return false;
+	if (!dc || size < dcStateSize()) {
+		return false;
+	}
+	dcStateSave(dc, data);
+	return true;
 }
 
 bool retro_unserialize(const void* data, size_t size) {
-	(void) data, (void) size;
-	return false;
+	return dc && dcStateLoad(dc, data, size);
 }
 
 void retro_cheat_reset(void) {
