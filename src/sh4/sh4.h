@@ -98,6 +98,14 @@ struct SH4 {
 	uint32_t pteh, ptel, ptea, ttb, mmucr, ccr, qacr[2];
 	// The store queues (SQ0 and SQ1, 8 longwords each), written at 0xE0000000-0xE3FFFFFF and sent out by PREF.
 	uint32_t sq[2][8];
+	// The MMU's TLBs (section 3): the unified TLB's 64 entries and the instruction TLB's 4, each with its
+	// address array (VPN in bits 31-10, ASID in 7-0), data array 1 (PTEL's layout: PPN, V, SZ, PR, C, D,
+	// SH, WT; the ITLB's PR is the one bit 6, without D or WT) and data array 2 (PTEA's: TC, SA). utlbLast
+	// is the UTLB entry that matched last, looked at first.
+	struct SH4Tlb {
+		uint32_t address, data, assist;
+	} utlb[64], itlb[4];
+	uint32_t utlbLast;
 	// The half of the operand cache that is RAM when CCR.ORA is set (the hardware manual's 4.3.6): RAM
 	// areas 1 and 2, 4 KB each, at H'7C000000-H'7FFFFFFF
 	uint8_t ocram[8192];

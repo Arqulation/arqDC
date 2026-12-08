@@ -1901,7 +1901,9 @@ void jitRunLoop(struct DC* dc) {
 			++jit->flushReasons[0];
 			jitFlush(dc);
 		}
-		if (S->sleeping) {
+		// While the MMU translates (MMUCR.AT), the interpreter runs: compiled code takes addresses as
+		// they are.
+		if (S->sleeping || (S->mmucr & 1)) {
 			dcJitStep(dc);
 			continue;
 		}

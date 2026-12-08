@@ -451,6 +451,138 @@ static void testP4(void) {
 	CHECK("no exception", exceptions, 0);
 }
 
+// The MMU (the hardware manual's section 3): LDTLB, translation with MMUCR.AT, the exceptions, the
+// instruction TLB filled from the unified one, and the memory-mapped arrays.
+static void mmuEntry(uint32_t urc, uint32_t pteh, uint32_t ptel) {
+	cpu.mmucr = (cpu.mmucr & ~0xFC00u) | urc << 10;
+	cpu.pteh = pteh;
+	cpu.ptel = ptel;
+	uint32_t pc = cpu.regs.pc;
+	one(0x0038);  // LDTLB
+	cpu.regs.pc = pc;
+}
+
+static void testMmu(void) {
+	// V, a 4 KB page, PR 3 (anyone reads and writes), C, D
+	enum { V = 0x100, SZ4K = 0x10, PR3 = 0x60, C = 0x8, D = 0x4 };
+	fresh();
+	mmuEntry(0, 0x00400000, 0x0C003000 | V | SZ4K | PR3 | C | D);
+	CHECK("LDTLB's address", cpu.utlb[0].address, 0x00400000);
+	CHECK("LDTLB's data", cpu.utlb[0].data, 0x0C003000 | V | SZ4K | PR3 | C | D);
+	cpu.regs.r[1] = 0xFF000010;  // MMUCR: AT
+	cpu.regs.r[0] = 1;
+	one(0x2102);  // MOV.L R0,@R1
+	CHECK("MMUCR.AT", cpu.mmucr & 1, 1);
+
+	// a read through the page: its offset kept
+	wr(0x3010, 0xCAFEBABE, 4);
+	cpu.regs.r[1] = 0x00400010;
+	one(0x6212);  // MOV.L @R1,R2
+	CHECK("translated read", cpu.regs.r[2], 0xCAFEBABE);
+	CHECK("no exception", exceptions, 0);
+	cpu.regs.r[0] = 0x12345678;
+	cpu.regs.r[1] = 0x00400020;
+	one(0x2102);
+	CHECK("translated write", rd(0x3020, 4), 0x12345678);
+	// P1 isn't translated
+	cpu.regs.r[1] = 0x8C003010;
+	one(0x6212);
+	CHECK("P1 untranslated", cpu.regs.r[2], 0xCAFEBABE);
+
+	// a miss: EXPEVT H'040 for a read, to VBR + H'400, with TEA and PTEH's VPN
+	cpu.pteh = 0x23;
+	cpu.regs.r[1] = 0x00512344;
+	one(0x6212);
+	CHECK("miss's EXPEVT", cpu.expevt, SH4_EXC_TLB_MISS_READ);
+	CHECK("miss's PC", cpu.regs.pc, 0x8C000400);
+	CHECK("miss's SPC", cpu.regs.spc, CODE);
+	CHECK("miss's TEA", cpu.tea, 0x00512344);
+	CHECK("miss's PTEH", cpu.pteh, 0x00512023);
+	sh4SetSR(&cpu, SH4_SR_MD);
+	cpu.pteh = 0;
+	cpu.regs.r[1] = 0x00512344;
+	one(0x2102);
+	CHECK("write miss's EXPEVT", cpu.expevt, SH4_EXC_TLB_MISS_WRITE);
+	sh4SetSR(&cpu, SH4_SR_MD);
+
+	// a page not yet written: the initial page write exception, to VBR + H'100
+	mmuEntry(1, 0x00600000, 0x0C004000 | V | SZ4K | PR3 | C);
+	cpu.regs.r[1] = 0x00600000;
+	one(0x6212);
+	CHECK("read of a clean page", exceptions, 2);
+	one(0x2102);
+	CHECK("initial page write", cpu.expevt, SH4_EXC_INITIAL_PAGE_WRITE);
+	CHECK("initial page write's PC", cpu.regs.pc, 0x8C000100);
+	sh4SetSR(&cpu, SH4_SR_MD);
+
+	// protection: PR 0 is privileged mode's read only; PR 2 lets user mode read but not write
+	mmuEntry(2, 0x00700000, 0x0C005000 | V | SZ4K | C | D);
+	cpu.regs.r[1] = 0x00700000;
+	one(0x2102);
+	CHECK("privileged write to PR 0", cpu.expevt, SH4_EXC_TLB_PROTECT_WRITE);
+	sh4SetSR(&cpu, SH4_SR_MD);
+	mmuEntry(3, 0x00800000, 0x0C005000 | V | SZ4K | 0x40 | C | D);
+	sh4SetSR(&cpu, 0);
+	{
+		uint16_t ops[] = { 0x6212, 0x2102 };
+		code(0x0C001000, ops, 2);
+	}
+	cpu.regs.pc = 0x8C001000;
+	sh4SetSR(&cpu, SH4_SR_MD);
+	cpu.utlb[4] = (struct SH4Tlb) { 0x00001000, 0x0C001000 | V | SZ4K | PR3 | C | D, 0 };  // the code's page
+	sh4SetSR(&cpu, 0);
+	cpu.regs.pc = 0x00001000;
+	cpu.regs.r[1] = 0x00800000;
+	int before = exceptions;
+	sh4Step(&cpu);
+	CHECK("user read of PR 2", exceptions, before);
+	sh4Step(&cpu);
+	CHECK("user write to PR 2", cpu.expevt, SH4_EXC_TLB_PROTECT_WRITE);
+	CHECK("user write's SPC", cpu.regs.spc, 0x00001002);
+
+	// instruction fetches: the ITLB takes the UTLB's entry on a miss, entry 3 first by LRUI (all 0)
+	CHECK("ITLB filled", cpu.itlb[3].address, 0x00001000);
+	CHECK("ITLB's data", cpu.itlb[3].data, (0x0C001000 | V | SZ4K | PR3 | C | D) & 0x1FFFFDDA);
+	CHECK("LRUI after entry 3", cpu.mmucr >> 26, 0x0B);
+
+	// the arrays: the UTLB's address array read back with V and D, and an associative write clearing V
+	sh4SetSR(&cpu, SH4_SR_MD);
+	cpu.regs.pc = CODE;
+	cpu.regs.r[1] = 0xF6000000;  // UTLB entry 0's address array
+	one(0x6212);
+	CHECK("UTLB address array", cpu.regs.r[2], 0x00400000 | V | D << 7);
+	cpu.regs.r[1] = 0xF7000100;  // entry 1's data array 1
+	one(0x6212);
+	CHECK("UTLB data array", cpu.regs.r[2], 0x0C004000 | V | SZ4K | PR3 | C);
+	cpu.regs.r[1] = 0xF6000080;  // associative: the page at H'00400000 made invalid
+	cpu.regs.r[0] = 0x00400000;
+	one(0x2102);
+	CHECK("associative write", cpu.utlb[0].data & V, 0);
+	cpu.regs.r[1] = 0x00400010;
+	one(0x6212);
+	CHECK("invalid entry misses", cpu.expevt, SH4_EXC_TLB_MISS_READ);
+	sh4SetSR(&cpu, SH4_SR_MD);
+
+	// TI invalidates every entry
+	cpu.regs.r[1] = 0xFF000010;
+	cpu.regs.r[0] = 5;
+	one(0x2102);
+	CHECK("TI", (cpu.utlb[1].data | cpu.utlb[4].data | cpu.itlb[3].data) & V, 0);
+	CHECK("TI reads as 0", cpu.mmucr & 4, 0);
+
+	// a store queue's burst with AT: the UTLB gives the address
+	mmuEntry(5, 0xE0000000, 0x0C006000 | V | SZ4K | PR3 | C | D);
+	for (int i = 0; i < 8; ++i) {
+		cpu.regs.r[1] = 0xE0000000 + 4 * i;
+		cpu.regs.r[0] = 0x01010101 * (uint32_t) (i + 1);
+		one(0x2102);
+	}
+	cpu.regs.r[1] = 0xE0000000;
+	one(0x0183);  // PREF @R1
+	CHECK("store queue through the UTLB", rd(0x6000, 4), 0x01010101);
+	CHECK("store queue's last through the UTLB", rd(0x601C, 4), 0x08080808);
+}
+
 // The operand cache's RAM (the hardware manual's 4.3.6): with CCR.ORA set, H'7C000000-H'7FFFFFFF is
 // 8 KB on the chip, RAM areas 1 and 2 by address bit 13 (bit 25 with CCR.OIX), each repeated.
 static void testOcRam(void) {
@@ -971,6 +1103,7 @@ int main(void) {
 	testExceptions();
 	testRteSleep();
 	testP4();
+	testMmu();
 	testOcRam();
 	testModules();
 	testRounding();

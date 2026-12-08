@@ -225,8 +225,13 @@ static inline bool sh4DataFaults(const struct SH4* S, uint32_t a, unsigned size)
 	return false;
 }
 
-static inline bool sh4DataOk(struct SH4* S, uint32_t a, unsigned size, bool write) {
+static inline bool sh4DataOk(struct SH4* S, uint32_t* a, unsigned size, bool write) {
 	(void) S, (void) a, (void) size, (void) write;
+	return true;
+}
+
+static inline bool sh4DataRmw(struct SH4* S, uint32_t* a) {
+	(void) S, (void) a;
 	return true;
 }
 
@@ -240,6 +245,11 @@ static inline bool sh4DataOk(struct SH4* S, uint32_t a, unsigned size, bool writ
 #define sh4Wr64(S, a, v) SH4_WRITE64(S, a, v)
 #define sh4FetchAddr(S, pc) (pc)
 
+static inline bool sh4FetchOk(struct SH4* S, uint32_t* pc, uint32_t spc) {
+	(void) S, (void) pc, (void) spc;
+	return true;
+}
+
 #else
 
 // A data access's address checked (3.3 and 5.6): aligned to its size, and in user mode below
@@ -249,21 +259,242 @@ static inline bool sh4DataFaults(const struct SH4* S, uint32_t a, unsigned size)
 	return (a & (size - 1)) || (user && a >= 0x80000000 && !((a >> 26) == 0x38 && !(S->mmucr & 0x200)));
 }
 
-static inline bool sh4DataOk(struct SH4* S, uint32_t a, unsigned size, bool write) {
-	if (sh4DataFaults(S, a, size)) {
-		S->tea = a;
-		sh4Exception(S, write ? SH4_EXC_ADDRESS_WRITE : SH4_EXC_ADDRESS_READ, S->at, SH4_VECTOR_GENERAL);
+// ---- The MMU (section 3 of the hardware manual)
+
+enum { SH4_TLB_V = 0x100, SH4_TLB_D = 0x4, SH4_TLB_SH = 0x2, SH4_MMUCR_AT = 0x1, SH4_MMUCR_TI = 0x4, SH4_MMUCR_SV = 0x100 };
+
+// The offset within a page, by its SZ bits (data array 1's 7 and 4): 1 KB, 4 KB, 64 KB or 1 MB
+static inline uint32_t sh4TlbOffset(uint32_t data) {
+	static const uint32_t offsets[4] = { 0x3FF, 0xFFF, 0xFFFF, 0xFFFFF };
+	return offsets[(data >> 6 & 2) | (data >> 4 & 1)];
+}
+
+// Whether an entry translates a virtual address (3.4.3): valid, the same VPN over its page's size, and the
+// same ASID as PTEH's unless the page is shared or single virtual mode leaves privileged mode's out
+static inline bool sh4TlbMatches(const struct SH4* S, const struct SH4Tlb* e, uint32_t va) {
+	if (!(e->data & SH4_TLB_V) || ((e->address ^ va) & ~sh4TlbOffset(e->data) & 0xFFFFFC00)) {
 		return false;
 	}
+	bool asid = !(e->data & SH4_TLB_SH) && (!(S->mmucr & SH4_MMUCR_SV) || !(S->regs.sr & SH4_SR_MD));
+	return !asid || ((e->address ^ S->pteh) & 0xFF) == 0;
+}
+
+// The UTLB's entry for a virtual address, or -1 (more than one matching, which the manual makes a reset,
+// gives the first). Each search moves URC on, back to 0 at URB when URB isn't 0.
+static int sh4UtlbFind(struct SH4* S, uint32_t va) {
+	uint32_t urc = ((S->mmucr >> 10) + 1) & 63, urb = (S->mmucr >> 18) & 63;
+	S->mmucr = (S->mmucr & ~0xFC00u) | (urb && urc == urb ? 0 : urc) << 10;
+	if (sh4TlbMatches(S, &S->utlb[S->utlbLast & 63], va)) {
+		return (int) (S->utlbLast & 63);
+	}
+	for (int i = 0; i < 64; ++i) {
+		if (sh4TlbMatches(S, &S->utlb[i], va)) {
+			S->utlbLast = (uint32_t) i;
+			return i;
+		}
+	}
+	return -1;
+}
+
+// The addresses the MMU translates while MMUCR.AT is set: P0 and U0 (but the operand cache's RAM at
+// H'7C000000-H'7FFFFFFF) and P3
+static inline bool sh4Translated(uint32_t va) {
+	return va < 0x7C000000 || (va >> 29) == 6;
+}
+
+// An MMU exception: PTEH's VPN and TEA say the address, then the exception as any other
+static void sh4MmuException(struct SH4* S, uint32_t va, uint32_t code, uint32_t spc, uint32_t vector) {
+	S->pteh = (S->pteh & 0xFF) | (va & 0xFFFFFC00);
+	S->tea = va;
+	sh4Exception(S, code, spc, vector);
+}
+
+// A data access through the UTLB (figure 3.10): the physical address, or false after the exception (a
+// miss; a protection violation by PR and the mode; a write to a page not yet dirty). A page mapped to
+// area 7's H'1C000000-H'1FFFFFFF reaches P4's registers.
+static bool sh4UtlbAccess(struct SH4* S, uint32_t va, bool write, uint32_t* pa) {
+	int i = sh4UtlbFind(S, va);
+	if (i < 0) {
+		sh4MmuException(S, va, write ? SH4_EXC_TLB_MISS_WRITE : SH4_EXC_TLB_MISS_READ, S->at, SH4_VECTOR_TLB_MISS);
+		return false;
+	}
+	uint32_t data = S->utlb[i].data, pr = (data >> 5) & 3;
+	bool allowed = !(S->regs.sr & SH4_SR_MD) ? pr >= 2 && (!write || pr == 3) : !write || (pr & 1);
+	if (!allowed) {
+		sh4MmuException(S, va, write ? SH4_EXC_TLB_PROTECT_WRITE : SH4_EXC_TLB_PROTECT_READ, S->at, SH4_VECTOR_GENERAL);
+		return false;
+	}
+	if (write && !(data & SH4_TLB_D)) {
+		sh4MmuException(S, va, SH4_EXC_INITIAL_PAGE_WRITE, S->at, SH4_VECTOR_GENERAL);
+		return false;
+	}
+	uint32_t offset = sh4TlbOffset(data), a = (data & 0x1FFFFC00 & ~offset) | (va & offset);
+	*pa = a >= 0x1C000000 ? a | 0xE0000000 : a;
 	return true;
 }
 
+// An ITLB entry used: LRUI (MMUCR's bits 31-26) as the table in 3.2 has it
+static void sh4ItlbUsed(struct SH4* S, unsigned i) {
+	static const uint32_t clear[4] = { 0x38, 0x06, 0x01, 0x00 }, set[4] = { 0x00, 0x20, 0x14, 0x0B };
+	uint32_t lrui = ((S->mmucr >> 26) & ~clear[i]) | set[i];
+	S->mmucr = (S->mmucr & 0x03FFFFFF) | lrui << 26;
+}
+
+// The ITLB entry an ITLB miss replaces, by LRUI (entry 0 for a setting the manual prohibits)
+static unsigned sh4ItlbVictim(const struct SH4* S) {
+	uint32_t lrui = S->mmucr >> 26;
+	if ((lrui & 0x38) == 0x38) {
+		return 0;
+	}
+	if ((lrui & 0x26) == 0x06) {
+		return 1;
+	}
+	if ((lrui & 0x15) == 0x01) {
+		return 2;
+	}
+	return (lrui & 0x0B) == 0x00 ? 3 : 0;
+}
+
+// An instruction fetch through the ITLB (figure 3.11), filled from the UTLB on a miss (3.5.4): the
+// physical address, or false after the exception (spc: where it returns to).
+static bool sh4ItlbAccess(struct SH4* S, uint32_t va, uint32_t spc, uint32_t* pa) {
+	int found = -1;
+	for (int i = 0; i < 4 && found < 0; ++i) {
+		found = sh4TlbMatches(S, &S->itlb[i], va) ? i : -1;
+	}
+	if (found < 0) {
+		int u = sh4UtlbFind(S, va);
+		if (u < 0) {
+			sh4MmuException(S, va, SH4_EXC_TLB_MISS_READ, spc, SH4_VECTOR_TLB_MISS);
+			return false;
+		}
+		found = (int) sh4ItlbVictim(S);
+		struct SH4Tlb* e = &S->itlb[found];
+		e->address = S->utlb[u].address;
+		e->data = S->utlb[u].data & 0x1FFFFDDA;  // PPN, V, SZ, PR's upper bit, C, SH
+		e->assist = S->utlb[u].assist;
+	}
+	sh4ItlbUsed(S, (unsigned) found);
+	uint32_t data = S->itlb[found].data;
+	if (!(S->regs.sr & SH4_SR_MD) && !(data & 0x40)) {
+		sh4MmuException(S, va, SH4_EXC_TLB_PROTECT_READ, spc, SH4_VECTOR_GENERAL);
+		return false;
+	}
+	uint32_t offset = sh4TlbOffset(data);
+	*pa = (data & 0x1FFFFC00 & ~offset) | (va & offset);
+	return true;
+}
+
+// An instruction's address with MMUCR.AT set, translated where the MMU translates; false after the
+// exception (spc: where it returns to)
+static inline bool sh4FetchOk(struct SH4* S, uint32_t* pc, uint32_t spc) {
+	return !(S->mmucr & SH4_MMUCR_AT) || !sh4Translated(*pc) || sh4ItlbAccess(S, *pc, spc, pc);
+}
+
+// The memory-mapped TLB arrays in P4 (3.7): the ITLB's address array at H'F2000000 and data arrays at
+// H'F3000000 (1) and H'F3800000 (2), the UTLB's at H'F6000000 and H'F7000000/H'F7800000, the entry in
+// the address's bits 9-8 or 13-8. V (and the UTLB's D) are kept in the data array, read and written from
+// either side.
+static uint32_t sh4TlbArrayRead(const struct SH4* S, uint32_t a) {
+	bool itlb = (a >> 24) == 0xF2 || (a >> 24) == 0xF3;
+	const struct SH4Tlb* e = itlb ? &S->itlb[(a >> 8) & 3] : &S->utlb[(a >> 8) & 63];
+	switch (a >> 24) {
+	case 0xF2: return (e->address & 0xFFFFFCFF) | (e->data & SH4_TLB_V);
+	case 0xF6: return (e->address & 0xFFFFFCFF) | (e->data & SH4_TLB_V) | (e->data & SH4_TLB_D) << 7;
+	}
+	return a & 0x800000 ? e->assist : e->data;
+}
+
+static void sh4TlbArrayWrite(struct SH4* S, uint32_t a, uint32_t v) {
+	switch (a >> 24) {
+	case 0xF2: {
+		struct SH4Tlb* e = &S->itlb[(a >> 8) & 3];
+		e->address = v & 0xFFFFFCFF;
+		e->data = (e->data & ~SH4_TLB_V) | (v & SH4_TLB_V);
+		return;
+	}
+	case 0xF3: {
+		struct SH4Tlb* e = &S->itlb[(a >> 8) & 3];
+		if (a & 0x800000) {
+			e->assist = v & 0xF;
+		} else {
+			e->data = v & 0x1FFFFDDA;
+		}
+		return;
+	}
+	case 0xF6:
+		if (a & 0x80) {
+			// associative: the entries that match the VPN given (with PTEH's ASID) take its D and V, the
+			// ITLB's its V; no match, no change
+			uint32_t va = v & 0xFFFFFC00;
+			for (int i = 0; i < 64; ++i) {
+				if (sh4TlbMatches(S, &S->utlb[i], va)) {
+					S->utlb[i].data = (S->utlb[i].data & ~(SH4_TLB_V | SH4_TLB_D)) | (v & SH4_TLB_V) | (v >> 7 & SH4_TLB_D);
+					break;
+				}
+			}
+			for (int i = 0; i < 4; ++i) {
+				if (sh4TlbMatches(S, &S->itlb[i], va)) {
+					S->itlb[i].data = (S->itlb[i].data & ~SH4_TLB_V) | (v & SH4_TLB_V);
+					break;
+				}
+			}
+		} else {
+			struct SH4Tlb* e = &S->utlb[(a >> 8) & 63];
+			e->address = v & 0xFFFFFCFF;
+			e->data = (e->data & ~(SH4_TLB_V | SH4_TLB_D)) | (v & SH4_TLB_V) | (v >> 7 & SH4_TLB_D);
+		}
+		return;
+	case 0xF7: {
+		struct SH4Tlb* e = &S->utlb[(a >> 8) & 63];
+		if (a & 0x800000) {
+			e->assist = v & 0xF;
+		} else {
+			e->data = v & 0x1FFFFDFF;
+		}
+		return;
+	}
+	}
+}
+
+// A data access's address checked first (3.3 and 5.6): aligned, and in user mode under H'80000000 or in
+// the store queues as SQMD allows (else an address error); then, with MMUCR.AT set, translated where the
+// MMU translates. *a becomes the address to access, or false after the exception. A store queue's
+// address goes through the UTLB's checks and stays as it is (4.7.4).
+static inline bool sh4DataOk(struct SH4* S, uint32_t* a, unsigned size, bool write) {
+	if (sh4DataFaults(S, *a, size)) {
+		S->tea = *a;
+		sh4Exception(S, write ? SH4_EXC_ADDRESS_WRITE : SH4_EXC_ADDRESS_READ, S->at, SH4_VECTOR_GENERAL);
+		return false;
+	}
+	if (!(S->mmucr & SH4_MMUCR_AT)) {
+		return true;
+	}
+	if ((*a >> 26) == 0x38) {
+		uint32_t unused;
+		return sh4UtlbAccess(S, *a, write, &unused);
+	}
+	return !sh4Translated(*a) || sh4UtlbAccess(S, *a, write, a);
+}
+
+// A read-modify-write's address (AND.B, OR.B, XOR.B, TAS.B): checked as a read, then as a write
+static inline bool sh4DataRmw(struct SH4* S, uint32_t* a) {
+	uint32_t va = *a;
+	return sh4DataOk(S, a, 1, false) && sh4DataOk(S, &va, 1, true);
+}
+
+// Whether a P4 address is one of the TLB arrays: H'F2000000-H'F3FFFFFF or H'F6000000-H'F7FFFFFF
+static inline bool sh4TlbArray(uint32_t a) {
+	return (a >> 25) == 0x79 || (a >> 25) == 0x7B;
+}
+
 // P4 (H'E0000000 up): the store queues, and the control registers: the cache and TLB controller's here,
-// the other modules' in sh4mod.inc, and any other to the machine. The cache and TLB arrays read as 0.
+// the other modules' in sh4mod.inc, and any other to the machine. The TLB arrays are the MMU's; the cache
+// arrays read as 0.
 static uint32_t sh4P4Read(struct SH4* S, uint32_t a, unsigned size) {
 	SH4_ON_OTHER(S);
 	if (a < 0xFF000000) {
-		return 0;
+		return sh4TlbArray(a) ? sh4TlbArrayRead(S, a) : 0;
 	}
 	switch (a) {
 	case 0xFF000000: return S->pteh;
@@ -295,6 +526,9 @@ static void sh4P4Write(struct SH4* S, uint32_t a, unsigned size, uint32_t v) {
 		return;
 	}
 	if (a < 0xFF000000) {
+		if (sh4TlbArray(a)) {
+			sh4TlbArrayWrite(S, a, v);
+		}
 		return;
 	}
 	switch (a) {
@@ -302,7 +536,20 @@ static void sh4P4Write(struct SH4* S, uint32_t a, unsigned size, uint32_t v) {
 	case 0xFF000004: S->ptel = v & 0x1FFFFDFF; return;
 	case 0xFF000008: S->ttb = v; return;
 	case 0xFF00000C: S->tea = v; return;
-	case 0xFF000010: S->mmucr = v & 0xFCFCFF05; return;  // TI (bit 2) reads as 0: it only invalidates
+	case 0xFF000010:
+		// TI (bit 2) invalidates every TLB entry and reads as 0. The machine is told to look again: a
+		// recompiler that runs untranslated code hands over while AT is set.
+		if (v & SH4_MMUCR_TI) {
+			for (int i = 0; i < 64; ++i) {
+				S->utlb[i].data &= ~SH4_TLB_V;
+			}
+			for (int i = 0; i < 4; ++i) {
+				S->itlb[i].data &= ~SH4_TLB_V;
+			}
+		}
+		S->mmucr = v & 0xFCFCFF01;
+		S->nextEvent = S->cycles;
+		return;
 	case 0xFF00001C: S->ccr = v & 0x89AF; return;
 	case 0xFF000020: S->tra = v & 0x3FC; return;
 	case 0xFF000024: S->expevt = v & 0xFFF; return;
@@ -431,13 +678,13 @@ static inline void sh4Wr64(struct SH4* S, uint32_t a, uint64_t v) {
 #define LOAD(size, bits, address, dst)                    \
 	do {                                                  \
 		uint32_t a_ = (address);                          \
-		if (!sh4DataOk(S, a_, size, false)) return false; \
+		if (!sh4DataOk(S, &a_, size, false)) return false; \
 		dst = sh4Rd##bits(S, a_);                         \
 	} while (0)
 #define STORE(size, bits, address, value)                \
 	do {                                                 \
 		uint32_t a_ = (address);                         \
-		if (!sh4DataOk(S, a_, size, true)) return false; \
+		if (!sh4DataOk(S, &a_, size, true)) return false; \
 		sh4Wr##bits(S, a_, value);                       \
 	} while (0)
 
@@ -851,8 +1098,11 @@ static bool sh4Execute(struct SH4* S, uint32_t pc, uint32_t op, bool slot);
 // A delayed branch's slot: the instruction after the branch at pc. Returns false if it took an exception,
 // which returns to the branch.
 static bool sh4Slot(struct SH4* S, uint32_t pc) {
-	uint32_t op = SH4_FETCH(S, sh4FetchAddr(S, pc + 2));
-	return sh4Execute(S, pc + 2, op, true);
+	uint32_t a = pc + 2;
+	if (!sh4FetchOk(S, &a, pc)) {
+		return false;
+	}
+	return sh4Execute(S, pc + 2, SH4_FETCH(S, sh4FetchAddr(S, a)), true);
 }
 
 #define RN S->regs.r[(op >> 8) & 15]
@@ -1032,17 +1282,18 @@ static bool sh4Execute(struct SH4* S, uint32_t pc, uint32_t op, bool slot) {
 	case SH4_OP_EXTUW: RN = RM & 0xFFFF; break;
 	case SH4_OP_MACL: {
 		// @Rn first, then @Rm (with n = m, the second read is the next longword)
-		uint32_t an = RN, am, x, y;
-		if (!sh4DataOk(S, an, 4, false)) {
+		uint32_t an = RN, am, pn = an, pm, x, y;
+		if (!sh4DataOk(S, &pn, 4, false)) {
 			return false;
 		}
 		am = N == M ? an + 4 : RM;
-		if (!sh4DataOk(S, am, 4, false)) {
+		pm = am;
+		if (!sh4DataOk(S, &pm, 4, false)) {
 			return false;
 		}
-		x = sh4Rd32(S, an);
+		x = sh4Rd32(S, pn);
 		RN = an + 4;
-		y = sh4Rd32(S, am);
+		y = sh4Rd32(S, pm);
 		RM = am + 4;
 		int64_t p = (int64_t) (int32_t) x * (int32_t) y;
 		if (S->regs.sr & SH4_SR_S) {
@@ -1064,17 +1315,18 @@ static bool sh4Execute(struct SH4* S, uint32_t pc, uint32_t op, bool slot) {
 		break;
 	}
 	case SH4_OP_MACW: {
-		uint32_t an = RN, am, x, y;
-		if (!sh4DataOk(S, an, 2, false)) {
+		uint32_t an = RN, am, pn = an, pm, x, y;
+		if (!sh4DataOk(S, &pn, 2, false)) {
 			return false;
 		}
 		am = N == M ? an + 2 : RM;
-		if (!sh4DataOk(S, am, 2, false)) {
+		pm = am;
+		if (!sh4DataOk(S, &pm, 2, false)) {
 			return false;
 		}
-		x = sh4Rd16(S, an);
+		x = sh4Rd16(S, pn);
 		RN = an + 2;
-		y = sh4Rd16(S, am);
+		y = sh4Rd16(S, pm);
 		RM = am + 2;
 		int32_t p = (int32_t) (int16_t) x * (int16_t) y;
 		if (S->regs.sr & SH4_SR_S) {
@@ -1122,7 +1374,7 @@ static bool sh4Execute(struct SH4* S, uint32_t pc, uint32_t op, bool slot) {
 	case SH4_OP_ANDI: R0 &= UIMM; break;
 	case SH4_OP_ANDM: {
 		uint32_t a = S->regs.gbr + R0, v;
-		if (!sh4DataOk(S, a, 1, false) || !sh4DataOk(S, a, 1, true)) {
+		if (!sh4DataRmw(S, &a)) {
 			return false;
 		}
 		v = sh4Rd8(S, a);
@@ -1134,7 +1386,7 @@ static bool sh4Execute(struct SH4* S, uint32_t pc, uint32_t op, bool slot) {
 	case SH4_OP_ORI: R0 |= UIMM; break;
 	case SH4_OP_ORM: {
 		uint32_t a = S->regs.gbr + R0, v;
-		if (!sh4DataOk(S, a, 1, false) || !sh4DataOk(S, a, 1, true)) {
+		if (!sh4DataRmw(S, &a)) {
 			return false;
 		}
 		v = sh4Rd8(S, a);
@@ -1143,7 +1395,7 @@ static bool sh4Execute(struct SH4* S, uint32_t pc, uint32_t op, bool slot) {
 	}
 	case SH4_OP_TAS: {
 		uint32_t a = RN, v;
-		if (!sh4DataOk(S, a, 1, false) || !sh4DataOk(S, a, 1, true)) {
+		if (!sh4DataRmw(S, &a)) {
 			return false;
 		}
 		v = sh4Rd8(S, a);
@@ -1163,7 +1415,7 @@ static bool sh4Execute(struct SH4* S, uint32_t pc, uint32_t op, bool slot) {
 	case SH4_OP_XORI: R0 ^= UIMM; break;
 	case SH4_OP_XORM: {
 		uint32_t a = S->regs.gbr + R0, v;
-		if (!sh4DataOk(S, a, 1, false) || !sh4DataOk(S, a, 1, true)) {
+		if (!sh4DataRmw(S, &a)) {
 			return false;
 		}
 		v = sh4Rd8(S, a);
@@ -1343,7 +1595,12 @@ static bool sh4Execute(struct SH4* S, uint32_t pc, uint32_t op, bool slot) {
 	case SH4_OP_LDSPR: S->regs.pr = RN; break;
 	case SH4_OP_LDSFPSCR: sh4SetFPSCR(S, RN); break;
 	case SH4_OP_LDSFPUL: S->regs.fpul = RN; break;
-	case SH4_OP_LDTLB: break;  // the TLB isn't modelled yet
+	case SH4_OP_LDTLB:
+#ifndef SH4_FLAT
+		// PTEH, PTEL and PTEA into the UTLB entry MMUCR.URC names (3.6.1)
+		S->utlb[(S->mmucr >> 10) & 63] = (struct SH4Tlb) { S->pteh & 0xFFFFFCFF, S->ptel & 0x1FFFFDFF, S->ptea & 0xF };
+#endif
+		break;
 	case SH4_OP_MOVCAL: STORE(4, 32, RN, R0); break;
 	case SH4_OP_NOP:
 	case SH4_OP_OCBI:
@@ -1359,8 +1616,15 @@ static bool sh4Execute(struct SH4* S, uint32_t pc, uint32_t op, bool slot) {
 				sh4Exception(S, SH4_EXC_ADDRESS_READ, S->at, SH4_VECTOR_GENERAL);
 				return false;
 			}
+			// With MMUCR.AT set, the UTLB gives the address instead, checked as a read (4.6.5)
 			unsigned q = (RN >> 5) & 1;
 			uint32_t a = (S->qacr[q] & 0x1C) << 24 | (RN & 0x03FFFFE0);
+			if (S->mmucr & SH4_MMUCR_AT) {
+				if (!sh4UtlbAccess(S, RN, false, &a)) {
+					return false;
+				}
+				a &= 0x1FFFFFE0;
+			}
 #ifdef SH4_SQ_BURST
 			SH4_SQ_BURST(S, a, S->sq[q]);
 #else
@@ -1454,7 +1718,7 @@ static bool sh4Execute(struct SH4* S, uint32_t pc, uint32_t op, bool slot) {
 	case SH4_OP_FMOVLDP: {
 		uint32_t a = id == SH4_OP_FMOVLD0 ? R0 + RM : RM;
 		if (SZ_SET) {
-			if (!sh4DataOk(S, a, 8, false)) {
+			if (!sh4DataOk(S, &a, 8, false)) {
 				return false;
 			}
 			uint64_t v = sh4Rd64(S, a);
@@ -1476,8 +1740,8 @@ static bool sh4Execute(struct SH4* S, uint32_t pc, uint32_t op, bool slot) {
 	case SH4_OP_FMOVSTM:
 	case SH4_OP_FMOVST0: {
 		unsigned size = SZ_SET ? 8 : 4;
-		uint32_t a = id == SH4_OP_FMOVST0 ? R0 + RN : id == SH4_OP_FMOVSTM ? RN - size : RN;
-		if (!sh4DataOk(S, a, size, true)) {
+		uint32_t va = id == SH4_OP_FMOVST0 ? R0 + RN : id == SH4_OP_FMOVSTM ? RN - size : RN, a = va;
+		if (!sh4DataOk(S, &a, size, true)) {
 			return false;
 		}
 		if (SZ_SET) {
@@ -1487,7 +1751,7 @@ static bool sh4Execute(struct SH4* S, uint32_t pc, uint32_t op, bool slot) {
 			sh4Wr32(S, a, FRM);
 		}
 		if (id == SH4_OP_FMOVSTM) {
-			RN = a;
+			RN = va;
 		}
 		break;
 	}
@@ -1734,5 +1998,8 @@ static void sh4Step(struct SH4* S) {
 		return;
 	}
 #endif
-	sh4Execute(S, pc, SH4_FETCH(S, sh4FetchAddr(S, pc)), false);
+	uint32_t a = pc;
+	if (sh4FetchOk(S, &a, pc)) {
+		sh4Execute(S, pc, SH4_FETCH(S, sh4FetchAddr(S, a)), false);
+	}
 }
