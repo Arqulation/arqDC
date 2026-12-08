@@ -1116,6 +1116,160 @@ static void emitExecute(struct Compiler* c, const struct Inst* in) {
 	xJcc(e, CC_NE, c->jit->dispatchKey);
 }
 
+// The FPU's register fields in the CPU state.
+#define FR(n) (OFF(cpu.regs.fr) + 4 * (n))
+#define XF(n) (OFF(cpu.regs.xf) + 4 * (n))
+
+// Where FMOV's register n is with FPSCR.SZ set: DRn's first half for an even n, XDn's for an odd one.
+static int32_t pairField(int n) {
+	return n & 1 ? XF(n & 14) : FR(n & 14);
+}
+
+// An FPU access's address into ecx: FMOV's @Rm, @Rm+, @(R0,Rm), @Rn, @-Rn (less size) or @(R0,Rn).
+static void fpuAddress(struct Compiler* c, const struct Inst* in, int size) {
+	struct Emitter* e = &c->e;
+	switch (in->id) {
+	case SH4_OP_FMOVLD:
+	case SH4_OP_FMOVLDP:
+		loadGuest(c, RCX, in->m);
+		break;
+	case SH4_OP_FMOVLD0:
+		loadGuest(c, RCX, in->m);
+		xLea(e, 4, RCX, MI(RCX, hostReg[0], 1, 0));
+		break;
+	case SH4_OP_FMOVST:
+		loadGuest(c, RCX, in->n);
+		break;
+	case SH4_OP_FMOVSTM:
+		loadGuest(c, RCX, in->n);
+		xLea(e, 4, RCX, M(RCX, -size));
+		break;
+	default:  // FMOVST0
+		loadGuest(c, RCX, in->n);
+		xLea(e, 4, RCX, MI(RCX, hostReg[0], 1, 0));
+		break;
+	}
+}
+
+// One 32-bit FPU load or store through the memory routine: to or from the field at offset (the address
+// in ecx, plus 4 for a pair's second half).
+static void fpuAccess(struct Compiler* c, const struct Inst* in, int32_t field, int plus) {
+	struct Emitter* e = &c->e;
+	if (plus) {
+		xLea(e, 4, RCX, M(RCX, plus));
+	}
+	if (!in->load) {
+		xLoad(e, 4, RDX, M(R15, field));
+	}
+	xCall(e, memRoutine(c, in->load ? MEM_LOAD32 : MEM_STORE32));
+	jitRecordSite(c->block, (uint32_t) (e->p - c->block->entry), in->address, in->address);
+	if (in->load) {
+		xStore(e, 4, M(R15, field), RAX);
+	}
+}
+
+// What an FPU load or store does to its address register afterwards.
+static void fpuWriteBack(struct Compiler* c, const struct Inst* in, int size) {
+	if (in->id == SH4_OP_FMOVLDP) {
+		xAluI(&c->e, X_ADD, 4, guest(in->m), size);
+	} else if (in->id == SH4_OP_FMOVSTM) {
+		xAluI(&c->e, X_SUB, 4, guest(in->n), size);
+	}
+}
+
+// An FPU move, compiled (I_FPU). Its clocks are counted on the compiled path; the other path is
+// emitExecute()'s, where sh4Execute() counts them.
+static void emitFpu(struct Compiler* c, const struct Inst* in) {
+	struct Emitter* e = &c->e;
+	uint8_t* slow[3];
+	int slowCount = 0;
+	clobberFlags(c);
+	flushPending(c);
+	if (in->id == SH4_OP_PREF) {
+		// Only a store queue's address does anything (the operand cache isn't a cache here)
+		loadGuest(c, RAX, in->n);
+		xShiftI(e, X_SHR, 4, R(RAX), 26);
+		xAluI(e, X_CMP, 4, R(RAX), 0x38);
+		slow[slowCount++] = xJcc(e, CC_E, NULL);
+	} else {
+		xTestI(e, 4, M(R15, OFF(cpu.regs.sr)), SH4_SR_FD);
+		slow[slowCount++] = xJcc(e, CC_NE, NULL);
+	}
+	xLea(e, 4, R14, M(R14, in->clocks));
+	int n = in->n, m = in->m;
+	uint8_t* done[2];
+	int doneCount = 0;
+	switch (in->id) {
+	case SH4_OP_PREF:
+		break;
+	case SH4_OP_FLDI0:
+	case SH4_OP_FLDI1:
+		xStoreI(e, 4, M(R15, FR(n)), in->id == SH4_OP_FLDI1 ? 0x3F800000 : 0);
+		break;
+	case SH4_OP_FLDS:
+		xLoad(e, 4, RAX, M(R15, FR(n)));
+		xStore(e, 4, M(R15, OFF(cpu.regs.fpul)), RAX);
+		break;
+	case SH4_OP_FSTS:
+		xLoad(e, 4, RAX, M(R15, OFF(cpu.regs.fpul)));
+		xStore(e, 4, M(R15, FR(n)), RAX);
+		break;
+	case SH4_OP_LDSFPUL:
+		loadGuest(c, RAX, n);
+		xStore(e, 4, M(R15, OFF(cpu.regs.fpul)), RAX);
+		break;
+	case SH4_OP_STSFPUL:
+		xLoad(e, 4, RAX, M(R15, OFF(cpu.regs.fpul)));
+		storeGuest(c, n, RAX);
+		break;
+	case SH4_OP_FSCHG:
+		xAluI(e, X_XOR, 4, M(R15, OFF(cpu.regs.fpscr)), SH4_FPSCR_SZ);
+		break;
+	default: {
+		// FMOV, by FPSCR.SZ: one register or a pair
+		xTestI(e, 4, M(R15, OFF(cpu.regs.fpscr)), SH4_FPSCR_SZ);
+		uint8_t* pair = xJcc(e, CC_NE, NULL);
+		if (in->id == SH4_OP_FMOV) {
+			xLoad(e, 4, RAX, M(R15, FR(m)));
+			xStore(e, 4, M(R15, FR(n)), RAX);
+		} else {
+			fpuAddress(c, in, 4);
+			fpuAccess(c, in, in->load ? FR(n) : FR(m), 0);
+			fpuWriteBack(c, in, 4);
+		}
+		done[doneCount++] = xJmp(e, NULL);
+		patchHere(e, pair);
+		if (in->id == SH4_OP_FMOV) {
+			xLoad(e, 8, RAX, M(R15, pairField(m)));
+			xStore(e, 8, M(R15, pairField(n)), RAX);
+		} else {
+			// a pair is two longwords, the even register's first; an address that isn't a multiple
+			// of 8 is the exact CPU's address error
+			fpuAddress(c, in, 8);
+			xTestI(e, 1, R(RCX), 7);
+			uint8_t* aligned = xJcc(e, CC_E, NULL);
+			xLea(e, 4, R14, M(R14, -in->clocks));
+			slow[slowCount++] = xJmp(e, NULL);
+			patchHere(e, aligned);
+			int32_t field = in->load ? pairField(n) : pairField(m);
+			fpuAccess(c, in, field, 0);
+			fpuAddress(c, in, 8);
+			fpuAccess(c, in, field + 4, 4);
+			fpuWriteBack(c, in, 8);
+		}
+		break;
+	}
+	}
+	done[doneCount++] = xJmp(e, NULL);
+	for (int i = 0; i < slowCount; ++i) {
+		patchHere(e, slow[i]);
+	}
+	emitExecute(c, in);
+	for (int i = 0; i < doneCount; ++i) {
+		patchHere(e, done[i]);
+	}
+}
+
 // An instruction left to the exact CPU: it runs it, and any after it that compiled code can't, and
 // compiled code goes on where it got to.
 static void emitStepExit(struct Compiler* c, const struct Inst* in) {
@@ -1271,6 +1425,9 @@ static void emitOne(struct Compiler* c, const struct Inst* in, int index) {
 		return;
 	case I_EXEC:
 		emitExecute(c, in);
+		return;
+	case I_FPU:
+		emitFpu(c, in);
 		return;
 	default:
 		break;

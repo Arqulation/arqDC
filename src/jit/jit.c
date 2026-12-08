@@ -1185,6 +1185,30 @@ void jitDecode(struct DC* dc, struct Inst* in, uint32_t address, uint16_t opcode
 		in->kind = I_MEM;
 		break;
 	}
+	case SH4_OP_FMOVLD:
+	case SH4_OP_FMOVLD0:
+	case SH4_OP_FMOVLDP:
+		in->load = true;
+		in->size = 4;
+		in->kind = slot ? I_EXEC : I_FPU;
+		break;
+	case SH4_OP_FMOVST:
+	case SH4_OP_FMOVSTM:
+	case SH4_OP_FMOVST0:
+		in->size = 4;
+		in->kind = slot ? I_EXEC : I_FPU;
+		break;
+	case SH4_OP_FMOV:
+	case SH4_OP_FLDI0:
+	case SH4_OP_FLDI1:
+	case SH4_OP_FLDS:
+	case SH4_OP_FSTS:
+	case SH4_OP_LDSFPUL:
+	case SH4_OP_STSFPUL:
+	case SH4_OP_FSCHG:
+	case SH4_OP_PREF:
+		in->kind = slot ? I_EXEC : I_FPU;
+		break;
 	case SH4_OP_BF:
 	case SH4_OP_BT:
 	case SH4_OP_BFS:

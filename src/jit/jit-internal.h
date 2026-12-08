@@ -41,6 +41,10 @@ enum InstKind {
 	I_BRANCH,
 	// Run on the exact CPU's sh4Execute(), with compiled code on either side (jitHelperExecute)
 	I_EXEC,
+	// An FPU move (FMOV and its loads and stores, FLDI0, FLDI1, FLDS, FSTS, LDS and STS FPUL, FSCHG) or
+	// PREF: compiled, with FPSCR.SZ looked at as it runs, and left to sh4Execute() as I_EXEC is when
+	// SR.FD is set (or a pair's address isn't a multiple of 8, or PREF sends a store queue)
+	I_FPU,
 	// Writes SR: run on the exact CPU, compiled code going on after it unless the exact CPU has to
 	// take over (jitHelperSystem)
 	I_SYSTEM,
