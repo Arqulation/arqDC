@@ -141,3 +141,17 @@ if(ARQ_DC_GPU)
 endif()
 set_target_properties(arq_dc_libretro PROPERTIES PREFIX "" C_VISIBILITY_PRESET hidden LINKER_LANGUAGE ${ARQ_DC_LINKER_LANGUAGE})
 target_link_options(arq_dc_libretro PRIVATE -Wl,--version-script=${ARQULATORS_LINK_SCRIPT} -Wl,--no-undefined)
+
+# arq_dc, the standalone app: Arqulators' (arqulators/app) with the core linked in, named by app.cmake
+option(ARQ_DC_APP "Build arq_dc, the standalone SDL2 app" OFF)
+if(ARQ_DC_APP)
+	set(APP_LIBS arq_dc arq_dc_disc arqulators-libretro)
+	if(ARQ_DC_GPU)
+		list(APPEND APP_LIBS arq_dc_gpu)
+	endif()
+	arqulators_app(arq_dc-app DESCRIPTOR ${CMAKE_CURRENT_SOURCE_DIR}/app.cmake
+		SOURCES libretro/libretro.c libretro/controls.c libretro/vmu.c app/hooks.c
+		INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/libretro
+		LIBS ${APP_LIBS} VULKAN_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/arqulators/deps/vulkan/include)
+	set_target_properties(arq_dc-app PROPERTIES LINKER_LANGUAGE ${ARQ_DC_LINKER_LANGUAGE})
+endif()
