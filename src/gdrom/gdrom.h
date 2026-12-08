@@ -103,6 +103,9 @@ struct GDROM {
 	uint32_t playFad, playEnd, playStart;
 	uint64_t playClock;
 	uint8_t playRepeat, audioStatus;
+	// The sector CD-DA's samples come from: its frame address + 1 (0 for none), and its bytes
+	uint32_t audioSector;
+	uint8_t audio[2352];
 	// When each event comes (GDROM_NEVER for none), the earliest
 	uint64_t eventAt[GDROM_EVENT_COUNT];
 	uint64_t nextEvent;

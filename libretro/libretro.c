@@ -47,8 +47,7 @@ static int discs, discIndex, listed;
 static char added[8][4096];
 static bool lidOpen;
 static uint32_t frame[DC_SHOT_MAX];
-static int16_t silence[2 * (SAMPLE_RATE / 59 + 1)];
-static double samplesOwed;
+static int16_t sound[2 * AICA_OUT_MAX];
 // The part of the frame's width the picture takes (for where the gun points), and the frame's shape
 static double shown = 1;
 static float aspect = 4.0f / 3.0f;
@@ -216,6 +215,44 @@ static bool showOptions(void) {
 	return true;
 }
 
+// ---- The flash: the console's settings, kept in <saves>/arqDC/dc_flash.bin once the console changes
+// them (the system folder's dc/dc_flash.bin is only read), saved as the VMUs are
+
+static char flashPath[4096];
+static bool flashDirty;
+static unsigned flashQuiet;
+
+static void openFlash(void) {
+	const char* saves = NULL;
+	flashPath[0] = 0;
+	flashDirty = false;
+	if (environ_cb(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, &saves) && saves && saves[0]) {
+		snprintf(flashPath, sizeof(flashPath), "%s/arqDC/dc_flash.bin", saves);
+	}
+	size_t size;
+	uint8_t* data = flashPath[0] ? arqReadFile(flashPath, &size) : NULL;
+	if (data && !dcLoadFlash(dc, data, size) && log_cb) {
+		log_cb(RETRO_LOG_WARN, "arqDC: %s isn't 128 KB; the system folder's flash is used\n", flashPath);
+	}
+	free(data);
+}
+
+static void saveFlash(bool now) {
+	if (dc->flashChip.changed) {
+		dc->flashChip.changed = false;
+		flashDirty = true;
+		flashQuiet = 0;
+	} else if (flashDirty) {
+		++flashQuiet;
+	}
+	if (flashDirty && (now || flashQuiet >= 120)) {
+		flashDirty = false;
+		if (flashPath[0] && !vmuWriteWhole(flashPath, dc->flash, DC_FLASH_SIZE) && log_cb) {
+			log_cb(RETRO_LOG_ERROR, "arqDC: couldn't save the flash in %s\n", flashPath);
+		}
+	}
+}
+
 // The screen shown: port A's first VMU's, if it has one
 static const uint8_t* shownVmu(void) {
 	for (unsigned socket = 0; dc && socket < MAPLE_SOCKETS; ++socket) {
@@ -368,7 +405,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 		}
 	}
 	vmuOpen(dc, environ_cb, log_cb, name[0] ? name : NULL);
-	samplesOwed = 0;
+	openFlash();
 	shown = 1;
 	aspect = 4.0f / 3.0f;
 	return true;
@@ -382,6 +419,7 @@ bool retro_load_game_special(unsigned type, const struct retro_game_info* info, 
 void retro_unload_game(void) {
 	if (dc) {
 		vmuSave(dc, true);
+		saveFlash(true);
 	}
 	controlsStop();
 	dcDestroy(dc);
@@ -402,6 +440,7 @@ void retro_run(void) {
 		dcRunFrame(dc);
 		controlsRumble(dc);
 		vmuSave(dc, false);
+		saveFlash(false);
 	}
 	unsigned width = WIDTH, height = HEIGHT;
 	if (!dc || !dcFramebuffer(dc, frame, &width, &height) || width > MAX_WIDTH || height > MAX_HEIGHT) {
@@ -429,10 +468,10 @@ void retro_run(void) {
 		environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &geometry);
 	}
 	video_cb(frame, frameWidth, height, frameWidth * sizeof(frame[0]));
-	samplesOwed += SAMPLE_RATE / FPS;
-	size_t samples = (size_t) samplesOwed;
-	samplesOwed -= (double) samples;
-	audio_batch_cb(silence, samples);
+	size_t samples = dcTakeAudio(dc, sound, AICA_OUT_MAX);
+	if (samples) {
+		audio_batch_cb(sound, samples);
+	}
 }
 
 size_t retro_serialize_size(void) {

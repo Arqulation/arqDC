@@ -9,6 +9,7 @@
 #include "libretro.h"
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 // On loading: every socket's VMU read from its file, or formatted as a new one when there is none.
@@ -18,6 +19,10 @@ void vmuOpen(struct DC* dc, retro_environment_t environment, retro_log_printf_t 
 // Every frame (now false): a VMU written to is saved once it has been left alone for two seconds; on
 // unloading (now true), at once.
 void vmuSave(struct DC* dc, bool now);
+
+// A file written whole, through a second file (path.part) so that a write cut short leaves the old
+// one (the flash's file too). False when it couldn't be.
+bool vmuWriteWhole(const char* path, const uint8_t* data, size_t size);
 
 // Where the screen goes
 enum { VMU_SCREEN_OFF, VMU_SCREEN_TOP_LEFT, VMU_SCREEN_TOP_RIGHT, VMU_SCREEN_BOTTOM_LEFT, VMU_SCREEN_BOTTOM_RIGHT, VMU_SCREEN_BESIDE };

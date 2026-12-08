@@ -15,12 +15,14 @@
 //   HOLLY_RENDER(H)       STARTRENDER was written: hollyRender() with the machine's struct HollyCore
 //   HOLLY_GD_DMA(H)       the GD-DMA has started: the machine moves what the drive has read, with
 //                         hollyGdWants() and hollyGdMoved(), now and whenever the drive reads more
+//   HOLLY_G2_DMA(H, c)    G2 DMA channel c (0 the AICA's) has started: the machine moves its data, as
+//                         its registers give it, and says how many of the CPU's clocks that takes
 // and calls hollyReset() at power-on, hollyEvents() when HOLLY_NOW() reaches H->nextEvent, and
 // hollySbRead/Write() and hollyPvrRead/Write() for the registers (32-bit accesses; the machine answers
 // for addresses these say they don't know).
 //
-// Register names are the manual's (SB_ for the system block). Not here yet: the G2 and PVR DMA engines,
-// the YUV converter, the light gun latch.
+// Register names are the manual's (SB_ for the system block). Not here yet: the PVR DMA engine and the
+// sort DMA, the YUV converter, the light gun latch.
 
 #ifndef HOLLY_NEVER
 #define HOLLY_NEVER UINT64_MAX
@@ -252,6 +254,32 @@ static void hollyMapleEnd(struct Holly* H) {
 	hollyRaise(H, HOLLY_INT_MAPLE_DMA);
 }
 
+// The G2 DMA (KallistiOS's g2dma.c): a channel's SB_ADST written 1 with its SB_ADEN set starts it;
+// the machine moves SB_ADLEN's bytes between system memory (SB_ADSTAR) and the G2 bus (SB_ADSTAG), the
+// way SB_ADDIR says (0: to the G2 bus), all at once. At its end SB_ADST is 0, the counters have moved
+// on, SB_ADEN is cleared if SB_ADLEN's bit 31 asked for that, and the channel's interrupt comes.
+static void hollyG2Start(struct Holly* H, unsigned c) {
+	uint32_t base = SB_ADSTAG + c * SB_G2_CHANNEL;
+	if (!(HOLLY_SB(H, base + SB_G2_EN) & 1) || (HOLLY_SB(H, base + SB_G2_ST) & 1)) {
+		return;
+	}
+	HOLLY_SB(H, base + SB_G2_ST) = 1;
+	hollyAt(H, HOLLY_EVENT_G2_DMA + c, HOLLY_NOW(H) + HOLLY_G2_DMA(H, c));
+}
+
+static void hollyG2End(struct Holly* H, unsigned c) {
+	uint32_t base = SB_ADSTAG + c * SB_G2_CHANNEL, counters = SB_ADSTAGD + 0x10 * c;
+	uint32_t length = HOLLY_SB(H, base + SB_G2_LEN) & 0x01FFFFE0;
+	HOLLY_SB(H, counters) = HOLLY_SB(H, base + SB_G2_STAG) + length;
+	HOLLY_SB(H, counters + 4) = HOLLY_SB(H, base + SB_G2_STAR) + length;
+	HOLLY_SB(H, counters + 8) = 0;
+	HOLLY_SB(H, base + SB_G2_ST) = 0;
+	if (HOLLY_SB(H, base + SB_G2_LEN) >> 31) {
+		HOLLY_SB(H, base + SB_G2_EN) = 0;
+	}
+	hollyRaise(H, HOLLY_INT_AICA_DMA + c);
+}
+
 // A render's end: the ISP, the TSP and the video's end-of-render interrupts. Nothing is drawn yet.
 static void hollyRenderEnd(struct Holly* H) {
 	hollyRaise(H, HOLLY_INT_RENDER_ISP);
@@ -346,6 +374,7 @@ static void hollyEvents(struct Holly* H) {
 			case HOLLY_EVENT_CH2_DMA: hollyCh2End(H); break;
 			case HOLLY_EVENT_MAPLE_DMA: hollyMapleEnd(H); break;
 			case HOLLY_EVENT_RENDER: hollyRenderEnd(H); break;
+			default: hollyG2End(H, i - HOLLY_EVENT_G2_DMA); break;
 			}
 		}
 	}
@@ -583,6 +612,15 @@ static bool hollySbWrite(struct Holly* H, uint32_t r, uint32_t v) {
 		// a start, when SB_GDEN allows it; a 0 is ignored
 		if (v & 1) {
 			hollyGdStart(H);
+		}
+		return true;
+	case SB_ADSTAG + SB_G2_ST:
+	case SB_ADSTAG + SB_G2_CHANNEL + SB_G2_ST:
+	case SB_ADSTAG + 2 * SB_G2_CHANNEL + SB_G2_ST:
+	case SB_ADSTAG + 3 * SB_G2_CHANNEL + SB_G2_ST:
+		// a start, when the channel's SB_ADEN allows it; a 0 is ignored
+		if (v & 1) {
+			hollyG2Start(H, (r - SB_ADSTAG) / SB_G2_CHANNEL);
 		}
 		return true;
 	case SB_GDEN:

@@ -92,7 +92,23 @@ the main CPU's line from MCIEB, the levels from SCILV0-2 (sources 7-10 sharing b
 ended by M, the data interrupt as the only bit a write to SCIPD sets, and RP; the ARM's clock against
 the machine's; and the ARM running KallistiOS's timer (`sound/arm/crt0.s` and `aica.c`, hand-assembled):
 held in reset by ARMRST, then let go, it counts 4410 FIQs of timer A in a second, and stops when held
-again. It needs nothing outside the repository.
+again. The real-time clock, from the system architecture manual (4.2.3.1): protected until EN is set,
+written lower half first, protected again by the upper half, counting seconds. Then the sound, against
+the AICA manual: 16-bit PCM looped (LSA to LEA, the loop flag LP, the position CA, the envelope's phase
+SGC) and its release taking the table's time; an octave down giving the samples between; ADPCM decoded
+by the manual's formula and Table 2 (the first codes' values and the quantized width after them, and
+the end at LEA); a decay's time from its table; the DSP's memory format (the floating pack and unpack
+of a few values), a two-step program sending MIXS to EFREG and out through EFSDL, and CD-DA through
+EXTS to both sides. It needs nothing outside the repository.
+
+## flashtest
+
+The flash against AMD's Am29LV001B datasheet (publication 21557): reads as an array, the unlock cycles
+and autoselect (the maker and device codes), a byte programmed (only clearing bits, the status during
+the program: DQ7 inverted, DQ6 toggling), unlock bypass, a sector erase (the sector erase timer on DQ3,
+another sector added in its window and one after it ignored, every byte ones after), erase suspend
+(the other sectors reading) and resume, an erase broken off in its timer, a broken unlock sequence, a
+chip erase, and reset. It needs nothing outside the repository.
 
 ## mapletest
 

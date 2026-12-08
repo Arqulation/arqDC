@@ -21,8 +21,10 @@ It is at the start. What there is:
   its ARM7DI (Arqulators' ARM core) with the timers and interrupts; the Maple bus with its devices
   (below), and the light gun's latch in the video timing; and the GD-ROM drive with its packet commands
   and the GD-DMA. The BIOS sets everything up, starts its sound driver on the ARM, reads the controllers, draws
-  its boot logo and menus, and boots a disc: it checks it, loads its program and runs it. The flash's
-  writes aren't in yet, so the BIOS asks for the date at every boot. The AICA's sound is next.
+  its boot logo and menus, and boots a disc: it checks it, loads its program and runs it. The flash
+  takes its commands (AMD's), so the BIOS keeps its settings. The AICA's sound: its 64 slots (16- and
+  8-bit PCM and ADPCM, the envelopes, the LFO, the filter), the DSP, the mix and the drive's CD-DA, with
+  the G2 DMA that games feed it through.
 - **Disc images** (`src/disc/`): `.gdi` and DiscJuggler's `.cdi` (in a `.zip` too), GD-ROM and CD
   `.chd`, the CD images Arqulators' disc library reads (`.cue`, `.iso`, `.ccd`, `.mds`, `.ecm`), and
   `.m3u` for several discs, changed through the frontend's disk control.
@@ -32,9 +34,9 @@ It is at the start. What there is:
   its clock) and the vibration pack in the sockets.
 - **The libretro core**, which loads and runs that machine with the disc it is given (or none) and the
   devices the frontend chooses, keeps the VMUs in files, gives the vibration to the frontend's rumble
-  and shows its framebuffer (no sound yet), with the VMU's screen on it if asked; **dcrun**, which runs it
-  headless, says where the CPU got to, can save the framebuffer, press buttons, show the drive's packets
-  and show a VMU's screen; and **gdinfo**, which shows what the drive reads from an image.
+  and shows its framebuffer and plays its sound, with the VMU's screen on it if asked; **dcrun**, which
+  runs it headless, says where the CPU got to, can save the framebuffer and the sound, press buttons,
+  show the drive's packets, the AICA's register writes and a VMU's screen; and **gdinfo**, which shows what the drive reads from an image.
 
 `docs/PLAN.md` is the plan: what comes next and in what order. `docs/OPEN.md` lists the questions the
 manuals leave open and what was chosen for each.
@@ -49,8 +51,9 @@ cmake --build build
 
 This builds `arq_dc_libretro.so`, `dcrun`, `gdinfo`, the SH-4's tests `sh4test`, `sh4sst` and
 `fscatest`, Holly's `hollytest`, the renderer's `coretest`, the AICA's `aicatest`, Maple's `mapletest`,
-the drive's `gdromtest` and the image reader's `gdimagetest`. `ctest` in the build folder runs
-`sh4test`, `hollytest`, `coretest`, `aicatest`, `mapletest`, `gdromtest` and `gdimagetest`; `sh4sst` too
+the drive's `gdromtest`, the image reader's `gdimagetest` and the flash's `flashtest`. `ctest` in the
+build folder runs `sh4test`, `hollytest`, `coretest`, `aicatest`, `mapletest`, `gdromtest`,
+`gdimagetest` and `flashtest`; `sh4sst` too
 when CMake was given `-DARQ_DC_SST=<folder>` with the SingleStepTests SH-4 set, and `fscatest` when
 given `-DARQ_DC_FSCA=<file>` with a console's table of FSCA's sines (`tests/README.md` says where
 each comes from).
@@ -58,8 +61,14 @@ each comes from).
 ## The BIOS
 
 The core reads `dc/dc_boot.bin` (the Dreamcast's 2 MB boot ROM, needed) and `dc/dc_flash.bin` (its
-128 KB flash, optional) from the frontend's system folder. dcrun reads the same two files from the folder
-it is given:
+128 KB flash, optional) from the frontend's system folder. What the console then writes to the flash
+(its settings: the date, the language, the sound) is kept in the saves folder, `arqDC/dc_flash.bin`,
+and read from there in place of the system folder's from then on; the system folder's file is never
+written. The console's clock follows the host's, and the BIOS asks for the date when that is far from
+the date last set (measured: 20 days after it, nothing; 24 days after, it saves the clock's date as the
+new one; 30 days after, it asks), so the real date set once holds while the core is started now and
+then. dcrun reads the same two files from the folder it is given, or the flash from `--flash <file>`,
+which it writes back when the console has changed it:
 
 ```sh
 build/dcrun --bios <folder> --frames 60 --trace 100 --shot picture.ppm
@@ -69,8 +78,10 @@ build/gdinfo <image> --sector 45150
 
 A frame is a field of the video timing the BIOS sets (50 or 60 a second). `--disc` puts an image in the
 drive, `--packets` shows each packet command the drive takes, `--press button@frame` holds a button
-for 6 frames (the BIOS's date screen wants the cursor moved to its Select and A), and `--clock now`
-sets the AICA's clock to the host's time.
+for 6 frames (the BIOS's date screen wants the cursor moved to its Select and A), `--clock now` sets
+the AICA's clock to the host's time (or `--clock <seconds since 1950>`), `--flash <file>` keeps the
+flash in a file of its own, `--wav <file>` records the sound, and `--aica-writes <n>` shows the first n
+writes to the AICA's registers.
 
 ## Controllers and VMUs
 

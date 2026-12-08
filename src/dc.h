@@ -3,10 +3,10 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 // The Dreamcast as far as it goes: the SH-4 with the boot ROM, the flash and the main RAM on its bus,
-// Holly's system block, the PowerVR2's registers with the video timing, the video RAM, the ch2 DMA and
-// the tile accelerator's input (holly/), the AICA's registers, ARM, timers, clock and sound RAM (aica/),
-// the Maple bus and its devices (maple/), the GD-ROM drive with the GD-DMA (gdrom/), and the
-// renderer. The G2 and PVR DMAs, the AICA's sound and the flash's writes aren't here yet: the addresses
+// Holly's system block, the PowerVR2's registers with the video timing, the video RAM, the ch2 and G2
+// DMAs and the tile accelerator's input (holly/), the AICA with its ARM, timers, clock, sound RAM and
+// sound (aica/), the Maple bus and its devices (maple/), the GD-ROM drive with the GD-DMA and CD-DA
+// (gdrom/), the flash's commands (flash/), and the renderer. The PVR DMA isn't here yet: the addresses
 // nothing answers read as 0 and ignore writes, and the machine counts those accesses so the runner can
 // show where the BIOS goes looking.
 
@@ -17,6 +17,7 @@
 #include <stdint.h>
 
 #include "aica/aica.h"
+#include "flash/flash.h"
 #include "gdrom/gdrom.h"
 #include "holly/holly.h"
 #include "maple/maple.h"
@@ -69,6 +70,9 @@ struct DC {
 	uint8_t ram[DC_RAM_SIZE];
 	uint8_t bios[DC_BIOS_SIZE];
 	uint8_t flash[DC_FLASH_SIZE];
+	// The flash's command state; flashChip.changed is set by every change to flash[], for the frontend
+	// to save it and clear
+	struct FlashChip flashChip;
 	// The renderer's scratch, and how the disc in the drive is read: not part of the machine's state
 	struct HollyCore core;
 	bool (*discRead)(void* user, uint32_t fad, uint8_t* sector);
@@ -126,6 +130,9 @@ void dcSetKeys(struct DC* dc, unsigned port, uint8_t shift, const uint8_t* keys,
 unsigned dcVibration(struct DC* dc, unsigned port);
 // One field of the video, or one instruction.
 void dcRunFrame(struct DC* dc);
+// The sound made since it was last taken (44,100 stereo samples a second, left then right), up to max
+// samples: how many. Take it each frame: the AICA keeps up to AICA_OUT_MAX.
+size_t dcTakeAudio(struct DC* dc, int16_t* lr, size_t max);
 void dcStep(struct DC* dc);
 // The picture the video output shows, as it stands in video RAM: FB_R_CTRL's format, FB_R_SIZE's size
 // and FB_R_SOF1's start (and FB_R_SOF2's for an interlaced mode's second field, woven in), converted

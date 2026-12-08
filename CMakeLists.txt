@@ -61,8 +61,13 @@ target_compile_options(coretest PRIVATE -Wno-unused-function)
 # aicatest: the AICA's timers, interrupts and ARM
 add_executable(aicatest tests/aicatest.c)
 target_include_directories(aicatest PRIVATE src)
-target_link_libraries(aicatest arqulators-arm)
+target_link_libraries(aicatest arqulators-arm m)
 target_compile_options(aicatest PRIVATE -Wno-unused-function)
+# flashtest: the flash's commands
+add_executable(flashtest tests/flashtest.c)
+target_include_directories(flashtest PRIVATE src)
+target_compile_options(flashtest PRIVATE -Wno-unused-function)
+
 # mapletest: the Maple DMA and a controller's replies
 add_executable(mapletest tests/mapletest.c)
 target_include_directories(mapletest PRIVATE src)
@@ -81,6 +86,7 @@ add_test(NAME hollytest COMMAND hollytest)
 add_test(NAME coretest COMMAND coretest)
 add_test(NAME aicatest COMMAND aicatest)
 add_test(NAME mapletest COMMAND mapletest)
+add_test(NAME flashtest COMMAND flashtest)
 add_test(NAME gdromtest COMMAND gdromtest)
 add_test(NAME gdimagetest COMMAND gdimagetest ${CMAKE_CURRENT_BINARY_DIR}/gdimagetest-disc)
 set(ARQ_DC_SST "" CACHE PATH "The SingleStepTests SH-4 set's folder, for ctest")

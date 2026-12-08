@@ -2,10 +2,14 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
-// aicatest: the AICA's timers and interrupts against Sega's AICA manual, and its ARM running a sound
+// aicatest: the AICA's timers, clock and interrupts against Sega's manuals, and its ARM running a sound
 // driver's timer the way KallistiOS's does (sound/arm/crt0.s and aica.c): timer A every 10 samples on
-// the FIQ at level 2, acknowledged through SCIRE and M.
+// the FIQ at level 2, acknowledged through SCIRE and M. Then its sound against the manual: 16-bit PCM
+// looped, the pitch's octave, ADPCM decoded by the manual's formula, a decay's time from its table,
+// the key's release, the monitor, the DSP's memory format and a program sending MIXS to EFREG, and
+// CD-DA through EXTS.
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +22,8 @@ static bool mainInt;
 #define AICA_HZ 200000000u
 #define AICA_SCHEDULE(A) ((void) 0)
 #define AICA_MAIN_INT(A, on) (mainInt = (on))
+static int16_t cdda[2];
+#define AICA_CDDA(A, clock, lr) ((void) (clock), (lr)[0] = cdda[0], (lr)[1] = cdda[1])
 #include "aica/aica.inc"
 
 static int checks, failures;
@@ -58,6 +64,19 @@ static void testClock(struct AICA* A) {
 	CHECK("and back", aicaArmClockAt(A, 4536), 64);
 	CHECK("a clock short of it", aicaArmClockAt(A, 4535), 63);
 	CHECK("held in reset", aicaRead(A, AICA_ARMRST) & 1, 1);
+
+	// The real-time clock (the system architecture manual, 4.2.3.1): written while EN is set, the
+	// lower half first as the BIOS does; the upper half protects it again.
+	uint32_t start = aicaRtcRead(A, 0) << 16 | aicaRtcRead(A, 4);
+	aicaRtcWrite(A, 4, 0x1234);
+	CHECK("the clock protected", aicaRtcRead(A, 4), start & 0xFFFF);
+	aicaRtcWrite(A, 8, 1);
+	aicaRtcWrite(A, 4, 0x1600);
+	aicaRtcWrite(A, 0, 0x5C24);
+	aicaRtcWrite(A, 0, 0x0001);
+	CHECK("the clock written", aicaRtcRead(A, 0) << 16 | aicaRtcRead(A, 4), 0x5C241600);
+	now += AICA_HZ * 3;
+	CHECK("three seconds on", aicaRtcRead(A, 4), 0x1603);
 }
 
 static void testTimers(struct AICA* A) {
@@ -204,6 +223,158 @@ static void testArm(struct AICA* A) {
 	CHECK("held in reset again: no more ticks", ticks, 4410);
 }
 
+// ---- Sound
+
+// A slot set up to play from H'1000 (PCMS pcms, LSA to LEA, looped or not) at 0 dB in the middle, the
+// filter and the envelope out of the way (instant attack, no decay, instant release); keyed on.
+static void playSlot(struct AICA* A, unsigned s, unsigned pcms, unsigned lsa, unsigned lea, bool loop, unsigned pitch) {
+	uint32_t base = s * 0x80;
+	aicaWrite(A, base + AICA_SLOT_SA, 4, 0x1000);
+	aicaWrite(A, base + AICA_SLOT_LSA, 4, lsa);
+	aicaWrite(A, base + AICA_SLOT_LEA, 4, lea);
+	aicaWrite(A, base + AICA_SLOT_RATES, 4, 31);           // AR 31, D1R and D2R 0
+	aicaWrite(A, base + AICA_SLOT_LEVEL, 4, 15 << 10 | 31); // KRS off, DL 0, RR 31
+	aicaWrite(A, base + AICA_SLOT_PITCH, 4, pitch);
+	aicaWrite(A, base + AICA_SLOT_DIRECT, 4, 15 << 8);      // DISDL 0 dB, DIPAN the middle
+	aicaWrite(A, base + AICA_SLOT_TL, 4, 4);                // TL 0, Q 4
+	for (unsigned i = 0; i < 5; ++i) {
+		aicaWrite(A, base + AICA_SLOT_FLV + 4 * i, 4, 0x1FFF);
+	}
+	aicaWrite(A, AICA_MASTER, 4, 15);
+	aicaWrite(A, base + AICA_SLOT_PLAY, 4, 0xC000 | (loop ? 0x200 : 0) | pcms << 7);
+}
+
+static void put16(struct AICA* A, uint32_t a, int16_t v) {
+	A->ram[a] = (uint8_t) v;
+	A->ram[a + 1] = (uint8_t) ((uint16_t) v >> 8);
+}
+
+static void testPcm(struct AICA* A) {
+	now = 0;
+	aicaReset(A);
+	for (unsigned i = 0; i < 8; ++i) {
+		put16(A, 0x1000 + 2 * i, (int16_t) (1000 * i));
+	}
+	playSlot(A, 0, 0, 2, 8, true, 0);
+	runTo(A, sampleEnd(12));
+	int16_t out[64][2];
+	size_t n = aicaTakeSamples(A, &out[0][0], 64);
+	CHECK("12 samples made", n, 12);
+	CHECK("the first silent (the attack begins)", (uint16_t) out[0][0], 0);
+	CHECK("then the data, left", out[1][0], 1000);
+	CHECK("and right", out[1][1], 1000);
+	CHECK("on to LEA's sample before", out[7][0], 7000);
+	CHECK("LEA is LSA's: back to it", out[8][0], 2000);
+	CHECK("and on", out[9][0], 3000);
+	CHECK("LP set", aicaRead(A, AICA_STATUS) >> 15 & 1, 1);
+	CHECK("and cleared by the read", aicaRead(A, AICA_STATUS) >> 15 & 1, 0);
+	CHECK("CA: the slot's sample", aicaRead(A, AICA_POSITION), 6);
+	CHECK("SGC: decay 2 (DL 0)", aicaRead(A, AICA_STATUS) >> 13 & 3, AICA_DECAY2);
+	// the release: RR 31 with KRS off is 62, 3.6 ms from 0 dB to silence (159 samples); KYONEX
+	// written with the slot's KYONB clear (the rest of its register as it was)
+	aicaWrite(A, AICA_SLOT_PLAY, 4, (aicaRead(A, AICA_SLOT_PLAY) & ~0x4000u) | 0x8000);
+	runTo(A, sampleEnd(12 + 150));
+	CHECK("releasing", aicaRead(A, AICA_STATUS) >> 13 & 3, AICA_RELEASE);
+	CHECK("still sounding after 150 samples", A->slot[0].sounding, 1);
+	runTo(A, sampleEnd(12 + 160));
+	CHECK("silent after 160", A->slot[0].sounding, 0);
+	// an octave down: half a sample a sample, the next one's half added
+	now = 0;
+	aicaReset(A);
+	for (unsigned i = 0; i < 8; ++i) {
+		put16(A, 0x1000 + 2 * i, (int16_t) (1000 * i));
+	}
+	playSlot(A, 1, 0, 0, 8, true, 0xF << 11);
+	runTo(A, sampleEnd(4));
+	n = aicaTakeSamples(A, &out[0][0], 64);
+	CHECK("an octave down: halfway to the second sample", out[1][0], 500);
+	CHECK("then the second", out[2][0], 1000);
+	CHECK("then halfway to the third", out[3][0], 1500);
+}
+
+static void testAdpcm(struct AICA* A) {
+	now = 0;
+	aicaReset(A);
+	// codes 7, F, 0, 0 (the lower nibble first): by the manual, from 0 and a width of 127:
+	// +15/8 x 127 = 238, width x 2.398 = 304; -15/8 x 304 = -332, width 729; -332 + 729/8 = -241
+	A->ram[0x1000] = 0xF7;
+	A->ram[0x1001] = 0x00;
+	playSlot(A, 0, 2, 0, 3, false, 0);
+	runTo(A, sampleEnd(3));
+	int16_t out[8][2];
+	aicaTakeSamples(A, &out[0][0], 8);
+	CHECK("ADPCM: the second sample", out[1][0], -332);
+	CHECK("ADPCM: the third", out[2][0], -241);
+	CHECK("ADPCM's width after the fourth code (0: x 0.898)", A->slot[0].adpcmStep, 587);
+	runTo(A, sampleEnd(4));
+	CHECK("no loop: ended at LEA", A->slot[0].sounding, 0);
+}
+
+static void testDecay(struct AICA* A) {
+	now = 0;
+	aicaReset(A);
+	put16(A, 0x1000, 1000);
+	put16(A, 0x1002, 1000);
+	playSlot(A, 0, 0, 0, 1, true, 0);
+	// D1R 31 (62 with KRS off: 3.6 ms, 158.8 samples for H'3FF steps) to DL 31
+	aicaWrite(A, AICA_SLOT_RATES, 4, 31 << 6 | 31);
+	aicaWrite(A, AICA_SLOT_LEVEL, 4, 15 << 10 | 31 << 5 | 31);
+	runTo(A, sampleEnd(81));
+	unsigned eg = aicaRead(A, AICA_STATUS) & 0x1FFF;
+	CHECK("80 samples of decay 1: H'3FF x 80 / 158.8 steps", eg >> 3 >= 514 && eg >> 3 <= 516, 1);
+	CHECK("EG's low 3 bits 0", eg & 7, 0);
+	CHECK("in decay 1", aicaRead(A, AICA_STATUS) >> 13 & 3, AICA_DECAY1);
+	runTo(A, sampleEnd(160));
+	CHECK("past DL: decay 2", aicaRead(A, AICA_STATUS) >> 13 & 3, AICA_DECAY2);
+}
+
+static void testDsp(struct AICA* A) {
+	CHECK("float: 0", aicaDspPack(0), 0x6000);
+	CHECK("float: -1", aicaDspPack(-1), 0xE7FF);
+	CHECK("float: -1 back", (uint32_t) aicaDspUnpack(0xE7FF), 0xFFFFFFFF);
+	CHECK("float: the largest", aicaDspPack(0x7FFFFF), 0x07FF);
+	CHECK("float: the largest back (its low 11 bits lost)", (uint32_t) aicaDspUnpack(0x07FF), 0x7FF800);
+	CHECK("float: a small one, exact", (uint32_t) aicaDspUnpack(aicaDspPack(-1234)), (uint32_t) -1234);
+	CHECK("float: a mid one", (uint32_t) aicaDspUnpack(aicaDspPack(0x123456)), 0x123400);
+
+	now = 0;
+	aicaReset(A);
+	for (unsigned i = 0; i < 2; ++i) {
+		put16(A, 0x1000 + 2 * i, 1000);
+	}
+	playSlot(A, 0, 0, 0, 1, true, 0);
+	aicaWrite(A, AICA_SLOT_DIRECT, 4, 0);       // nothing direct
+	aicaWrite(A, AICA_SLOT_SEND, 4, 15 << 4);   // IMXL 0 dB, to MIXS 0
+	// step 0: INPUTS from MIXS 0 times COEF 0 (0.5), nothing added; step 1: that to EFREG 0
+	aicaWrite(A, AICA_COEF, 4, 2048 << 3);
+	aicaWrite(A, AICA_MPRO + 4, 4, 1u << 15 | 1u << 13 | 0x20u << 7);
+	aicaWrite(A, AICA_MPRO + 8, 4, 1u << 1);
+	aicaWrite(A, AICA_MPRO + 16 + 8, 4, 1u << 12);
+	aicaWrite(A, AICA_EFFECT, 4, 15 << 8);      // EFREG 0 at 0 dB, the middle
+	runTo(A, sampleEnd(4));
+	int16_t out[8][2];
+	aicaTakeSamples(A, &out[0][0], 8);
+	CHECK("the DSP's two steps", A->dsp.steps, 2);
+	CHECK("MIXS: the slot's 1000 at 20 bits", A->dsp.mixs[0], 16000);
+	CHECK("the sample before: nothing yet", (uint16_t) out[1][0], 0);
+	CHECK("half the slot through EFREG", out[2][0], 500);
+	CHECK("EFREG read", aicaRead(A, AICA_EFREG), 500);
+
+	// CD-DA through EXTS: the left to the left (EFPAN H'1F), the right to the right (H'0F)
+	now = 0;
+	aicaReset(A);
+	cdda[0] = 1000;
+	cdda[1] = -1000;
+	aicaWrite(A, AICA_MASTER, 4, 15);
+	aicaWrite(A, AICA_EFFECT + 64, 4, 15 << 8 | 0x1F);
+	aicaWrite(A, AICA_EFFECT + 68, 4, 15 << 8 | 0x0F);
+	runTo(A, sampleEnd(2));
+	aicaTakeSamples(A, &out[0][0], 8);
+	CHECK("CD-DA's left", out[1][0], 1000);
+	CHECK("CD-DA's right", out[1][1], -1000);
+	cdda[0] = cdda[1] = 0;
+}
+
 int main(void) {
 	struct AICA* A = calloc(1, sizeof(*A));
 	if (!A) {
@@ -213,6 +384,10 @@ int main(void) {
 	testTimers(A);
 	testInterrupts(A);
 	testArm(A);
+	testPcm(A);
+	testAdpcm(A);
+	testDecay(A);
+	testDsp(A);
 	printf("aicatest: %d checks, %d failed\n", checks, failures);
 	free(A);
 	return failures != 0;

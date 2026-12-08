@@ -25,6 +25,8 @@ static struct HollyCore core;
 #define HOLLY_RENDER(H) hollyRender(H, &core)
 static unsigned gdDmas;
 #define HOLLY_GD_DMA(H) (++gdDmas)
+static unsigned g2Dmas, g2Channel;
+#define HOLLY_G2_DMA(H, c) (++g2Dmas, g2Channel = (c), 1000u)
 #include "holly/holly.inc"
 
 static int checks, failures;
@@ -453,6 +455,32 @@ static void testGdDma(struct Holly* H) {
 	CHECK("to the drive: nothing for the machine", gdDmas, 0);
 }
 
+// The G2 DMA: a start only with SB_ADEN; the machine told; its end after the machine's time, the
+// counters moved on, SB_ADEN cleared by SB_ADLEN's bit 31, the interrupt
+static void testG2Dma(struct Holly* H) {
+	now = 0;
+	hollyReset(H);
+	g2Dmas = 0;
+	uint32_t c1 = SB_ADSTAG + SB_G2_CHANNEL;
+	hollySbWrite(H, c1 + SB_G2_STAG, 0x00800000);
+	hollySbWrite(H, c1 + SB_G2_STAR, 0x0C010000);
+	hollySbWrite(H, c1 + SB_G2_LEN, 0x80000400);
+	hollySbWrite(H, c1 + SB_G2_ST, 1);
+	CHECK("G2: not started without SB_ADEN", g2Dmas, 0);
+	hollySbWrite(H, c1 + SB_G2_EN, 1);
+	hollySbWrite(H, c1 + SB_G2_ST, 1);
+	CHECK("G2: started", sbRead(H, c1 + SB_G2_ST), 1);
+	CHECK("G2: the machine told, channel 1", g2Dmas * 16 + g2Channel, 0x11);
+	runTo(H, 999);
+	CHECK("G2: not ended before its time", sbRead(H, c1 + SB_G2_ST), 1);
+	runTo(H, 1000);
+	CHECK("G2: ended", sbRead(H, c1 + SB_G2_ST), 0);
+	CHECK("G2: its interrupt", sbRead(H, SB_ISTNRM) >> HOLLY_INT_EXT1_DMA & 1, 1);
+	CHECK("G2: SB_ADEN cleared (bit 31)", sbRead(H, c1 + SB_G2_EN), 0);
+	CHECK("G2: the G2 counter moved on", sbRead(H, SB_ADSTAGD + 0x10), 0x00800400);
+	CHECK("G2: the system's", sbRead(H, SB_ADSTAGD + 0x14), 0x0C010400);
+}
+
 int main(void) {
 	struct Holly* H = calloc(1, sizeof(*H));
 	if (!H) {
@@ -465,6 +493,7 @@ int main(void) {
 	testTa(H);
 	testDma(H);
 	testGdDma(H);
+	testG2Dma(H);
 	printf("hollytest: %d checks, %d failed\n", checks, failures);
 	free(H);
 	return failures != 0;

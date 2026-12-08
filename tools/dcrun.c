@@ -4,7 +4,7 @@
 
 // dcrun --bios folder [--disc image] [--frames n] [--trace n] [--shot file.ppm] [--packets]
 //       [--press button@frame ...] [--clock now|seconds] [--device port=kind ...] [--socket A1=kind ...]
-//       [--vmu A1=file ...] [--lcd]
+//       [--vmu A1=file ...] [--lcd] [--flash file] [--wav file.wav] [--aica-writes n]
 // Runs the Dreamcast headless from its boot ROM (dc_boot.bin, and dc_flash.bin if it is there, in the
 // folder given), with a disc in the drive if one is given (src/disc/gdimage.h's kinds), and says where
 // the CPU got to: its registers, and the addresses it read or wrote that no part of the machine
@@ -17,9 +17,15 @@
 // --socket puts a VMU, a vibration pack or nothing (vmu, pack, empty) in a socket (A1 is port A's
 // first; all are empty unless told), and --vmu gives a socket's VMU a file: read at the start
 // (formatted as a new VMU when it isn't there) and written back at the end if the console wrote to it.
+// --aica-writes shows the first n writes to the AICA's registers other than the timers' and the
+// interrupts', from either CPU, and how many each made to the slots, the common registers and the DSP.
+// --wav writes the sound to a WAV file (44.1 kHz, 16-bit stereo); dcrun always says how loud it was.
+// --flash keeps the flash in a file of its own: read from it when it is there (else dc_flash.bin from the
+// BIOS's folder), and written to it at the end if the console changed the flash.
 // --lcd shows port A's first VMU's screen at the end, as it is stored (a game's reads turned half round:
 // the VMU sits upside down in a controller).
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,9 +34,10 @@
 #include "dc.h"
 #include "disc/gdimage.h"
 
+// A file in a folder (NULL: name is the path)
 static uint8_t* readFile(const char* folder, const char* name, size_t* size) {
 	char path[4096];
-	snprintf(path, sizeof(path), "%s/%s", folder, name);
+	snprintf(path, sizeof(path), "%s%s%s", folder ? folder : "", folder ? "/" : "", name);
 	FILE* f = fopen(path, "rb");
 	if (!f) {
 		return NULL;
@@ -179,12 +186,73 @@ static void showPacket(const struct DC* dc, const uint8_t* packet) {
 	printf("%s (unit %u, head at FAD %u)\n", dc->gdrom.features & 1 ? " by DMA" : "", (unsigned) dc->gdrom.unit, (unsigned) dc->gdrom.head);
 }
 
+static void put16(uint8_t* p, uint32_t v) {
+	p[0] = (uint8_t) v;
+	p[1] = (uint8_t) (v >> 8);
+}
+
+static void put32(uint8_t* p, uint32_t v) {
+	put16(p, v);
+	put16(p + 2, v >> 16);
+}
+
+// A WAV file's header for samples stereo 16-bit samples at 44.1 kHz (written again at the end, with the
+// count)
+static void writeWavHeader(FILE* f, uint32_t samples) {
+	uint8_t h[44];
+	uint32_t data = samples * 4;
+	memcpy(h, "RIFF", 4);
+	put32(h + 4, 36 + data);
+	memcpy(h + 8, "WAVEfmt ", 8);
+	put32(h + 16, 16);
+	put16(h + 20, 1);
+	put16(h + 22, 2);
+	put32(h + 24, 44100);
+	put32(h + 28, 44100 * 4);
+	put16(h + 32, 4);
+	put16(h + 34, 16);
+	memcpy(h + 36, "data", 4);
+	put32(h + 40, data);
+	fseek(f, 0, SEEK_SET);
+	fwrite(h, 1, sizeof(h), f);
+	fseek(f, 0, SEEK_END);
+}
+
+// The AICA's register writes: shown until there have been aicaShowLeft (the DSP's buffers, the timers'
+// acknowledgements, the interrupt registers and the main CPU's zeros, its clearing, aren't shown), and counted by where they go (the slots,
+// the common registers, the DSP) and who made them (the main CPU, the ARM), the common ones each
+static long aicaShowLeft;
+static bool aicaTraced;
+static unsigned long aicaWrites[3][2];
+static unsigned long aicaCommonWrites[0x200];
+
+static void showAicaWrite(void* user, uint32_t r, unsigned size, uint32_t v, bool arm) {
+	struct DC* dc = user;
+	r &= 0x7FFF;
+	unsigned where = r < 0x2800 ? 0 : r < 0x3000 ? 1 : 2;
+	++aicaWrites[where][arm];
+	if (where == 1) {
+		++aicaCommonWrites[(r - 0x2800) >> 2];
+	}
+	bool quiet = where == 2 || (!arm && !v) || (r >= 0x2890 && r < 0x28C0) || (r & ~3u) == 0x2D00 || (r & ~3u) == 0x2D04;
+	if (aicaShowLeft > 0 && !quiet) {
+		--aicaShowLeft;
+		printf("frame %llu: %s writes %0*X to H'%04X", (unsigned long long) dc->frames, arm ? "the ARM" : "the CPU", (int) size * 2, (unsigned) v, (unsigned) r);
+		if (r < 0x2000) {
+			printf(" (slot %u, H'%02X)", (unsigned) (r >> 7), (unsigned) (r & 0x7F));
+		}
+		printf("\n");
+	}
+}
+
 int main(int argc, char** argv) {
 	const char* bios = NULL;
 	const char* shot = NULL;
 	const char* discPath = NULL;
 	bool packets = false;
 	const char* clock = NULL;
+	const char* flashPath = NULL;
+	const char* wavPath = NULL;
 	long frames = 60, trace = 0;
 	bool lcd = false;
 	// --device, --socket and --vmu, done once the machine is made
@@ -208,6 +276,15 @@ int main(int argc, char** argv) {
 			packets = true;
 		} else if (!strcmp(argv[i], "--lcd")) {
 			lcd = true;
+		} else if (!strcmp(argv[i], "--flash") && i + 1 < argc) {
+			flashPath = argv[++i];
+		} else if (!strcmp(argv[i], "--wav") && i + 1 < argc) {
+			wavPath = argv[++i];
+		} else if (!strcmp(argv[i], "--aica-writes") && i + 1 < argc) {
+			aicaShowLeft = strtol(argv[++i], NULL, 0);
+			if (aicaShowLeft <= 0) {
+				aicaShowLeft = -1;
+			}
 		} else if ((!strcmp(argv[i], "--device") || !strcmp(argv[i], "--socket") || !strcmp(argv[i], "--vmu")) && i + 1 < argc && laterCount < 64) {
 			later[laterCount][0] = argv[i];
 			later[laterCount++][1] = argv[++i];
@@ -222,7 +299,7 @@ int main(int argc, char** argv) {
 	}
 	if (!bios) {
 		fprintf(stderr, "usage: dcrun --bios folder [--disc image] [--frames n] [--trace n] [--shot file.ppm] [--packets] [--press button@frame ...] [--clock now|seconds]\n"
-			"             [--device A=controller|arcade|twin|racing|pedals|fishing|gun|mouse|keyboard|none ...] [--socket A1=vmu|pack|empty ...] [--vmu A1=file ...] [--lcd]\n");
+			"             [--device A=controller|arcade|twin|racing|pedals|fishing|gun|mouse|keyboard|none ...] [--socket A1=vmu|pack|empty ...] [--vmu A1=file ...] [--lcd] [--flash file] [--wav file.wav] [--aica-writes n]\n");
 		return 2;
 	}
 	struct DC* dc = dcCreate();
@@ -237,9 +314,17 @@ int main(int argc, char** argv) {
 		return 1;
 	}
 	free(data);
-	data = readFile(bios, "dc_flash.bin", &size);
+	data = flashPath ? readFile(NULL, flashPath, &size) : NULL;
 	if (data && !dcLoadFlash(dc, data, size)) {
-		fprintf(stderr, "dcrun: %s/dc_flash.bin isn't 128 KB; left out\n", bios);
+		fprintf(stderr, "dcrun: %s isn't 128 KB; left out\n", flashPath);
+		free(data);
+		data = NULL;
+	}
+	if (!data) {
+		data = readFile(bios, "dc_flash.bin", &size);
+		if (data && !dcLoadFlash(dc, data, size)) {
+			fprintf(stderr, "dcrun: %s/dc_flash.bin isn't 128 KB; left out\n", bios);
+		}
 	}
 	free(data);
 	struct GdImage* disc = NULL;
@@ -265,6 +350,11 @@ int main(int argc, char** argv) {
 		dcSetClock(dc, strcmp(clock, "now") ? (uint32_t) strtoul(clock, NULL, 0) : dcLocalTime(time(NULL)));
 	}
 	dc->packetTrace = packets ? showPacket : NULL;
+	if (aicaShowLeft) {
+		aicaTraced = true;
+		dc->aica.regTrace = showAicaWrite;
+		dc->aica.regTraceUser = dc;
+	}
 
 	for (long i = 0; i < trace; ++i) {
 		uint32_t pc = dc->cpu.regs.pc;
@@ -272,11 +362,56 @@ int main(int argc, char** argv) {
 		printf("%08X  %04X  %s\n", (unsigned) pc, op, dcOpName(op));
 		dcStep(dc);
 	}
+	FILE* wav = wavPath ? fopen(wavPath, "wb") : NULL;
+	if (wavPath && !wav) {
+		fprintf(stderr, "dcrun: can't write %s\n", wavPath);
+		return 1;
+	}
+	if (wav) {
+		writeWavHeader(wav, 0);
+	}
+	static int16_t sound[2 * AICA_OUT_MAX];
+	uint64_t soundSamples = 0, soundSquares = 0;
+	unsigned peak = 0;
+	long firstSound = -1;
 	for (long f = 0; f < frames; ++f) {
 		if (pressCount) {
 			dcSetButtons(dc, 0, buttonsAt(f));
 		}
 		dcRunFrame(dc);
+		size_t n = dcTakeAudio(dc, sound, AICA_OUT_MAX);
+		for (size_t i = 0; i < 2 * n; ++i) {
+			unsigned a = (unsigned) abs(sound[i]);
+			peak = a > peak ? a : peak;
+			soundSquares += (uint64_t) a * a;
+			if (a && firstSound < 0) {
+				firstSound = f;
+			}
+		}
+		soundSamples += n;
+		if (wav) {
+			fwrite(sound, 4, n, wav);
+		}
+	}
+	if (wav) {
+		writeWavHeader(wav, (uint32_t) soundSamples);
+		fclose(wav);
+	}
+	if (firstSound < 0) {
+		printf("sound: %llu samples, all silent\n", (unsigned long long) soundSamples);
+	} else {
+		printf("sound: %llu samples, from frame %ld, peak %u, RMS %.0f\n", (unsigned long long) soundSamples, firstSound, peak,
+			sqrt((double) soundSquares / (2.0 * (double) soundSamples)));
+	}
+	if (flashPath && dc->flashChip.changed) {
+		FILE* f = fopen(flashPath, "wb");
+		if (!f || fwrite(dc->flash, 1, DC_FLASH_SIZE, f) != DC_FLASH_SIZE) {
+			fprintf(stderr, "dcrun: can't write %s\n", flashPath);
+		}
+		if (f) {
+			fclose(f);
+		}
+		printf("the flash: changed, saved in %s\n", flashPath);
 	}
 	for (unsigned i = 0; i < vmuFileCount; ++i) {
 		struct MapleVmu* V = dcVmu(dc, vmuFiles[i].port, vmuFiles[i].socket);
@@ -328,6 +463,44 @@ int main(int argc, char** argv) {
 		printf("the AICA's ARM: PC %08X CPSR %08X LR %08X SP %08X, interrupt level %u; %u accesses to nothing (the last %08X)\n",
 			(unsigned) (A->arm.r[15] - 4), (unsigned) A->arm.cpsr, (unsigned) A->arm.r[14], (unsigned) A->arm.r[13], (unsigned) A->level,
 			(unsigned) A->armStrays, (unsigned) A->armStrayAddress);
+	}
+	unsigned sounding = 0;
+	for (unsigned i = 0; i < AICA_SLOTS; ++i) {
+		sounding += A->slot[i].sounding;
+	}
+	printf("the AICA's sound: %u keys on, %u slots sounding, MVOL %u, the DSP's program %u steps\n", (unsigned) A->keyOns, sounding,
+		(unsigned) (A->regs[0x2800] & 15), (unsigned) A->dsp.steps);
+	if (aicaTraced) {
+		printf("  register writes (the CPU's, the ARM's): slots %lu, %lu; common %lu, %lu; DSP %lu, %lu\n", aicaWrites[0][0], aicaWrites[0][1],
+			aicaWrites[1][0], aicaWrites[1][1], aicaWrites[2][0], aicaWrites[2][1]);
+		printf("  the common registers written most:");
+		for (unsigned n = 0; n < 8; ++n) {
+			unsigned most = 0;
+			for (unsigned i = 1; i < 0x200; ++i) {
+				most = aicaCommonWrites[i] > aicaCommonWrites[most] ? i : most;
+			}
+			if (!aicaCommonWrites[most]) {
+				break;
+			}
+			printf(" H'%04X x%lu", 0x2800 + most * 4, aicaCommonWrites[most]);
+			aicaCommonWrites[most] = 0;
+		}
+		printf("\n");
+	}
+	if (A->dsp.steps) {
+		// the manual: the memory fields (MRD, MWT, NOFL, TABLE, NXADR, ADREB, MASA) only in odd steps;
+		// a check of where arqDC takes them to sit (docs/OPEN.md 23)
+		unsigned odd = 0, even = 0, reads = 0, writes = 0;
+		for (unsigned i = 0; i < A->dsp.steps; ++i) {
+			const struct AicaDspStep* p = &A->dsp.step[i];
+			bool memory = p->mrd || p->mwt || p->nofl || p->table || p->nxadr || p->adreb || p->masa;
+			odd += memory && (i & 1);
+			even += memory && !(i & 1);
+			reads += p->mrd;
+			writes += p->mwt;
+		}
+		printf("  its memory steps: %u odd, %u even; %u reads, %u writes%s\n", odd, even, reads, writes,
+			A->dsp.changed ? " (its program written since it last ran)" : "");
 	}
 	if (discPath) {
 		const struct GDROM* G = &dc->gdrom;

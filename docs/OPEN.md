@@ -147,8 +147,10 @@ manual, with Flycast and MAME as places to look; what they don't settle is liste
    H'040205xx with the low byte undefined; arqDC reads H'040205C1, which Flycast's note says a
    Dreamcast's SH7091 returns. PRR (H'FF000044) reads 0.
 15. **The AICA's clock** starts at 00:00:00 on 1 January 2000, the same every run, until the frontend
-   sets it. Its registers (H'00710000 the upper 16 bits of the seconds since 1950, H'00710004 the lower,
-   H'00710008 bit 0 to allow writing) are the community's.
+   sets it. Its registers are in the system architecture manual (4.2.3.1): H'00710000 the upper 16 bits
+   of the seconds since 1950, H'00710004 the lower, H'00710008 bit 0 (EN) to allow writing; writing the
+   lower half clears the count below a second, and writing the upper half protects the count again. The
+   BIOS writes the lower half first.
 16. **The ch2 DMA's and a render's timing.** The ch2 DMA (the CPU's DMA channel 2 into the tile
    accelerator or the texture paths) is taken as moving 32 bytes every 4 CPU clocks (a quarter of a clock
    a byte, the 100 MHz bus 64 bits wide), plus 16 clocks to start; the bytes all arrive at its end,
@@ -315,6 +317,89 @@ manual, with Flycast and MAME as places to look; what they don't settle is liste
    seek takes 30 ms plus the rest of the SPI's 250 ms for a third of the stroke in proportion to the
    frames crossed (183,050 for a third); a sector up to 16 ahead needs none. CD-DA plays a frame each
    1/75 second (its sound doesn't reach the AICA yet).
+22. **The flash.** The console's 128 KB flash takes AMD's command set: the Am29LV001B datasheet
+   (publication 21557) gives the unlock cycles (H'AA to H'555, H'55 to H'2AA, the address's bits 11-16
+   not counting, so the BIOS's H'5555 and H'2AAA work), the commands (autoselect, program, unlock bypass,
+   chip and sector erase, erase suspend and resume, reset), the status a read gives while one runs
+   (Table 6: Data# polling on DQ7, the toggle bits DQ6 and DQ2, DQ3 for the sector erase timer) and the
+   times, which arqDC takes as their typical figures: a byte 9 microseconds, a sector 0.7 s, the chip
+   7 s, the sector erase timer 50 microseconds. A program only clears bits (AND).
+   - *Which chip* isn't settled: no manual says, and the BIOS doesn't read the codes. Autoselect gives
+     AMD's maker code H'01 and the Am29LV001BT's H'ED.
+   - *The sectors* aren't the Am29LV001BT's (seven of 16 KB, two of 4 KB, one of 8 KB). They follow the
+     flash's partitions as a console's dump keeps them: KATANA_FLASH headers at H'00000, H'10000 and
+     H'1C000, the factory data at H'1A000, H'18000 blank, so 64, 32, 8, 8 and 16 KB. An erase clears
+     one of those.
+   - Not in: what the datasheet allows while an erase is suspended besides reading (programming the
+     sectors not being erased, autoselect): those writes are ignored until H'30 resumes it. Nor the
+     sector protection: every sector reads unprotected.
+   The frontend keeps what the console writes (`<saves>/arqDC/dc_flash.bin`; the system folder's file
+   is only read), and dcrun with `--flash <file>`.
+   - *The date screen.* The BIOS writes its settings as a new 64-byte block of the partition at
+     H'1C000 (ID 5: the date last set as seconds since 1950 in bytes 2-5, little-endian, then the
+     language and the sound; a CRC in the last two bytes), clearing the block's bit in the bitmap at
+     H'1FFC0. At boot it compares the clock with that date. Measured with dcrun from a console's
+     flash: 10 and 20 days after it the BIOS goes to its menu; 2^21 seconds (24.3 days) after, it goes
+     to its menu and writes a new block with the clock's date; 30 days and more after, it asks for the
+     date. No manual says; the frontend's clock follows the host's, so a real date set once holds.
+
+23. **The AICA's sound.** Sega's AICA manual (Ver. 1.00) gives the registers, the AEG's and FEG's rates
+   with their transition times, the LFO's frequencies and depths, the levels and pans, the ADPCM coding
+   (the predicted value moved by (1 - 2 L4)(L3 + L2/2 + L1/4 + 1/8) times the quantized width, which
+   changes by Table 2's factors within 127 and 24576) and the DSP's block diagram and fields. arqDC
+   makes a sample at each of the ARM's 64 clocks (44.1 kHz): each slot sounding, then the DSP, then the
+   mix. Its copy of the manual lacks the figures, so these are arqDC's:
+   - *The register map* in the copy puts TL in H'20, ISEL beside it and IMXL in H'24. KallistiOS, which
+     runs on the hardware, writes TL in H'28's upper byte (with Q in its lower) and DISDL and DIPAN in
+     H'24; arqDC takes that, and IMXL and ISEL in H'20's low byte (IMXL bits 4-7, ISEL 0-3). The BIOS's
+     sound driver keys its menu's sounds on that way (H'28 = H'0C00, H'24 = H'0F10, H'20 = H'0090).
+   - *The effective rate* is (KRS + OCT) x 2 + FNS's bit 9 + rate x 2 (the FEG's form of the manual's
+     two), held to 0-63; KRS H'F scales nothing, and a rate of 0 stays 0 (never moves).
+   - *The attack's curve*: the manual gives its time from -96 dB to 0 dB, not its shape. arqDC's falls
+     by (level + one step) x k a sample (an exponential in attenuation, quick at the end), k making the
+     table's time. Decay and release go in equal steps of attenuation, the whole range in the table's
+     time.
+   - *The loop*: the manual's example reads D0 to DA then D5 with LSA "3" and LEA "A", and also says the
+     data at LSA and LEA must be the same. arqDC takes LEA's sample as LSA's: the place goes from LEA
+     back to LSA (LEA's sample only the one before's partner in the interpolation), and an ADPCM
+     decoder goes on from LEA's state as if from LSA's. With the loop off the slot ends at LEA.
+   - *ADPCM's octave*: the parenthesised octaves (2-7) are taken as +1 for ADPCM ("1 octave maximum").
+   - *PCMS 3* is "use prohibited" in the manual, but the BIOS plays its boot sound with it: two slots
+     looping over 16K samples of sound memory that its driver keeps refilling. arqDC plays it as
+     ADPCM, the decoder going on across the loop as PCMS 2's does.
+   - *The LFO's waves* (the figures are missing): saw, square, triangle and noise, ALFO from 0 to 255 in
+     attenuation and PLFO from -128 to 127. ALFOS 7 moves the level up to 24 dB (255 steps), each step
+     down half that; PLFOS 7 moves the pitch by up to 1/8 either way (the manual's -231 to +202 cents),
+     each step down half that. The noise changes at each of the LFO's 256 steps. LFORE holds it at 0.
+   - *The FEG and the filter*: FLV0 to FLV1 at FAR, to FLV2 at FD1R, to FLV3 at FD2R, from key off to
+     FLV4 at FRR, a rate's time crossing the whole 13-bit range. The filter's form and its cutoff curve
+     are in the missing figures: arqDC's is two low-pass stages, the cutoff FLV/8192 of the way each
+     sample, the first stage fed back by Q's gain (0.75 Q - 3 dB) as 1 - 1/gain; at FLV H'1FFF and Q 4
+     (the manual's "through") the output is the input.
+   - *Levels*: an attenuation step is 3/32 dB (H'3FF is the manual's -96 dB); TL's bits are 4 steps
+     each (0.375 dB, the manual's 0.4), the send levels and pans 32 (3 dB). MIXS takes a slot's output
+     at 20 bits (16 shifted up 4 at 0 dB); it holds the sample before's sums for the DSP to read.
+   - *The DSP's fields*: the copy's figure of where the 55 bits sit in MPRO's 64 is missing. arqDC
+     takes them as sound.inc lists them (bits 48-63: TRA, TWT, TWA; 32-47: XSEL, YSEL, IRA, IWT, IWA;
+     16-31: TABLE, MWT, MRD, EWT, EWA, ADRL, FRCL, SHFT, YRL, NEGB, ZERO, BSEL; 0-15: NOFL, MASA, ADREB,
+     NXADR), the layout the community's emulators use. Checked against the manual's rule that memory
+     steps are odd ones only, on three games' programs (62, 102 and 126 steps): their 17, 35 and 26
+     memory steps all fall on odd steps. No COEF field: a step's coefficient is COEF[step].
+   - *The DSP's pipeline*: the adder's result reaches the shifter (and TEMP, EFREG, FRC_REG, ADRS_REG,
+     the memory) the step after (the diagram's "1D"); a memory read reaches MEMS through IWT two steps
+     on; INPUTS and TEMP are read before they are written in a step. ADRS_REG (12 bits) is added to
+     MADRS unsigned. FRC_REG is a signed 13-bit Y outside interpolation.
+   - *The sound memory's floating format* (the diagram's converters): a sign, a 4-bit exponent counting
+     the bits after the sign that repeat it (up to 12) and the 11 bits after the first that doesn't (at
+     12, the lowest 11), 24 bits back with the low ones lost: the community's description.
+   - Not in: the AICA's own DMA (DEXE), MIDI, the DSP's interrupt (IWT's "interrupt for DSP input
+     data"), MRWINH, the 18-bit DAC. The output is clamped to 16 bits after MVOL.
+24. **The G2 DMA.** KallistiOS's g2dma.c gives the channels' registers: the G2 address, the system
+   address, the length (bit 31: end mode, taken as clearing SB_ADEN at the end), the direction (0: to
+   the G2 bus), the trigger, enable, start and suspend. arqDC moves a transfer at its start, through
+   the machine's bus, and ends it (the interrupt, SB_ADST 0, the counters moved on) after 8 of the CPU's
+   clocks a byte: the G2 bus's 16 bits every two of its clocks at about 25 MHz (the AICA's MCCK, 98.4
+   MHz / 4). Hardware triggers and suspend aren't in: a start is the CPU's.
 
 ## Not done yet
 
@@ -327,16 +412,12 @@ manual, with Flycast and MAME as places to look; what they don't settle is liste
   separate interrupts), NMI, the user break and the GPIO interrupt. The bus state controller with the
   refresh timer and port A, the clocks, the interrupt controller and the timer unit are in. A timer
   counts from its start, not from its prescaler's phase.
-- Holly's other DMA engines (sort, the four G2 channels, PVR): their registers keep what is written,
-  nothing moves. The ch2, Maple and GD DMAs move, but the CPU's channel 2 doesn't raise its DMTE2
-  interrupt.
+- Holly's other DMA engines (sort, PVR): their registers keep what is written, nothing moves. The ch2,
+  Maple, GD and G2 DMAs move, but the CPU's channel 2 doesn't raise its DMTE2 interrupt.
 - The tile accelerator's YUV converter, palette textures with the VQ bit, and the renderer on the GPU
   (milestone 3); the software renderer isn't timed and draws a frame at a time.
-- The AICA's channels, DSP, DMA and MIDI, the modem (the BIOS reads H'00600004 once) and the
-  broadband adapter.
-- The flash's write commands: the BIOS's settings aren't kept, so it asks for the date at every boot
-  (the flash it was tried with holds settings; it doesn't read the clock before asking).
-- Discs: CD-DA's sound, a .cdi with CD-Text, and the drive's answer to H'71.
+- The AICA's own DMA and MIDI, the modem (the BIOS reads H'00600004 once) and the broadband adapter.
+- Discs: a .cdi with CD-Text, and the drive's answer to H'71.
 - Maple's other devices: the microphone, the camera and the other countries' keyboards. The VMU's own
   CPU (its games, played away from the console) and its buzzer aren't in: on the bus it is the storage,
   the screen and the clock.

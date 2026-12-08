@@ -12,6 +12,7 @@
 //                               gdromDmaTake()
 //   GDROM_PACKET(G)             (optional) a packet taken, in G->packet: for a trace
 // and calls gdromReset() at power-on, gdromInsert() and gdromEject() for the disc (with the lid closed)
+// and gdromAudio() for CD-DA's samples,
 // and gdromOpenLid() for the lid opened, gdromEvents() when
 // its clock reaches G->nextEvent, and gdromRead()/gdromWrite() for H'005F7000-H'005F70FF (the offset
 // from there; registers 8 bits wide on 4-byte steps, the data register 16). It uses sqrt (math.h).
@@ -157,6 +158,7 @@ static uint32_t gdromAddress(const uint8_t* p, bool msf) {
 static void gdromInsert(struct GDROM* G, const struct GDROMToc* toc) {
 	G->disc = true;
 	G->toc = *toc;
+	G->audioSector = 0;
 	G->unit = GDROM_UNIT_PAUSE;
 	G->head = toc->format == GDROM_FORMAT_GDROM ? GDROM_FAD_HIGH_DENSITY : GDROM_FAD_START;
 }
@@ -165,6 +167,7 @@ static void gdromInsert(struct GDROM* G, const struct GDROMToc* toc) {
 static void gdromEject(struct GDROM* G) {
 	G->disc = false;
 	memset(&G->toc, 0, sizeof(G->toc));
+	G->audioSector = 0;
 	G->unit = GDROM_UNIT_NODISC;
 	G->head = GDROM_FAD_START;
 }
@@ -778,6 +781,31 @@ static void gdromEvents(struct GDROM* G) {
 }
 
 // ---- Reset
+
+// CD-DA's sample at a clock: while playing, the frame the head is on then and the sample in it (588 a
+// frame, left then right, 16 bits each, the less significant byte first: docs/OPEN.md 20); silence
+// otherwise, and on a data track.
+static void gdromAudio(struct GDROM* G, uint64_t clock, int16_t lr[2]) {
+	lr[0] = lr[1] = 0;
+	if (G->unit != GDROM_UNIT_PLAY || clock < G->playClock) {
+		return;
+	}
+	uint64_t t = clock - G->playClock, frames = t / GDROM_FRAME_TIME;
+	if (frames >= G->playEnd - G->playFad) {
+		return;
+	}
+	uint32_t fad = G->playFad + (uint32_t) frames;
+	if (G->audioSector != fad + 1) {
+		unsigned track = gdromTrackAt(G, fad);
+		if (!track || (G->toc.track[track].control & 4) || !GDROM_READ(G, fad, G->audio)) {
+			memset(G->audio, 0, sizeof(G->audio));
+		}
+		G->audioSector = fad + 1;
+	}
+	const uint8_t* p = &G->audio[4 * (unsigned) (t % GDROM_FRAME_TIME * 588 / GDROM_FRAME_TIME)];
+	lr[0] = (int16_t) (p[0] | p[1] << 8);
+	lr[1] = (int16_t) (p[2] | p[3] << 8);
+}
 
 static void gdromReset(struct GDROM* G) {
 	bool disc = G->disc, open = G->unit == GDROM_UNIT_OPEN;

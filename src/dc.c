@@ -63,11 +63,15 @@ static uint64_t dcMapleDma(struct DC* dc);
 #define HOLLY_RENDER(H) hollyRender(H, &DC_OF_HOLLY(H)->core)
 #define HOLLY_GD_DMA(H) dcGdDma(DC_OF_HOLLY(H))
 static void dcGdDma(struct DC* dc);
+#define HOLLY_G2_DMA(H, c) dcG2Dma(DC_OF_HOLLY(H), c)
+static uint64_t dcG2Dma(struct DC* dc, unsigned channel);
 #include "holly/holly.inc"
 #define AICA_NOW(A) (DC_OF_AICA(A)->cpu.cycles)
 #define AICA_HZ DC_CPU_HZ
 #define AICA_SCHEDULE(A) dcSchedule(DC_OF_AICA(A))
 #define AICA_MAIN_INT(A, on) hollyExternal(&DC_OF_AICA(A)->holly, HOLLY_INT_AICA, on)
+#define AICA_CDDA(A, clock, lr) dcCdda(DC_OF_AICA(A), clock, lr)
+static void dcCdda(struct DC* dc, uint64_t clock, int16_t lr[2]);
 #include "aica/aica.inc"
 #define GDROM_NOW(G) (DC_OF_GDROM(G)->cpu.cycles)
 #define GDROM_HZ DC_CPU_HZ
@@ -80,6 +84,7 @@ static inline bool dcDiscRead(struct DC* dc, uint32_t fad, uint8_t* sector) {
 	return dc->discRead && dc->discRead(dc->discUser, fad, sector);
 }
 #include "gdrom/gdrom.inc"
+#include "flash/flash.inc"
 
 // Where a physical address (29 bits) lands in the machine's memory, or NULL for a register or what
 // isn't there. Area 0 (its upper half a copy of the lower) holds the boot ROM, the flash, the registers
@@ -93,7 +98,8 @@ static inline uint8_t* dcMemory(struct DC* dc, uint32_t a, bool write) {
 			return write ? NULL : dc->bios + a;
 		}
 		if (a < 0x00220000) {
-			return write ? NULL : dc->flash + (a - 0x00200000);  // its write commands aren't here yet
+			// read as it is until a command asks for something else; written through its commands
+			return write || !flashReadsArray(&dc->flashChip, dc->flash, dc->cpu.cycles) ? NULL : dc->flash + (a - 0x00200000);
 		}
 		return NULL;
 	case 1: {
@@ -143,6 +149,11 @@ static bool dcIoWrite(struct DC* dc, uint32_t a, unsigned size, uint32_t v) {
 	switch (a >> 26) {
 	case 0: {
 		uint32_t w = a & 0x01FFFFFC;
+		if (w >= 0x00200000 && w < 0x00220000) {
+			// the flash takes a byte: a wider write gives it its lowest
+			flashWrite(&dc->flashChip, dc->flash, (a & 0x01FFFFFF) - 0x00200000, (uint8_t) v, dc->cpu.cycles);
+			return true;
+		}
 		if (w >= 0x00800000) {
 			aicaRamWrite(&dc->aica, a, size, v);
 			return true;
@@ -186,6 +197,14 @@ static inline uint32_t dcRead(struct DC* dc, uint32_t a, unsigned size) {
 	uint32_t v = 0;
 	if (p) {
 		memcpy(&v, p, size);
+		return v;
+	}
+	uint32_t flash = (a & 0x01FFFFFF) - 0x00200000;
+	if (a >> 26 == 0 && flash < DC_FLASH_SIZE) {
+		// the flash's codes or status: its toggle bits count the access once
+		for (unsigned i = 0; i < size; ++i) {
+			v |= (uint32_t) flashRead(&dc->flashChip, dc->flash, (flash + i) & (DC_FLASH_SIZE - 1), dc->cpu.cycles, i == 0) << (8 * i);
+		}
 		return v;
 	}
 	if (!dcIoRead(dc, a, &v)) {
@@ -308,6 +327,23 @@ static void dcGdDma(struct DC* dc) {
 	}
 }
 
+// A G2 DMA channel's transfer (holly.inc says when): SB_ADLEN's bytes, a word at a time, between
+// system memory and the G2 bus (the AICA's sound RAM and registers on channel 0), through the
+// machine's bus as the CPU would reach them. It takes the G2 bus's time: 16 bits a word every two of
+// its 25 MHz clocks, 8 of the CPU's clocks a byte (docs/OPEN.md 24).
+static uint64_t dcG2Dma(struct DC* dc, unsigned channel) {
+	const struct Holly* H = &dc->holly;
+	uint32_t base = SB_ADSTAG + channel * SB_G2_CHANNEL;
+	uint32_t g2 = HOLLY_SB(H, base + SB_G2_STAG) & 0x1FFFFFE0, system = HOLLY_SB(H, base + SB_G2_STAR) & 0x1FFFFFE0;
+	uint32_t length = HOLLY_SB(H, base + SB_G2_LEN) & 0x01FFFFE0;
+	bool toSystem = HOLLY_SB(H, base + SB_G2_DIR) & 1;
+	for (uint32_t i = 0; i < length; i += 4) {
+		uint32_t from = (toSystem ? g2 : system) + i, to = (toSystem ? system : g2) + i;
+		dcWrite(dc, to & 0x1FFFFFFF, 4, dcRead(dc, from & 0x1FFFFFFF, 4));
+	}
+	return (uint64_t) length * 8 + 32;
+}
+
 // A store queue's 32 bytes: to the tile accelerator's area together, elsewhere a word at a time.
 static void dcSqBurst(struct DC* dc, uint32_t a, const uint32_t* data) {
 	if ((a >> 26) == 4) {
@@ -397,6 +433,7 @@ bool dcLoadFlash(struct DC* dc, const uint8_t* data, size_t size) {
 		return false;
 	}
 	memcpy(dc->flash, data, size);
+	dc->flashChip.changed = false;
 	return true;
 }
 
@@ -417,6 +454,7 @@ void dcReset(struct DC* dc) {
 	memset(dc->unmapped, 0, sizeof(dc->unmapped));
 	dc->serialLength = 0;
 	mapleReset(&dc->maple);
+	flashReset(&dc->flashChip);
 	dcResetParts(dc);
 }
 
@@ -585,6 +623,14 @@ void dcRunFrame(struct DC* dc) {
 
 void dcStep(struct DC* dc) {
 	dcRun(dc);
+}
+
+static void dcCdda(struct DC* dc, uint64_t clock, int16_t lr[2]) {
+	gdromAudio(&dc->gdrom, clock, lr);
+}
+
+size_t dcTakeAudio(struct DC* dc, int16_t* lr, size_t max) {
+	return aicaTakeSamples(&dc->aica, lr, max);
 }
 
 // FB_R_CTRL: bit 0 the output on, bits 2-3 the format (0: RGB 555, 1: RGB 565, 2: RGB 888 packed in 3

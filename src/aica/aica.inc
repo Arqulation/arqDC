@@ -2,19 +2,20 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
-// The AICA (aica.h): its registers, its timers and interrupts, its ARM7DI and its real-time clock. The
-// machine includes this file with
+// The AICA (aica.h): its registers, its timers and interrupts, its ARM7DI and its real-time clock, and
+// its sound (sound.inc). The machine includes this file with
 //   AICA_NOW(A)            the machine's clock now
 //   AICA_HZ                its clocks in a second
 //   AICA_SCHEDULE(A)       A->nextEvent changed: the machine calls aicaEvents() at that clock
 //   AICA_MAIN_INT(A, on)   the AICA's interrupt to the main CPU, on or off (Holly's SB_ISTEXT bit 1)
+//   AICA_CDDA(A, clock, lr) the drive's CD-DA at that clock of the machine's: left and right, 16 bits
 // defined, and calls aicaReset() at power-on, aicaEvents() when its clock reaches A->nextEvent, and the
 // main CPU's functions at the end for H'00700000-H'00707FFF, the sound RAM and H'00710000-H'0071000B
 // (the CPU reaches them over the G2 bus).
 //
 // The sound side runs behind the machine and catches up whenever the main CPU reaches the AICA, and
 // every AICA_SLICE samples at least: the ARM's instructions one at a time, and at each sample's end the
-// timers. The ARM is Arqulators' ARM core (arqulators/cpu/arm), which is the ARM7TDMI: the ARM7DI has
+// timers and the sound's sample, taken by the frontend with aicaTakeSamples(). The ARM is Arqulators' ARM core (arqulators/cpu/arm), which is the ARM7TDMI: the ARM7DI has
 // neither Thumb nor the ARMv4 instructions, which its code doesn't use (docs/OPEN.md 17).
 
 // The ARM's clock, in a second and in a sample (44.1 kHz): docs/OPEN.md 17
@@ -55,6 +56,8 @@ static inline void aicaSetReg(struct AICA* A, uint32_t r, uint32_t v) {
 	memcpy(&A->regs[r], &v, 4);
 }
 
+#include "sound.inc"
+
 // ---- Interrupts
 
 // The level a source interrupts the ARM at: its bit in SCILV0, SCILV1 and SCILV2
@@ -86,10 +89,13 @@ static void aicaRaise(struct AICA* A, uint32_t sources) {
 	aicaInterrupts(A);
 }
 
-// A sample's end: each timer counts it toward its step (one every 2 ^ TxCTL samples), and one going from
-// H'FF to 0 raises its interrupt; so does the sample itself.
+static inline uint64_t aicaClockOf(const struct AICA* A, uint64_t a);
+
+// A sample's end: the sound's sample made; each timer counts it toward its step (one every 2 ^ TxCTL
+// samples), and one going from H'FF to 0 raises its interrupt; so does the sample itself.
 static void aicaSample(struct AICA* A) {
 	++A->samples;
+	aicaSound(A, aicaClockOf(A, A->samples * AICA_SAMPLE_CLOCKS));
 	uint32_t sources = AICA_INT_SAMPLE;
 	for (unsigned t = 0; t < 3; ++t) {
 		uint32_t r = AICA_TIMER + 4 * t, v = aicaReg(A, r);
@@ -110,11 +116,16 @@ static void aicaSample(struct AICA* A) {
 static void aicaArmReset(struct AICA* A);
 
 // A register's word as it reads: what was written, but for those that read otherwise
-static uint32_t aicaRegWord(const struct AICA* A, uint32_t r, bool arm) {
+static uint32_t aicaRegWord(struct AICA* A, uint32_t r, bool arm) {
 	switch (r) {
 	case AICA_MIDI: return aicaReg(A, r) | 0x800;  // no MIDI: the output's FIFO stays empty
+	case AICA_STATUS:
+	case AICA_POSITION: return aicaMonitor(A, r);
 	case AICA_L: return arm ? A->level : 0;
 	case AICA_M: return 0;
+	}
+	if (r >= AICA_TEMP && r < AICA_DSP_END) {
+		return aicaDspRead(A, r);
 	}
 	return aicaReg(A, r);
 }
@@ -125,6 +136,24 @@ static void aicaRegStore(struct AICA* A, uint32_t a, unsigned size, uint32_t v, 
 	uint32_t r = a & (AICA_REGS_SIZE - 4), shift = (a & 3) * 8;
 	uint32_t mask = (size == 4 ? 0xFFFFFFFFu : size == 2 ? 0xFFFFu : 0xFFu) << shift;
 	uint32_t bits = (v << shift) & mask, old = aicaReg(A, r), word = (old & ~mask) | bits;
+	if (A->regTrace) {
+		A->regTrace(A->regTraceUser, a, size, v, arm);
+	}
+	if (r < AICA_EFFECT) {
+		// a slot's: KYONEX keys the slots and isn't kept
+		if ((r & 0x7F) == AICA_SLOT_PLAY) {
+			aicaSetReg(A, r, word & ~0x8000u);
+			if (bits & 0x8000) {
+				aicaKeys(A);
+			}
+			return;
+		}
+	} else if (r >= AICA_MPRO && r < AICA_TEMP) {
+		A->dsp.changed = true;
+	} else if (r >= AICA_TEMP && r < AICA_DSP_END) {
+		aicaDspWrite(A, r, word >> shift & 0xFFFF);
+		return;
+	}
 	switch (r) {
 	case AICA_SCIPD:
 	case AICA_MCIPD:
@@ -344,6 +373,7 @@ static void aicaReset(struct AICA* A) {
 	A->armClock = aicaArmClockAt(A, AICA_NOW(A));
 	A->samples = A->armClock / AICA_SAMPLE_CLOCKS;
 	memset(A->timerSteps, 0, sizeof(A->timerSteps));
+	aicaSoundReset(A);
 	A->level = 0;
 	A->readOnly = false;
 	A->armStrays = 0;
@@ -357,6 +387,16 @@ static void aicaReset(struct AICA* A) {
 }
 
 // ---- The main CPU's side
+
+// The samples made since the frontend last took them, up to max (left and right in turn); how many
+static size_t aicaTakeSamples(struct AICA* A, int16_t* lr, size_t max) {
+	aicaCatchUp(A);
+	size_t n = A->outCount < max ? A->outCount : max;
+	memcpy(lr, A->out, n * 2 * sizeof(int16_t));
+	memmove(A->out, A->out[n], (A->outCount - n) * 2 * sizeof(int16_t));
+	A->outCount -= (uint32_t) n;
+	return n;
+}
 
 // The registers at H'00700000 (a, the offset): a word read, and a write of size bytes
 static uint32_t aicaRead(struct AICA* A, uint32_t a) {
@@ -394,8 +434,9 @@ static uint32_t aicaRtcNow(struct AICA* A) {
 	return A->rtc;
 }
 
-// H'00710000: the upper 16 bits of the count; H'00710004: the lower 16; H'00710008: bit 0 enables
-// writing the count. Writing the lower half restarts the second and clears the enable.
+// H'00710000: the upper 16 bits of the count; H'00710004: the lower 16; H'00710008: bit 0 (EN) enables
+// writing the count. Writing the lower half clears the count below a second; writing the upper half
+// protects the count again (the system architecture manual, 4.2.3.1).
 static uint32_t aicaRtcRead(struct AICA* A, uint32_t a) {
 	switch (a & 0xC) {
 	case 0: return aicaRtcNow(A) >> 16;
@@ -409,6 +450,7 @@ static void aicaRtcWrite(struct AICA* A, uint32_t a, uint32_t v) {
 	case 0:
 		if (A->rtcWritable) {
 			A->rtc = (aicaRtcNow(A) & 0xFFFF) | (v & 0xFFFF) << 16;
+			A->rtcWritable = false;
 		}
 		break;
 	case 4:
@@ -416,7 +458,6 @@ static void aicaRtcWrite(struct AICA* A, uint32_t a, uint32_t v) {
 			aicaRtcNow(A);
 			A->rtc = (A->rtc & 0xFFFF0000) | (v & 0xFFFF);
 			A->rtcSince = AICA_NOW(A);
-			A->rtcWritable = false;
 		}
 		break;
 	case 8: A->rtcWritable = v & 1; break;

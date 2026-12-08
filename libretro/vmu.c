@@ -64,29 +64,31 @@ void vmuOpen(struct DC* dc, retro_environment_t environment, retro_log_printf_t 
 	}
 }
 
-// The file written whole, through a second file so a write cut short leaves the old one
-static void write(struct DC* dc, unsigned port, unsigned socket) {
-	const char* path = paths[port][socket];
-	dirty[port][socket] = false;
-	if (!path[0]) {
-		return;
-	}
+bool vmuWriteWhole(const char* path, const uint8_t* data, size_t size) {
 	char part[4096 + 8];
 	snprintf(part, sizeof(part), "%s.part", path);
 	FILE* f = fopen(part, "wb");
-	const struct MapleVmu* V = dcVmu(dc, port, socket);
-	bool done = f && fwrite(V->flash, 1, sizeof(V->flash), f) == sizeof(V->flash);
+	bool done = f && fwrite(data, 1, size, f) == size;
 	if (f && fclose(f)) {
 		done = false;
 	}
 #ifdef _WIN32
-	remove(path);
+	if (done) {
+		remove(path);
+	}
 #endif
 	if (!done || rename(part, path)) {
 		remove(part);
-		if (logged) {
-			logged(RETRO_LOG_ERROR, "arqDC: couldn't save the VMU in %s\n", path);
-		}
+		return false;
+	}
+	return true;
+}
+
+static void write(struct DC* dc, unsigned port, unsigned socket) {
+	const char* path = paths[port][socket];
+	dirty[port][socket] = false;
+	if (path[0] && !vmuWriteWhole(path, dcVmu(dc, port, socket)->flash, MAPLE_VMU_SIZE) && logged) {
+		logged(RETRO_LOG_ERROR, "arqDC: couldn't save the VMU in %s\n", path);
 	}
 }
 
