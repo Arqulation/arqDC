@@ -1225,7 +1225,13 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 	case SH4_OP_FSCHG:
 		xAluI(e, X_XOR, 4, M(R15, OFF(cpu.regs.fpscr)), SH4_FPSCR_SZ);
 		break;
-	default: {
+	case SH4_OP_FMOV:
+	case SH4_OP_FMOVLD:
+	case SH4_OP_FMOVLD0:
+	case SH4_OP_FMOVLDP:
+	case SH4_OP_FMOVST:
+	case SH4_OP_FMOVSTM:
+	case SH4_OP_FMOVST0: {
 		// FMOV, by FPSCR.SZ: one register or a pair
 		xTestI(e, 4, M(R15, OFF(cpu.regs.fpscr)), SH4_FPSCR_SZ);
 		uint8_t* pair = xJcc(e, CC_NE, NULL);
@@ -1259,6 +1265,14 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 		}
 		break;
 	}
+	default:  // the arithmetic, by its own helper
+		spill(c);
+		xMovI(e, RSI, in->opcode);
+		xMovI(e, RDX, in->address);
+		callHelper(c, dcJitFpuHelper(in->id));
+		xAluI(e, X_CMP, 4, R(RAX), -1);
+		xJcc(e, CC_NE, c->jit->dispatchKey);
+		break;
 	}
 	done[doneCount++] = xJmp(e, NULL);
 	for (int i = 0; i < slowCount; ++i) {

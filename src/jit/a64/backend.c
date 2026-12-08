@@ -1259,7 +1259,13 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 		aLogicImm(e, A_EOR_IMM, 16, 16, SH4_FPSCR_SZ);
 		storeField(e, 16, OFF(cpu.regs.fpscr), 4);
 		break;
-	default: {
+	case SH4_OP_FMOV:
+	case SH4_OP_FMOVLD:
+	case SH4_OP_FMOVLD0:
+	case SH4_OP_FMOVLDP:
+	case SH4_OP_FMOVST:
+	case SH4_OP_FMOVSTM:
+	case SH4_OP_FMOVST0: {
 		// FMOV, by FPSCR.SZ: one register or a pair
 		loadField(e, 16, OFF(cpu.regs.fpscr), 4);
 		uint8_t* pair = aTbnz(e, 16, 20, NULL);
@@ -1292,6 +1298,17 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 			fpuAccess(c, in, field + 4, 4);
 			fpuWriteBack(c, in, 8);
 		}
+		break;
+	}
+	default: {  // the arithmetic, by its own helper
+		spill(c);
+		aMovImm(e, 1, in->opcode);
+		aMovImm(e, 2, in->address);
+		callHelper(c, dcJitFpuHelper(in->id));
+		aDpImm(e, A_ADDS_IMM, ZR, 0, 1);
+		uint8_t* on = aBcond(e, C_EQ, NULL);
+		aB(e, c->jit->dispatchKey);
+		patchHere(e, on);
 		break;
 	}
 	}

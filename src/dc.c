@@ -941,6 +941,60 @@ bool dcJitExecuteId(struct DC* dc, uint32_t pc, uint16_t op, unsigned id, bool s
 	return sh4ExecuteId(&dc->cpu, pc, op, id, slot);
 }
 
+// The recompiler's helpers for the FPU's arithmetic, one for each instruction so that each folds to it
+// and a call site always calls the same one. The compiled code has added the clocks and checked that the
+// FPU is enabled; each returns ~0, or after an exception the key of the block it goes to.
+uint32_t jitFaultKey(struct DC*);
+#define DC_JIT_FPU(name) \
+	static uint32_t dcJitFpu##name(struct DC* dc, uint32_t op, uint32_t pc) { \
+		struct SH4* S = &dc->cpu; \
+		S->at = pc; \
+		S->regs.pc = pc + 2; \
+		return sh4FpuOp(S, op, SH4_OP_##name) ? ~0u : jitFaultKey(dc); \
+	}
+DC_JIT_FPU(FABS)
+DC_JIT_FPU(FNEG)
+DC_JIT_FPU(FADD)
+DC_JIT_FPU(FSUB)
+DC_JIT_FPU(FMUL)
+DC_JIT_FPU(FDIV)
+DC_JIT_FPU(FCMPEQ)
+DC_JIT_FPU(FCMPGT)
+DC_JIT_FPU(FMAC)
+DC_JIT_FPU(FSQRT)
+DC_JIT_FPU(FLOAT)
+DC_JIT_FPU(FTRC)
+DC_JIT_FPU(FCNVSD)
+DC_JIT_FPU(FCNVDS)
+DC_JIT_FPU(FIPR)
+DC_JIT_FPU(FTRV)
+DC_JIT_FPU(FSCA)
+DC_JIT_FPU(FSRRA)
+
+const void* dcJitFpuHelper(unsigned id) {
+	switch (id) {
+	case SH4_OP_FABS: return (const void*) dcJitFpuFABS;
+	case SH4_OP_FNEG: return (const void*) dcJitFpuFNEG;
+	case SH4_OP_FADD: return (const void*) dcJitFpuFADD;
+	case SH4_OP_FSUB: return (const void*) dcJitFpuFSUB;
+	case SH4_OP_FMUL: return (const void*) dcJitFpuFMUL;
+	case SH4_OP_FDIV: return (const void*) dcJitFpuFDIV;
+	case SH4_OP_FCMPEQ: return (const void*) dcJitFpuFCMPEQ;
+	case SH4_OP_FCMPGT: return (const void*) dcJitFpuFCMPGT;
+	case SH4_OP_FMAC: return (const void*) dcJitFpuFMAC;
+	case SH4_OP_FSQRT: return (const void*) dcJitFpuFSQRT;
+	case SH4_OP_FLOAT: return (const void*) dcJitFpuFLOAT;
+	case SH4_OP_FTRC: return (const void*) dcJitFpuFTRC;
+	case SH4_OP_FCNVSD: return (const void*) dcJitFpuFCNVSD;
+	case SH4_OP_FCNVDS: return (const void*) dcJitFpuFCNVDS;
+	case SH4_OP_FIPR: return (const void*) dcJitFpuFIPR;
+	case SH4_OP_FTRV: return (const void*) dcJitFpuFTRV;
+	case SH4_OP_FSCA: return (const void*) dcJitFpuFSCA;
+	case SH4_OP_FSRRA: return (const void*) dcJitFpuFSRRA;
+	default: return NULL;
+	}
+}
+
 uint16_t dcJitFetch(struct DC* dc, uint32_t pc) {
 	return SH4_FETCH(&dc->cpu, sh4FetchAddr(&dc->cpu, pc));
 }

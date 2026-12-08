@@ -561,6 +561,11 @@ void dcJitEvents(struct DC*);
 // sh4Execute(): false when it took an exception.
 bool dcJitExecute(struct DC*, uint32_t pc, uint16_t op, bool slot);
 bool dcJitExecuteId(struct DC*, uint32_t pc, uint16_t op, unsigned id, bool slot);
+// The helper for an FPU arithmetic instruction, NULL for any other: uint32_t (*)(struct DC*, uint32_t op,
+// uint32_t pc), returning ~0, or after an exception jitFaultKey().
+const void* dcJitFpuHelper(unsigned id);
+// The key of the block an exception left the CPU at.
+uint32_t jitFaultKey(struct DC*);
 uint16_t dcJitFetch(struct DC*, uint32_t pc);
 // A data access's checks without the exception: false where the exact CPU would take one.
 bool dcJitDataOk(struct DC*, uint32_t address, int size);

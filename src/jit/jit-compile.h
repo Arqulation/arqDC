@@ -39,7 +39,8 @@ static bool isDynamic(struct Compiler* c, const struct Inst* in) {
 	case I_MEM:
 		return !(in->id == SH4_OP_MOVWPC || in->id == SH4_OP_MOVLPC) || !jitPlainRead(c->dc, in->target, in->size, NULL);
 	case I_FPU:
-		return in->size || in->id == SH4_OP_PREF;  // an access, or a store queue sent
+		// an access, a store queue sent, or the arithmetic (which can take extra clocks or trap)
+		return in->size || in->id == SH4_OP_PREF || dcJitFpuHelper(in->id);
 	default:
 		return true;
 	}

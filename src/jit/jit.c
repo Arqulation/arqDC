@@ -1207,6 +1207,24 @@ void jitDecode(struct DC* dc, struct Inst* in, uint32_t address, uint16_t opcode
 	case SH4_OP_STSFPUL:
 	case SH4_OP_FSCHG:
 	case SH4_OP_PREF:
+	case SH4_OP_FABS:
+	case SH4_OP_FNEG:
+	case SH4_OP_FADD:
+	case SH4_OP_FSUB:
+	case SH4_OP_FMUL:
+	case SH4_OP_FDIV:
+	case SH4_OP_FCMPEQ:
+	case SH4_OP_FCMPGT:
+	case SH4_OP_FMAC:
+	case SH4_OP_FSQRT:
+	case SH4_OP_FLOAT:
+	case SH4_OP_FTRC:
+	case SH4_OP_FCNVSD:
+	case SH4_OP_FCNVDS:
+	case SH4_OP_FIPR:
+	case SH4_OP_FTRV:
+	case SH4_OP_FSCA:
+	case SH4_OP_FSRRA:
 		in->kind = slot ? I_EXEC : I_FPU;
 		break;
 	case SH4_OP_BF:
@@ -2117,6 +2135,10 @@ static void slotFailed(struct DC* dc, uint32_t branch) {
 // Runs an instruction compiled code leaves to sh4Execute(), which counts its clocks: opcode carries
 // its id (sh4OpOf's, decoded when compiling) in bits 16 up. Returns ~0 to go on, or the block key the
 // CPU goes on at after an exception.
+uint32_t jitFaultKey(struct DC* dc) {
+	return blockKey(dc->cpu.regs.pc, userMode(dc));
+}
+
 uint32_t jitHelperExecute(struct DC* dc, uint32_t opcode, uint32_t address) {
 	struct SH4* S = &dc->cpu;
 	bool slot = address & 1;
