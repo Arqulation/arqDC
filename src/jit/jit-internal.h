@@ -560,6 +560,7 @@ bool dcJitBoundary(struct DC*);
 void dcJitEvents(struct DC*);
 // sh4Execute(): false when it took an exception.
 bool dcJitExecute(struct DC*, uint32_t pc, uint16_t op, bool slot);
+bool dcJitExecuteId(struct DC*, uint32_t pc, uint16_t op, unsigned id, bool slot);
 uint16_t dcJitFetch(struct DC*, uint32_t pc);
 // A data access's checks without the exception: false where the exact CPU would take one.
 bool dcJitDataOk(struct DC*, uint32_t address, int size);

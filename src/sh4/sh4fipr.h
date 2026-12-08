@@ -109,8 +109,9 @@ static inline uint32_t sh4FiprRound(int64_t sum, int emax, bool towardZero, bool
 		*cause = 1 | 2;
 		return 0;
 	}
-	uint32_t sign = sum < 0 ? 0x80000000u : 0;
-	uint64_t magnitude = (uint64_t) (sum < 0 ? -sum : sum), q;
+	int64_t negative = -(int64_t) (sum < 0);  // all ones for a negative sum
+	uint32_t sign = (uint32_t) negative & 0x80000000u;
+	uint64_t magnitude = (uint64_t) ((sum ^ negative) - negative), q;
 	int top = sh4FiprTop(magnitude);
 	int e = top + emax - 280 + 127;  // the biased exponent, before rounding
 	int shift = top - 23;
@@ -149,6 +150,63 @@ static inline uint32_t sh4FiprRound(int64_t sum, int emax, bool towardZero, bool
 }
 
 
+// The common case quickly: every operand a normal number or a zero (with dn, a denormalized number is
+// one), so no product is special and each product register is at least 2^26. The products and the
+// bounds on their sum are worked out without branching on the operands; when the bounds round alike
+// that is the result, as in sh4FiprDot(). Returns false, with nothing done, for the full model.
+static inline bool sh4FiprDotQuick(const uint32_t* a, int as, const uint32_t* b, int bs, bool towardZero, bool dn,
+		uint32_t* result, unsigned* cause) {
+	int exps[4], emax = 0;
+	int64_t q[4];
+	uint32_t low[4], high[4], negative[4], any = 0;
+	for (int i = 0; i < 4; ++i) {
+		uint32_t x = a[i * as], y = b[i * bs];
+		uint32_t ex = (x >> 23) & 0xFF, ey = (y >> 23) & 0xFF;
+		if (ex == 255 || ey == 255 || (!dn && ((ex == 0 && (x & 0x7FFFFF)) || (ey == 0 && (y & 0x7FFFFF))))) {
+			return false;
+		}
+		uint32_t valid = (ex != 0) & (ey != 0) & (ex + ey > 75);
+		int64_t e = (int64_t) ((y & 0x7FFFFF) | 0x800000) * ((x & 0x7FFFFF) | 0x800000) + (1 << 19);
+		uint32_t r = (uint32_t) e & 0xFFFFF;
+		q[i] = valid ? e >> 20 : 0;
+		low[i] = valid & (r < 655360);
+		high[i] = valid & (r >= 983040);
+		exps[i] = valid ? (int) (ex + ey) : 0;
+		negative[i] = (x ^ y) >> 31;
+		emax = exps[i] > emax ? exps[i] : emax;
+		any |= valid;
+	}
+	if (!any) {
+		return false;
+	}
+	int64_t lo = 0, hi = 0;
+	for (int i = 0; i < 4; ++i) {
+		int d = emax - exps[i];
+		d = d > 40 ? 40 : d;  // a product left out has exps 0 and q 0
+		int64_t l = (q[i] - low[i]) >> d, h = (q[i] + high[i]) >> d;
+		lo += negative[i] ? -h : l;
+		hi += negative[i] ? -l : h;
+	}
+	if (lo <= 0 && hi >= 0) {
+		return false;
+	}
+	// The end nearer zero first; selected with masks, the sum's sign being as likely either way
+	int64_t negativeSum = -(int64_t) (hi < 0), near = (lo & ~negativeSum) | (hi & negativeSum),
+		far = (hi & ~negativeSum) | (lo & negativeSum);
+	unsigned causeA, causeB;
+	uint32_t ra = sh4FiprRound(near, emax, towardZero, dn, &causeA);
+	if (lo != hi) {
+		uint64_t ma = (uint64_t) ((near ^ negativeSum) - negativeSum), mb = (uint64_t) ((far ^ negativeSum) - negativeSum);
+		uint32_t rb = sh4FiprRound(far, emax, towardZero, dn, &causeB);
+		if (ra != rb || causeA != causeB || sh4FiprTop(ma) != sh4FiprTop(mb)) {
+			return false;
+		}
+	}
+	*result = ra;
+	*cause = causeA;
+	return true;
+}
+
 // One inner product: a[0], a[as], a[2 as], a[3 as] are the multiplicands (FIPR's FVm, FTRV's vector) and
 // b[0], b[bs], ... the operands the multiplier recodes (FIPR's FVn, FTRV's row of XMTRX). Each product's
 // 24-bit fractions go through the array and keep 28 bits; the products are aligned to the largest one by
@@ -166,6 +224,10 @@ static inline uint32_t sh4FiprRound(int64_t sum, int emax, bool towardZero, bool
 // infinity, or the largest number rounding toward zero.
 static inline uint32_t sh4FiprDot(const uint32_t* a, int as, const uint32_t* b, int bs, bool towardZero, bool dn,
 		unsigned* cause) {
+	uint32_t quick;
+	if (sh4FiprDotQuick(a, as, b, bs, towardZero, dn, &quick, cause)) {
+		return quick;
+	}
 	bool nan = false, invalid = false;
 	int positiveInf = 0, negativeInf = 0, count = 0;
 	uint32_t sign0 = (a[0] ^ b[0]) >> 31;

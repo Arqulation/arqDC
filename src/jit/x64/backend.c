@@ -1109,7 +1109,7 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 static void emitExecute(struct Compiler* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
 	spill(c);
-	xMovI(e, RSI, in->opcode);
+	xMovI(e, RSI, in->opcode | (uint32_t) in->id << 16);
 	xMovI(e, RDX, in->address | in->slot);
 	callHelper(c, jitHelperExecute);
 	xAluI(e, X_CMP, 4, R(RAX), -1);

@@ -1145,7 +1145,7 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 static void emitExecute(struct Compiler* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
 	spill(c);
-	aMovImm(e, 1, in->opcode);
+	aMovImm(e, 1, in->opcode | (uint32_t) in->id << 16);
 	aMovImm(e, 2, in->address | in->slot);
 	callHelper(c, jitHelperExecute);
 	aDpImm(e, A_ADDS_IMM, ZR, 0, 1);

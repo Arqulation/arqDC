@@ -2114,13 +2114,14 @@ static void slotFailed(struct DC* dc, uint32_t branch) {
 	}
 }
 
-// Runs an instruction compiled code leaves to sh4Execute(), which counts its clocks. Returns ~0 to
-// go on, or the block key the CPU goes on at after an exception.
+// Runs an instruction compiled code leaves to sh4Execute(), which counts its clocks: opcode carries
+// its id (sh4OpOf's, decoded when compiling) in bits 16 up. Returns ~0 to go on, or the block key the
+// CPU goes on at after an exception.
 uint32_t jitHelperExecute(struct DC* dc, uint32_t opcode, uint32_t address) {
 	struct SH4* S = &dc->cpu;
 	bool slot = address & 1;
 	uint32_t pc = address & ~1u;
-	if (!dcJitExecute(dc, pc, (uint16_t) opcode, slot)) {
+	if (!dcJitExecuteId(dc, pc, (uint16_t) opcode, opcode >> 16, slot)) {
 		if (slot) {
 			slotFailed(dc, pc - 2);
 		}

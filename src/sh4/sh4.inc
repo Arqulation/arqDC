@@ -1093,6 +1093,7 @@ static bool sh4Fcmp(struct SH4* S, bool gt, unsigned n, unsigned m) {
 
 // ---- Execution
 
+static bool sh4ExecuteId(struct SH4* S, uint32_t pc, uint32_t op, unsigned id, bool slot);
 static bool sh4Execute(struct SH4* S, uint32_t pc, uint32_t op, bool slot);
 
 // A delayed branch's slot: the instruction after the branch at pc. Returns false if it took an exception,
@@ -1122,7 +1123,11 @@ static bool sh4Slot(struct SH4* S, uint32_t pc) {
 // Executes op, the instruction at pc (in a delayed branch's slot if slot). Returns false if it took an
 // exception.
 static bool sh4Execute(struct SH4* S, uint32_t pc, uint32_t op, bool slot) {
-	unsigned id = sh4OpOf[op];
+	return sh4ExecuteId(S, pc, op, sh4OpOf[op], slot);
+}
+
+// sh4Execute() for an instruction already decoded: id is sh4OpOf[op] (the recompiler has it).
+static bool sh4ExecuteId(struct SH4* S, uint32_t pc, uint32_t op, unsigned id, bool slot) {
 	unsigned flags = sh4OpInfo[id].flags;
 	S->cycles += sh4OpInfo[id].clocks;
 	S->at = slot ? pc - 2 : pc;

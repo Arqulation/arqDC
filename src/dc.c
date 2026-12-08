@@ -937,6 +937,10 @@ bool dcJitExecute(struct DC* dc, uint32_t pc, uint16_t op, bool slot) {
 	return sh4Execute(&dc->cpu, pc, op, slot);
 }
 
+bool dcJitExecuteId(struct DC* dc, uint32_t pc, uint16_t op, unsigned id, bool slot) {
+	return sh4ExecuteId(&dc->cpu, pc, op, id, slot);
+}
+
 uint16_t dcJitFetch(struct DC* dc, uint32_t pc) {
 	return SH4_FETCH(&dc->cpu, sh4FetchAddr(&dc->cpu, pc));
 }
