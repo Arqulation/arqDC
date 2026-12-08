@@ -44,6 +44,25 @@ void controlsEnvironment(retro_environment_t environment) {
 		ports[i] = (struct retro_controller_info) { devices, sizeof(devices) / sizeof(devices[0]) };
 	}
 	environment(RETRO_ENVIRONMENT_SET_CONTROLLER_INFO, ports);
+	// Every RetroPad input any of the pads, sticks and wheels reads, named for the controller (and where
+	// another device gives it its own use, that too), so that the frontend can remap them
+#define J(port, id, name) { port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_##id, name }
+#define A(port, index, id, name) { port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_##index, RETRO_DEVICE_ID_ANALOG_##id, name }
+#define PORT(p) \
+	J(p, UP, "D-Pad Up"), J(p, DOWN, "D-Pad Down"), J(p, LEFT, "D-Pad Left"), J(p, RIGHT, "D-Pad Right"), \
+	J(p, B, "A"), J(p, A, "B"), J(p, Y, "X"), J(p, X, "Y"), J(p, START, "Start"), \
+	J(p, L2, "L Trigger"), J(p, R2, "R Trigger"), { p, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_BUTTON, RETRO_DEVICE_ID_JOYPAD_L2, "L Trigger" }, \
+	{ p, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_BUTTON, RETRO_DEVICE_ID_JOYPAD_R2, "R Trigger" }, \
+	J(p, L, "Z (Arcade Stick), Left Lever (Wheel)"), J(p, R, "C (Arcade Stick), Right Lever (Wheel)"), \
+	J(p, SELECT, "D (Twin Stick)"), \
+	A(p, LEFT, X, "Analog X"), A(p, LEFT, Y, "Analog Y"), \
+	A(p, RIGHT, X, "Right Lever X (Twin Stick), Tilt X (Fishing)"), \
+	A(p, RIGHT, Y, "Right Lever Y (Twin Stick), Tilt Y (Fishing)")
+	static const struct retro_input_descriptor descriptors[] = { PORT(0), PORT(1), PORT(2), PORT(3), { 0, 0, 0, 0, NULL } };
+#undef PORT
+#undef A
+#undef J
+	environment(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, (void*) descriptors);
 }
 
 // The Maple device for libretro's: its subclasses, or for a plain one the nearest
