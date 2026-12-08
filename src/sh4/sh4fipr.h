@@ -68,31 +68,25 @@ static inline int sh4FiprTop(uint64_t x) {
 // one's complement, so its +1 is lost; the first three rows give a carry into column 16 when at least two
 // of their column-15 bits are set; and the parity of rows 6-8's column-16 bits is lost. The rows from
 // digit 9 up are exact, so they are one ordinary product. The product register adds 2^19 to this.
+//
+// Worked out as the exact product less what the array loses: the nine low digits' rows add up to their
+// value times mul, less a 1 at each negative digit's place, so only each row's bits below column 17
+// matter, and those come from 32-bit arithmetic.
 static inline int64_t sh4FiprMul(int64_t rec, int64_t mul) {
-	uint32_t low = (uint32_t) rec & 0x3FFFF;  // bits 17-0: digits 0-8
-	int64_t lowValue = (int64_t) low - (low & 0x20000 ? 0x40000 : 0);
-	int64_t sum = (rec - lowValue) * mul;
-	uint32_t bits = low << 1;  // with bit -1, which is 0
-	int carry15 = 0, parity16 = 0;
-	for (int k = 0; k < 9; ++k, bits >>= 2) {
-		int digit = (int) (bits & 1) + (int) ((bits >> 1) & 1) - 2 * (int) ((bits >> 2) & 1);
-		int64_t magnitude = (int64_t) (digit < 0 ? -digit : digit) * mul;
-		int64_t row = (digit < 0 ? ~magnitude : magnitude) * ((int64_t) 1 << (2 * k));
-		sum += sh4FiprAsr(row, 16) * 65536;
-		if (k < 3) {
-			carry15 += (int) (sh4FiprAsr(row, 15) & 1);
-		}
-		if (k >= 6) {
-			parity16 ^= (int) (sh4FiprAsr(row, 16) & 1);
-		}
+	// Each digit's row before its shift, by bits 2k+1, 2k and 2k-1: 0, m, m, 2m, ~2m, ~m, ~m, 0
+	uint32_t m = (uint32_t) mul, rows[8] = { 0, m, m, 2 * m, ~(2 * m), ~m, ~m, 0 };
+	uint32_t bits = ((uint32_t) rec & 0x3FFFF) << 1, lost = 0, carry15 = 0, parity16 = 0;
+#define SH4_FIPR_ROW(k)                                                                  \
+	{                                                                                    \
+		uint32_t b = (bits >> (2 * (k))) & 7, row = rows[b] << (2 * (k));                \
+		lost += (row & 0xFFFF) + ((uint32_t) (b - 4 < 3) << (2 * (k)));  /* 4-6: negative */ \
+		if ((k) < 3) carry15 += (row >> 15) & 1;                                         \
+		if ((k) >= 6) parity16 ^= (row >> 16) & 1;                                       \
 	}
-	if (carry15 >= 2) {
-		sum += 65536;
-	}
-	if (parity16) {
-		sum -= 65536;
-	}
-	return sum;
+	SH4_FIPR_ROW(0) SH4_FIPR_ROW(1) SH4_FIPR_ROW(2) SH4_FIPR_ROW(3) SH4_FIPR_ROW(4)
+	SH4_FIPR_ROW(5) SH4_FIPR_ROW(6) SH4_FIPR_ROW(7) SH4_FIPR_ROW(8)
+#undef SH4_FIPR_ROW
+	return rec * mul - (int64_t) lost + (carry15 >= 2 ? 65536 : 0) - (parity16 ? 65536 : 0);
 }
 
 // A product register (the product plus 2^19) shifted right u places, as the aligner before the adder
@@ -108,104 +102,9 @@ static inline int64_t sh4FiprLatch(int64_t rec, int64_t mul) {
 
 // ---- FIPR and FTRV
 
-// One inner product: a[0], a[as], a[2 as], a[3 as] are the multiplicands (FIPR's FVm, FTRV's vector) and
-// b[0], b[bs], ... the operands the multiplier recodes (FIPR's FVn, FTRV's row of XMTRX). Each product's
-// 24-bit fractions go through the array and keep 28 bits; the products are aligned to the largest one by
-// truncation (no guard bits), added exactly, and the sum rounded once, to nearest (ties to even, with
-// everything below the rounding point counted) or toward zero. Returns the result and, in *cause, the
-// cause bits it raises.
-//
-// A product with a zero operand, or whose biased exponents add up to 75 or less, is left out. With dn
-// (FPSCR.DN) a denormalized operand is a zero and a result below the normal range a signed zero; without
-// it a denormalized operand goes in as it is (exponent 1, no hidden bit) and such a result is a
-// denormalized number, rounded once at its own place. Any NaN, an infinity times zero, or infinities of
-// both signs give the quiet NaN (invalid for a signaling NaN, infinity times zero and the infinities);
-// one infinity keeps its sign, and two or more of the same sign take product 0's sign, whatever product 0
-// is (measured, for FIPR and FTRV). An exact zero sum is +0, inexact and underflowing; an overflow is
-// infinity, or the largest number rounding toward zero.
-static inline uint32_t sh4FiprDot(const uint32_t* a, int as, const uint32_t* b, int bs, bool towardZero, bool dn,
-		unsigned* cause) {
-	bool nan = false, invalid = false;
-	int positiveInf = 0, negativeInf = 0, count = 0;
-	uint32_t sign0 = (a[0] ^ b[0]) >> 31;
-	bool negatives[4];
-	int exps[4];
-	int64_t products[4];
-	for (int i = 0; i < 4; ++i) {
-		uint32_t x = a[i * as], y = b[i * bs], fx = x & 0x7FFFFF, fy = y & 0x7FFFFF;
-		int ex = (x >> 23) & 0xFF, ey = (y >> 23) & 0xFF;
-		bool negative = (x ^ y) >> 31;
-		bool zeroX = ex == 0 && (dn || fx == 0), zeroY = ey == 0 && (dn || fy == 0);
-		bool infX = ex == 255 && fx == 0, infY = ey == 255 && fy == 0;
-		bool nanX = ex == 255 && fx != 0, nanY = ey == 255 && fy != 0;
-		if (nanX || nanY) {
-			nan = true;
-			invalid |= (nanX && (fx & 0x400000)) || (nanY && (fy & 0x400000));  // a signaling one
-			continue;
-		}
-		if ((infX && zeroY) || (infY && zeroX)) {
-			nan = invalid = true;
-			continue;
-		}
-		if (infX || infY) {
-			if (negative) {
-				++negativeInf;
-			} else {
-				++positiveInf;
-			}
-			continue;
-		}
-		if (zeroX || zeroY) {
-			continue;
-		}
-		if (ex == 0) {
-			ex = 1;
-		} else {
-			fx |= 0x800000;
-		}
-		if (ey == 0) {
-			ey = 1;
-		} else {
-			fy |= 0x800000;
-		}
-		if (ex + ey <= 75) {
-			continue;
-		}
-		int64_t p = (sh4FiprMul(fy, fx) + (1 << 19)) >> 20;  // the 28-bit product register
-		if (p == 0) {
-			continue;
-		}
-		negatives[count] = negative;
-		exps[count] = ex + ey;
-		products[count] = p;
-		++count;
-	}
-	if (positiveInf && negativeInf) {
-		nan = invalid = true;
-	}
-	if (nan) {
-		*cause = invalid ? 16 : 0;
-		return SH4_FIPR_QNAN;
-	}
-	*cause = 0;
-	if (positiveInf + negativeInf >= 2) {
-		return sign0 << 31 | 0x7F800000;
-	}
-	if (positiveInf || negativeInf) {
-		return positiveInf ? 0x7F800000 : 0xFF800000;
-	}
-	int emax = 0;
-	for (int i = 0; i < count; ++i) {
-		if (exps[i] > emax) {
-			emax = exps[i];
-		}
-	}
-	int64_t sum = 0;
-	for (int i = 0; i < count; ++i) {
-		int d = emax - exps[i];
-		int64_t p = d >= 40 ? 0 : products[i] >> d;
-		sum += negatives[i] ? -p : p;
-	}
+// The sum of the aligned product registers (exponent emax: the largest product's biased exponents
+// added) rounded once to single precision, with the cause bits it raises.
+static inline uint32_t sh4FiprRound(int64_t sum, int emax, bool towardZero, bool dn, unsigned* cause) {
 	if (sum == 0) {
 		*cause = 1 | 2;
 		return 0;
@@ -247,6 +146,156 @@ static inline uint32_t sh4FiprDot(const uint32_t* a, int as, const uint32_t* b, 
 	}
 	*cause = 1;
 	return sign | (uint32_t) e << 23 | ((uint32_t) q & 0x7FFFFF);
+}
+
+
+// One inner product: a[0], a[as], a[2 as], a[3 as] are the multiplicands (FIPR's FVm, FTRV's vector) and
+// b[0], b[bs], ... the operands the multiplier recodes (FIPR's FVn, FTRV's row of XMTRX). Each product's
+// 24-bit fractions go through the array and keep 28 bits; the products are aligned to the largest one by
+// truncation (no guard bits), added exactly, and the sum rounded once, to nearest (ties to even, with
+// everything below the rounding point counted) or toward zero. Returns the result and, in *cause, the
+// cause bits it raises.
+//
+// A product with a zero operand, or whose biased exponents add up to 75 or less, is left out. With dn
+// (FPSCR.DN) a denormalized operand is a zero and a result below the normal range a signed zero; without
+// it a denormalized operand goes in as it is (exponent 1, no hidden bit) and such a result is a
+// denormalized number, rounded once at its own place. Any NaN, an infinity times zero, or infinities of
+// both signs give the quiet NaN (invalid for a signaling NaN, infinity times zero and the infinities);
+// one infinity keeps its sign, and two or more of the same sign take product 0's sign, whatever product 0
+// is (measured, for FIPR and FTRV). An exact zero sum is +0, inexact and underflowing; an overflow is
+// infinity, or the largest number rounding toward zero.
+static inline uint32_t sh4FiprDot(const uint32_t* a, int as, const uint32_t* b, int bs, bool towardZero, bool dn,
+		unsigned* cause) {
+	bool nan = false, invalid = false;
+	int positiveInf = 0, negativeInf = 0, count = 0;
+	uint32_t sign0 = (a[0] ^ b[0]) >> 31;
+	bool negatives[4];
+	int exps[4];
+	int64_t products[4], recs[4], muls[4];
+	for (int i = 0; i < 4; ++i) {
+		uint32_t x = a[i * as], y = b[i * bs], fx = x & 0x7FFFFF, fy = y & 0x7FFFFF;
+		int ex = (x >> 23) & 0xFF, ey = (y >> 23) & 0xFF;
+		bool negative = (x ^ y) >> 31;
+		bool zeroX = ex == 0 && (dn || fx == 0), zeroY = ey == 0 && (dn || fy == 0);
+		bool infX = ex == 255 && fx == 0, infY = ey == 255 && fy == 0;
+		bool nanX = ex == 255 && fx != 0, nanY = ey == 255 && fy != 0;
+		if (nanX || nanY) {
+			nan = true;
+			invalid |= (nanX && (fx & 0x400000)) || (nanY && (fy & 0x400000));  // a signaling one
+			continue;
+		}
+		if ((infX && zeroY) || (infY && zeroX)) {
+			nan = invalid = true;
+			continue;
+		}
+		if (infX || infY) {
+			if (negative) {
+				++negativeInf;
+			} else {
+				++positiveInf;
+			}
+			continue;
+		}
+		if (zeroX || zeroY) {
+			continue;
+		}
+		if (ex == 0) {
+			ex = 1;
+		} else {
+			fx |= 0x800000;
+		}
+		if (ey == 0) {
+			ey = 1;
+		} else {
+			fy |= 0x800000;
+		}
+		if (ex + ey <= 75) {
+			continue;
+		}
+		negatives[count] = negative;
+		exps[count] = ex + ey;
+		recs[count] = fy;
+		muls[count] = fx;
+		++count;
+	}
+	if (positiveInf && negativeInf) {
+		nan = invalid = true;
+	}
+	if (nan) {
+		*cause = invalid ? 16 : 0;
+		return SH4_FIPR_QNAN;
+	}
+	*cause = 0;
+	if (positiveInf + negativeInf >= 2) {
+		return sign0 << 31 | 0x7F800000;
+	}
+	if (positiveInf || negativeInf) {
+		return positiveInf ? 0x7F800000 : 0xFF800000;
+	}
+	int emax = 0;
+	for (int i = 0; i < count; ++i) {
+		if (exps[i] > emax) {
+			emax = exps[i];
+		}
+	}
+	// First without the array's losses: the exact product plus 2^19, whose product register can only be
+	// one less (the lost bits, at most 655360 below column 20 with the parity's) or one more (the
+	// carry, 65536). With every product register at least 1 (so none is left out), the sums the
+	// registers can give run from lo to hi, and rounding is monotonic: when both ends round to the same
+	// bits with the same exponent, every sum between does, and that is the chip's result.
+	{
+		bool sure = count > 0;
+		int64_t lo = 0, hi = 0;
+		for (int i = 0; i < count && sure; ++i) {
+			int64_t e = recs[i] * muls[i] + (1 << 19), q = e >> 20, r = e & 0xFFFFF;
+			int d = emax - exps[i];
+			int64_t low = d >= 40 ? 0 : (q - (r < 655360)) >> d, high = d >= 40 ? 0 : (q + (r >= 983040)) >> d;
+			sure = q >= 2;
+			lo += negatives[i] ? -high : low;
+			hi += negatives[i] ? -low : high;
+		}
+		if (sure && (lo > 0 || hi < 0)) {
+			uint64_t a = (uint64_t) (lo > 0 ? lo : -hi), b = (uint64_t) (lo > 0 ? hi : -lo);
+			unsigned causeA, causeB;
+			uint32_t ra = sh4FiprRound(lo > 0 ? lo : hi, emax, towardZero, dn, &causeA);
+			if (lo == hi) {
+				*cause = causeA;
+				return ra;
+			}
+			uint32_t rb = sh4FiprRound(lo > 0 ? hi : lo, emax, towardZero, dn, &causeB);
+			if (ra == rb && causeA == causeB && sh4FiprTop(a) == sh4FiprTop(b)) {
+				*cause = causeA;
+				return ra;
+			}
+		}
+	}
+	// Otherwise the array's products, the ones of 0 left out
+	{
+		int kept = 0;
+		for (int i = 0; i < count; ++i) {
+			int64_t p = (sh4FiprMul(recs[i], muls[i]) + (1 << 19)) >> 20;  // the 28-bit product register
+			if (p != 0) {
+				negatives[kept] = negatives[i];
+				exps[kept] = exps[i];
+				products[kept] = p;
+				++kept;
+			}
+		}
+		count = kept;
+	}
+	emax = 0;
+	for (int i = 0; i < count; ++i) {
+		if (exps[i] > emax) {
+			emax = exps[i];
+		}
+	}
+	int64_t sum = 0;
+	for (int i = 0; i < count; ++i) {
+		int d = emax - exps[i];
+		int64_t p = d >= 40 ? 0 : products[i] >> d;
+		sum += negatives[i] ? -p : p;
+	}
+	return sh4FiprRound(sum, emax, towardZero, dn, cause);
 }
 
 // ---- FSCA
