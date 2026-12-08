@@ -96,7 +96,7 @@ if(ARQ_DC_FSCA)
 endif()
 
 # The libretro core, with Arqulators' libretro pieces
-add_library(arq_dc_libretro SHARED libretro/libretro.c)
+add_library(arq_dc_libretro SHARED libretro/libretro.c libretro/controls.c libretro/vmu.c)
 target_link_libraries(arq_dc_libretro arq_dc arq_dc_disc arqulators-libretro)
 set_target_properties(arq_dc_libretro PROPERTIES PREFIX "" C_VISIBILITY_PRESET hidden)
 target_link_options(arq_dc_libretro PRIVATE -Wl,--version-script=${ARQULATORS_LINK_SCRIPT} -Wl,--no-undefined)

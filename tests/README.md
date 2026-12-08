@@ -68,7 +68,8 @@ ch2 DMA's length, interrupt and registers after it; the Maple DMA's start (only 
 again while it runs, and at each vblank-in with SB_MDTSEL set) and its end; a render's end; and the
 GD-DMA from the system architecture manual (SB_GDAPRO's key and range, a start, the data moved in parts,
 the last burst's padding and the end's interrupt, the illegal-address and overrun errors, SB_GDLEN 0,
-SB_GDEN cleared, and a transfer towards the drive). It needs nothing outside the repository.
+SB_GDEN cleared, and a transfer towards the drive); and the light gun's latch, SPG_TRIGGER_POS taken at
+the line the gun aims at and not before. It needs nothing outside the repository.
 
 ## coretest
 
@@ -99,7 +100,16 @@ The Maple DMA and a standard controller, with a DMA list built as KallistiOS's `
 one and the replies read as its drivers read them: the device information (`maple_devinfo_t`), the
 condition (`cont_cond_t`, the buttons a 0 when pressed), H'FFFFFFFF for a port with nothing and for a
 unit the controller hasn't, the replies for an unsupported function and an unknown command, nothing
-sent past the last transfer, and the bus's time. It needs nothing outside the repository.
+sent past the last transfer, and the bus's time. Then the other devices, against Sega's "Maple Bus 1.0"
+specifications for each: every device's identity (its functions, function data, area, direction,
+currents and sockets); the VMU's storage (the media information, a new VMU's system block and FAT, a
+block read, a write in its four phases and the file errors for a phase out of order, a block out of
+range and a write broken off), its screen (a write, the contrast, a reset) and its clock (read, set,
+refused when wrong); the vibration pack's and the fishing controller's sources, settings and auto-stop
+times, the settings they refuse, and the levels the shaking takes; each pad's, stick's and wheel's read
+data (the racing wheel's directions, the fishing stick's margin); the mouse's movement and wheel; the
+keyboard's keys in the order they went down, its rollover and its lamps; and the gun's light-gun mode,
+transfers skipped while it has the line. It needs nothing outside the repository.
 
 ## The manuals
 

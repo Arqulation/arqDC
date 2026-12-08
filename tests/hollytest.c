@@ -197,6 +197,22 @@ static void testSpg(struct Holly* H) {
 	CHECK("hblank-in every line", sbRead(H, SB_ISTNRM) & 32, 32);
 }
 
+// The light gun's latch: armed for a line and a place in it, SPG_TRIGGER_POS takes them when that
+// line comes, once
+static void testGunLatch(struct Holly* H) {
+	now = 0;
+	hollyReset(H);
+	setMode(H, 524, 857, 0x100, true);  // VGA
+	nextField(H);
+	uint64_t line = (858ull * 200) / 27, at = now;
+	H->gunLatch = 0x80000000u | 100u << 16 | 300;
+	runTo(H, at + 90 * line);
+	CHECK("gun: not yet at line 90", pvrRead(H, PVR_SPG_TRIGGER_POS), 0);
+	runTo(H, at + 110 * line);
+	CHECK("gun: latched at line 100", pvrRead(H, PVR_SPG_TRIGGER_POS), 100u << 16 | 300);
+	CHECK("gun: once", H->gunLatch, 0);
+}
+
 // A 32-byte block into the tile accelerator's FIFO, its first word pcw.
 static void taBlock(struct Holly* H, uint32_t pcw) {
 	uint32_t block[8] = { pcw };
@@ -445,6 +461,7 @@ int main(void) {
 	testRegisters(H);
 	testInterrupts(H);
 	testSpg(H);
+	testGunLatch(H);
 	testTa(H);
 	testDma(H);
 	testGdDma(H);

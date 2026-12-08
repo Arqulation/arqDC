@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 // dcrun --bios folder [--disc image] [--frames n] [--trace n] [--shot file.ppm] [--packets]
-//       [--press button@frame ...] [--clock now|seconds]
+//       [--press button@frame ...] [--clock now|seconds] [--device port=kind ...] [--socket A1=kind ...]
+//       [--vmu A1=file ...] [--lcd]
 // Runs the Dreamcast headless from its boot ROM (dc_boot.bin, and dc_flash.bin if it is there, in the
 // folder given), with a disc in the drive if one is given (src/disc/gdimage.h's kinds), and says where
 // the CPU got to: its registers, and the addresses it read or wrote that no part of the machine
@@ -11,7 +12,13 @@
 // end, as a PPM picture; with --packets, each packet command the drive takes, as it takes it. --press
 // holds a button of the controller on port 0 (a, b, x, y, start, up, down, left, right) for 6 fields
 // from the field given. --clock sets the AICA's clock: to the host's local time, or to seconds since
-// 1950 (otherwise it starts at 1 January 2000).
+// 1950 (otherwise it starts at 1 January 2000). --device puts a device in a port (A to D: controller,
+// arcade, twin, racing, pedals, fishing, gun, mouse, keyboard or none; A has a controller unless told),
+// --socket puts a VMU, a vibration pack or nothing (vmu, pack, empty) in a socket (A1 is port A's
+// first; all are empty unless told), and --vmu gives a socket's VMU a file: read at the start
+// (formatted as a new VMU when it isn't there) and written back at the end if the console wrote to it.
+// --lcd shows port A's first VMU's screen at the end, as it is stored (a game's reads turned half round:
+// the VMU sits upside down in a controller).
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -80,6 +87,86 @@ static uint16_t buttonsAt(long field) {
 	return buttons;
 }
 
+// A port's letter (A to D), or a socket's (A1 to D2): its numbers, false if it isn't one
+static bool portName(const char* name, unsigned* port, unsigned* socket) {
+	if (name[0] < 'A' || name[0] > 'D') {
+		return false;
+	}
+	*port = (unsigned) (name[0] - 'A');
+	if (!socket) {
+		return name[1] == 0 || name[1] == '=';
+	}
+	if (name[1] < '1' || name[1] > '2' || (name[2] != 0 && name[2] != '=')) {
+		return false;
+	}
+	*socket = (unsigned) (name[1] - '1');
+	return true;
+}
+
+static bool setDevice(struct DC* dc, const char* arg) {
+	static const char* const kinds[MAPLE_DEVICES] = { "none", "controller", "arcade", "twin", "racing", "pedals", "fishing", "gun", "mouse", "keyboard" };
+	unsigned port;
+	const char* is = strchr(arg, '=');
+	if (!is || !portName(arg, &port, NULL)) {
+		return false;
+	}
+	for (unsigned i = 0; i < MAPLE_DEVICES; ++i) {
+		if (!strcmp(is + 1, kinds[i])) {
+			dcSetDevice(dc, port, i);
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool setSocket(struct DC* dc, const char* arg) {
+	static const char* const kinds[MAPLE_SOCKET_DEVICES] = { "empty", "vmu", "pack" };
+	unsigned port, socket;
+	const char* is = strchr(arg, '=');
+	if (!is || !portName(arg, &port, &socket)) {
+		return false;
+	}
+	for (unsigned i = 0; i < MAPLE_SOCKET_DEVICES; ++i) {
+		if (!strcmp(is + 1, kinds[i])) {
+			dcSetSocket(dc, port, socket, i);
+			return true;
+		}
+	}
+	return false;
+}
+
+// The VMUs given files
+static struct {
+	unsigned port, socket;
+	const char* path;
+} vmuFiles[MAPLE_PORTS * MAPLE_SOCKETS];
+static unsigned vmuFileCount;
+
+static bool openVmu(struct DC* dc, const char* arg) {
+	unsigned port, socket;
+	const char* is = strchr(arg, '=');
+	if (!is || !portName(arg, &port, &socket) || vmuFileCount == MAPLE_PORTS * MAPLE_SOCKETS) {
+		return false;
+	}
+	struct MapleVmu* V = dcVmu(dc, port, socket);
+	FILE* f = fopen(is + 1, "rb");
+	size_t got = f ? fread(V->flash, 1, sizeof(V->flash), f) : 0;
+	if (f) {
+		fclose(f);
+	}
+	if (got != sizeof(V->flash)) {
+		if (f) {
+			fprintf(stderr, "dcrun: %s isn't a VMU's 128 KB; a new VMU in its place\n", is + 1);
+		}
+		dcFormatVmu(dc, port, socket);
+	}
+	V->changed = false;
+	vmuFiles[vmuFileCount].port = port;
+	vmuFiles[vmuFileCount].socket = socket;
+	vmuFiles[vmuFileCount++].path = is + 1;
+	return true;
+}
+
 static bool readSector(void* image, uint32_t fad, uint8_t* sector) {
 	return gdImageRead(image, fad, sector);
 }
@@ -99,6 +186,10 @@ int main(int argc, char** argv) {
 	bool packets = false;
 	const char* clock = NULL;
 	long frames = 60, trace = 0;
+	bool lcd = false;
+	// --device, --socket and --vmu, done once the machine is made
+	const char* later[64][2];
+	unsigned laterCount = 0;
 	for (int i = 1; i < argc; ++i) {
 		if (!strcmp(argv[i], "--bios") && i + 1 < argc) {
 			bios = argv[++i];
@@ -115,6 +206,11 @@ int main(int argc, char** argv) {
 			clock = argv[++i];
 		} else if (!strcmp(argv[i], "--packets")) {
 			packets = true;
+		} else if (!strcmp(argv[i], "--lcd")) {
+			lcd = true;
+		} else if ((!strcmp(argv[i], "--device") || !strcmp(argv[i], "--socket") || !strcmp(argv[i], "--vmu")) && i + 1 < argc && laterCount < 64) {
+			later[laterCount][0] = argv[i];
+			later[laterCount++][1] = argv[++i];
 		} else if (!strcmp(argv[i], "--shot") && i + 1 < argc) {
 			shot = argv[++i];
 		} else if (!strcmp(argv[i], "--trace") && i + 1 < argc) {
@@ -125,7 +221,8 @@ int main(int argc, char** argv) {
 		}
 	}
 	if (!bios) {
-		fprintf(stderr, "usage: dcrun --bios folder [--disc image] [--frames n] [--trace n] [--shot file.ppm] [--packets] [--press button@frame ...] [--clock now|seconds]\n");
+		fprintf(stderr, "usage: dcrun --bios folder [--disc image] [--frames n] [--trace n] [--shot file.ppm] [--packets] [--press button@frame ...] [--clock now|seconds]\n"
+			"             [--device A=controller|arcade|twin|racing|pedals|fishing|gun|mouse|keyboard|none ...] [--socket A1=vmu|pack|empty ...] [--vmu A1=file ...] [--lcd]\n");
 		return 2;
 	}
 	struct DC* dc = dcCreate();
@@ -155,6 +252,14 @@ int main(int argc, char** argv) {
 		}
 		dcInsertDisc(dc, gdImageToc(disc), readSector, disc);
 	}
+	for (unsigned i = 0; i < laterCount; ++i) {
+		const char* what = later[i][0];
+		bool done = !strcmp(what, "--device") ? setDevice(dc, later[i][1]) : !strcmp(what, "--socket") ? setSocket(dc, later[i][1]) : openVmu(dc, later[i][1]);
+		if (!done) {
+			fprintf(stderr, "dcrun: %s %s: not one dcrun knows\n", what, later[i][1]);
+			return 2;
+		}
+	}
 	dcReset(dc);
 	if (clock) {
 		dcSetClock(dc, strcmp(clock, "now") ? (uint32_t) strtoul(clock, NULL, 0) : dcLocalTime(time(NULL)));
@@ -169,9 +274,43 @@ int main(int argc, char** argv) {
 	}
 	for (long f = 0; f < frames; ++f) {
 		if (pressCount) {
-			dcSetController(dc, 0, buttonsAt(f), 0, 0, 128, 128);
+			dcSetButtons(dc, 0, buttonsAt(f));
 		}
 		dcRunFrame(dc);
+	}
+	for (unsigned i = 0; i < vmuFileCount; ++i) {
+		struct MapleVmu* V = dcVmu(dc, vmuFiles[i].port, vmuFiles[i].socket);
+		if (V->changed) {
+			FILE* f = fopen(vmuFiles[i].path, "wb");
+			if (!f || fwrite(V->flash, 1, sizeof(V->flash), f) != sizeof(V->flash)) {
+				fprintf(stderr, "dcrun: can't write %s\n", vmuFiles[i].path);
+			}
+			if (f) {
+				fclose(f);
+			}
+			printf("VMU %c%u: written, saved in %s\n", 'A' + vmuFiles[i].port, vmuFiles[i].socket + 1, vmuFiles[i].path);
+		}
+	}
+	if (lcd) {
+		const struct MapleVmu* V = NULL;
+		for (unsigned socket = 0; !V && socket < MAPLE_SOCKETS; ++socket) {
+			if (dc->maple.port[0].socket[socket].device == MAPLE_VMU) {
+				V = dcVmu(dc, 0, socket);
+			}
+		}
+		if (!V) {
+			printf("no VMU in port A\n");
+		} else {
+			printf("port A's VMU's screen (# black):\n");
+			for (unsigned y = 0; y < 32; ++y) {
+				char row[49];
+				for (unsigned x = 0; x < 48; ++x) {
+					row[x] = V->lcd[y * 6 + x / 8] >> (7 - x % 8) & 1 ? '#' : '.';
+				}
+				row[48] = 0;
+				printf("  %s\n", row);
+			}
+		}
 	}
 
 	const struct SH4Regs* r = &dc->cpu.regs;

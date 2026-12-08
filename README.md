@@ -18,18 +18,23 @@ It is at the start. What there is:
   ch2 DMA; the tile accelerator, building the object lists and the polygons' parameters in video RAM; and
   a software renderer, the PowerVR2's tiles drawn on the CPU (depth and sorting, modifier volumes, every
   texture format but palette VQ, blending, fog, the scaler); the AICA's registers, clock and sound RAM,
-  its ARM7DI (Arqulators' ARM core) with the timers and interrupts; the Maple bus with a standard
-  controller on each port the frontend asks for; and the GD-ROM drive with its packet commands and the
-  GD-DMA. The BIOS sets everything up, starts its sound driver on the ARM, reads the controllers, draws
+  its ARM7DI (Arqulators' ARM core) with the timers and interrupts; the Maple bus with its devices
+  (below), and the light gun's latch in the video timing; and the GD-ROM drive with its packet commands
+  and the GD-DMA. The BIOS sets everything up, starts its sound driver on the ARM, reads the controllers, draws
   its boot logo and menus, and boots a disc: it checks it, loads its program and runs it. The flash's
   writes aren't in yet, so the BIOS asks for the date at every boot. The AICA's sound is next.
 - **Disc images** (`src/disc/`): `.gdi` and DiscJuggler's `.cdi` (in a `.zip` too), GD-ROM and CD
   `.chd`, the CD images Arqulators' disc library reads (`.cue`, `.iso`, `.ccd`, `.mds`, `.ecm`), and
   `.m3u` for several discs, changed through the frontend's disk control.
+- **The Maple devices** (`src/maple/`), from Sega's specifications for each: the controller, the arcade
+  stick, the twin stick, the racing controller (with or without its pedals), the fishing controller with
+  its vibration, the gun, the mouse and the US keyboard in the ports; the VMU (its saves, its screen and
+  its clock) and the vibration pack in the sockets.
 - **The libretro core**, which loads and runs that machine with the disc it is given (or none) and the
-  RetroPads as controllers and shows its framebuffer (no sound yet); **dcrun**, which runs it headless,
-  says where the CPU got to, can save the framebuffer, press buttons and show the drive's packets; and
-  **gdinfo**, which shows what the drive reads from an image.
+  devices the frontend chooses, keeps the VMUs in files, gives the vibration to the frontend's rumble
+  and shows its framebuffer (no sound yet), with the VMU's screen on it if asked; **dcrun**, which runs it
+  headless, says where the CPU got to, can save the framebuffer, press buttons, show the drive's packets
+  and show a VMU's screen; and **gdinfo**, which shows what the drive reads from an image.
 
 `docs/PLAN.md` is the plan: what comes next and in what order. `docs/OPEN.md` lists the questions the
 manuals leave open and what was chosen for each.
@@ -66,6 +71,35 @@ A frame is a field of the video timing the BIOS sets (50 or 60 a second). `--dis
 drive, `--packets` shows each packet command the drive takes, `--press button@frame` holds a button
 for 6 frames (the BIOS's date screen wants the cursor moved to its Select and A), and `--clock now`
 sets the AICA's clock to the host's time.
+
+## Controllers and VMUs
+
+Each port's device is chosen in the frontend's controls (port A has a controller to start with). A
+RetroPad stands in for the pads, sticks and wheels, its buttons where they sit on the Dreamcast's
+controller (the bottom face button is A, the right B, the left X, the top Y):
+
+| Device | What the RetroPad does |
+| --- | --- |
+| Controller | the face buttons and Start, the D-pad, L2 and R2 the triggers, the left stick the stick |
+| Arcade Stick | A, B and C the bottom face button, the right one and R; X, Y and Z the left, the top and L; the D-pad or left stick the stick |
+| Twin Stick | the left lever the D-pad or left stick, the right lever the right stick; the face buttons, Start, and Select for D |
+| Racing Controller | the wheel the left stick, its levers R2 and L2; A, B, Start, and the D-pad's up and down |
+| Racing Controller with Pedals | as above, the accelerator and brake R2 and L2 and the levers R and L |
+| Fishing Controller | the stick the left stick (or the D-pad), the reel R2, the tilt sensor the right stick and L2 |
+| Light Gun | the frontend's light gun: the trigger, Aux A the other button, Start, the D-pad; a reload shoots off the screen |
+| Mouse | the frontend's mouse: its left, right and wheel buttons and its wheel |
+| Keyboard | the frontend's keyboard, as the US 104-key keyboard (the Windows keys are S1 and S2, Menu is S3) |
+
+The core's options (Input) put a VMU, a vibration pack or nothing in each device's sockets: a VMU in the
+first and a vibration pack in the second to start with. A VMU is kept in the saves folder as
+`arqDC/vmu_A1.bin` (port A, socket 1) to `vmu_D2.bin`, the flash's 128 KB as the console reads it, and is
+formatted as a new one when there is no file; Media and Saves can give each game a set of its own. Video
+has the cable (Composite, RGB or VGA) and the VMU's screen: port A's first VMU's, in a corner of the
+picture or beside it.
+
+dcrun takes the same devices: `--device B=gun` (controller, arcade, twin, racing, pedals, fishing, gun,
+mouse, keyboard or none), `--socket A1=vmu` (vmu, pack or empty; dcrun's sockets are empty unless told),
+`--vmu A1=file` to keep a VMU in a file, and `--lcd` to show port A's VMU's screen at the end.
 
 ## Licenses
 

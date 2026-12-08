@@ -326,9 +326,30 @@ static void dcSqBurst(struct DC* dc, uint32_t a, const uint32_t* data) {
 #define MAPLE_WRITE(M, a, v) dcWrite(DC_OF_MAPLE(M), (a) & 0x1FFFFFFC, 4, v)
 #include "maple/maple.inc"
 
+// The light gun: while a gun has the Maple line, its trigger pulled and pointing at the picture, it
+// sees the beam go by where it points and Holly latches its HV counter then. The place in the line is
+// VO_STARTX's first pixel's plus the gun's x (the picture 640 wide), and the line VO_STARTY's first
+// plus its y, halved where a field has half the picture's 480 lines. docs/OPEN.md 18.
+static void dcGunLatch(struct DC* dc) {
+	struct Holly* H = &dc->holly;
+	H->gunLatch = 0;
+	if (!dc->maple.seized) {
+		return;
+	}
+	const struct MaplePort* P = &dc->maple.port[dc->maple.seized - 1];
+	if (P->device != MAPLE_GUN || !(P->buttons & MAPLE_A) || P->aimX < 0 || P->aimY < 0 || P->aimX >= 640 || P->aimY >= 480) {
+		return;
+	}
+	uint32_t line = (HOLLY_PVR(H, PVR_VO_STARTY) & 0x3FF) + (uint32_t) (hollyFieldLines(H) > 400 ? P->aimY : P->aimY / 2);
+	uint32_t place = (HOLLY_PVR(H, PVR_VO_STARTX) & 0x3FF) + (uint32_t) P->aimX;
+	H->gunLatch = 0x80000000u | (line & 0x3FF) << 16 | (place & 0x3FF);
+}
+
 static uint64_t dcMapleDma(struct DC* dc) {
 	uint64_t timeout = (HOLLY_SB(&dc->holly, SB_MSYS) >> 16) * 4ull;
-	return mapleDma(&dc->maple, HOLLY_SB(&dc->holly, SB_MDSTAR), timeout);
+	uint64_t clocks = mapleDma(&dc->maple, HOLLY_SB(&dc->holly, SB_MDSTAR), timeout, dc->cpu.cycles);
+	dcGunLatch(dc);
+	return clocks;
 }
 
 // P4 registers no module of the SH-4 has
@@ -343,6 +364,12 @@ struct DC* dcCreate(void) {
 	struct DC* dc = calloc(1, sizeof(*dc));
 	if (dc) {
 		dc->cable = DC_CABLE_COMPOSITE;
+		for (unsigned port = 0; port < MAPLE_PORTS; ++port) {
+			dc->maple.port[port].aimX = dc->maple.port[port].aimY = -1;
+			for (unsigned i = 0; i < MAPLE_SOCKETS; ++i) {
+				mapleVmuStart(&dc->maple.port[port].socket[i].vmu, 0);
+			}
+		}
 		dcSetDevice(dc, 0, MAPLE_CONTROLLER);
 		dcReset(dc);
 	}
@@ -389,6 +416,7 @@ void dcReset(struct DC* dc) {
 	dc->unmappedCount = dc->unmappedKept = 0;
 	memset(dc->unmapped, 0, sizeof(dc->unmapped));
 	dc->serialLength = 0;
+	mapleReset(&dc->maple);
 	dcResetParts(dc);
 }
 
@@ -435,8 +463,41 @@ void dcSetClock(struct DC* dc, uint32_t seconds) {
 }
 
 void dcSetDevice(struct DC* dc, unsigned port, unsigned device) {
-	if (port < MAPLE_PORTS) {
-		dc->maple.port[port] = (struct MaplePort) { (uint8_t) device, 0, 0, 0, 128, 128, 128, 128 };
+	if (port < MAPLE_PORTS && device < MAPLE_DEVICES) {
+		struct MaplePort* P = &dc->maple.port[port];
+		P->device = (uint8_t) device;
+		P->buttons = P->directions = 0;
+		// At rest: the triggers and levers at 0, the sticks and wheel centred; the racing controller's
+		// pedals at 0 too, and the fishing controller's tilt sensor (A2, A5, A6) at its home, H'80
+		static const uint8_t rest[MAPLE_AXES] = { 0, 0, 128, 128, 128, 128 };
+		memcpy(P->axis, rest, sizeof(rest));
+		if (device == MAPLE_RACING_PEDALS) {
+			P->axis[MAPLE_A5] = P->axis[MAPLE_A6] = 0;
+		} else if (device == MAPLE_FISHING) {
+			P->axis[MAPLE_A2] = 128;
+		}
+		P->aimX = P->aimY = -1;
+		P->shift = P->keyCount = 0;
+		mapleResetDevice(P);
+	}
+}
+
+void dcSetSocket(struct DC* dc, unsigned port, unsigned socket, unsigned device) {
+	if (port < MAPLE_PORTS && socket < MAPLE_SOCKETS && device < MAPLE_SOCKET_DEVICES) {
+		struct MapleSocket* K = &dc->maple.port[port].socket[socket];
+		K->device = (uint8_t) device;
+		mapleResetSocket(K);
+	}
+}
+
+struct MapleVmu* dcVmu(struct DC* dc, unsigned port, unsigned socket) {
+	return port < MAPLE_PORTS && socket < MAPLE_SOCKETS ? &dc->maple.port[port].socket[socket].vmu : NULL;
+}
+
+void dcFormatVmu(struct DC* dc, unsigned port, unsigned socket) {
+	struct MapleVmu* V = dcVmu(dc, port, socket);
+	if (V) {
+		mapleVmuFormat(V, dc->aica.rtc);
 	}
 }
 
@@ -444,11 +505,51 @@ void dcSetController(struct DC* dc, unsigned port, uint16_t buttons, uint8_t rig
 	if (port < MAPLE_PORTS) {
 		struct MaplePort* P = &dc->maple.port[port];
 		P->buttons = buttons;
-		P->rightTrigger = rightTrigger;
-		P->leftTrigger = leftTrigger;
-		P->x = x;
-		P->y = y;
+		P->axis[MAPLE_A1] = rightTrigger;
+		P->axis[MAPLE_A2] = leftTrigger;
+		P->axis[MAPLE_A3] = x;
+		P->axis[MAPLE_A4] = y;
 	}
+}
+
+void dcSetButtons(struct DC* dc, unsigned port, uint16_t buttons) {
+	if (port < MAPLE_PORTS) {
+		dc->maple.port[port].buttons = buttons;
+	}
+}
+
+void dcSetAxis(struct DC* dc, unsigned port, unsigned axis, uint8_t value) {
+	if (port < MAPLE_PORTS && axis < MAPLE_AXES) {
+		dc->maple.port[port].axis[axis] = value;
+	}
+}
+
+void dcSetGun(struct DC* dc, unsigned port, int x, int y) {
+	if (port < MAPLE_PORTS) {
+		bool on = x >= 0 && y >= 0 && x < 640 && y < 480;
+		dc->maple.port[port].aimX = (int16_t) (on ? x : -1);
+		dc->maple.port[port].aimY = (int16_t) (on ? y : -1);
+	}
+}
+
+void dcMoveMouse(struct DC* dc, unsigned port, int dx, int dy, int dz) {
+	if (port < MAPLE_PORTS) {
+		struct MaplePort* P = &dc->maple.port[port];
+		// kept within what 10 bits can say, so a long wait between reads can't overflow the count
+		P->moveX = P->moveX + dx < -1024 ? -1024 : P->moveX + dx > 1024 ? 1024 : P->moveX + dx;
+		P->moveY = P->moveY + dy < -1024 ? -1024 : P->moveY + dy > 1024 ? 1024 : P->moveY + dy;
+		P->moveZ = P->moveZ + dz < -1024 ? -1024 : P->moveZ + dz > 1024 ? 1024 : P->moveZ + dz;
+	}
+}
+
+void dcSetKeys(struct DC* dc, unsigned port, uint8_t shift, const uint8_t* keys, unsigned count) {
+	if (port < MAPLE_PORTS) {
+		mapleSetKeys(&dc->maple.port[port], shift, keys, count);
+	}
+}
+
+unsigned dcVibration(struct DC* dc, unsigned port) {
+	return port < MAPLE_PORTS ? mapleShaking(&dc->maple.port[port], dc->cpu.cycles) : 0;
 }
 
 // An instruction, then what the machine has to do by the clock it ends at.

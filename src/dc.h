@@ -5,7 +5,7 @@
 // The Dreamcast as far as it goes: the SH-4 with the boot ROM, the flash and the main RAM on its bus,
 // Holly's system block, the PowerVR2's registers with the video timing, the video RAM, the ch2 DMA and
 // the tile accelerator's input (holly/), the AICA's registers, ARM, timers, clock and sound RAM (aica/),
-// the Maple bus with a controller (maple/), the GD-ROM drive with the GD-DMA (gdrom/), and the
+// the Maple bus and its devices (maple/), the GD-ROM drive with the GD-DMA (gdrom/), and the
 // renderer. The G2 and PVR DMAs, the AICA's sound and the flash's writes aren't here yet: the addresses
 // nothing answers read as 0 and ignore writes, and the machine counts those accesses so the runner can
 // show where the BIOS goes looking.
@@ -97,11 +97,33 @@ void dcOpenLid(struct DC* dc);
 // (seconds since 1970 in UTC) as the clock would read in local time.
 void dcSetClock(struct DC* dc, uint32_t seconds);
 uint32_t dcLocalTime(int64_t unixTime);
-// What is plugged into a Maple port (0-3; MAPLE_NONE or MAPLE_CONTROLLER: a controller is on port 0
-// from the start), and a controller's buttons (MAPLE_A and the others, a 1 for each pressed), triggers
-// (0 released to 255) and stick (0-255, 128 centred).
+// The Maple devices. What is plugged into a port (0-3; MAPLE_NONE, MAPLE_CONTROLLER and the others in
+// maple/maple.h: a controller is on port 0 from the start) and into its sockets (0 and 1; MAPLE_EMPTY,
+// MAPLE_VMU or MAPLE_VIBRATION, for a device that has the socket: the controller has two, the sticks,
+// the racing controller and the gun one).
 void dcSetDevice(struct DC* dc, unsigned port, unsigned device);
+void dcSetSocket(struct DC* dc, unsigned port, unsigned socket, unsigned device);
+// A socket's VMU: its flash for the frontend to load and save (changed says it was written), its screen
+// (lcdChanged), its clock. dcFormatVmu() makes its flash a VMU as it comes formatted.
+struct MapleVmu* dcVmu(struct DC* dc, unsigned port, unsigned socket);
+void dcFormatVmu(struct DC* dc, unsigned port, unsigned socket);
+// A controller's buttons (MAPLE_A and the others, a 1 for each pressed), triggers (A1 and A2, 0
+// released to 255) and stick (A3 and A4, 0-255, 128 centred); or the buttons alone, or one axis (any
+// FT0 device's: MAPLE_A1 to MAPLE_A6, as maple/maple.h says each device uses them).
 void dcSetController(struct DC* dc, unsigned port, uint16_t buttons, uint8_t rightTrigger, uint8_t leftTrigger, uint8_t x, uint8_t y);
+void dcSetButtons(struct DC* dc, unsigned port, uint16_t buttons);
+void dcSetAxis(struct DC* dc, unsigned port, unsigned axis, uint8_t value);
+// The gun: where it points in the 640 by 480 picture (outside it, or negative: off the screen); its
+// trigger is MAPLE_A in its buttons.
+void dcSetGun(struct DC* dc, unsigned port, int x, int y);
+// The mouse: how far it moved (x right, y down, z the wheel toward the player), added up until the
+// console reads it; its buttons are MAPLE_A (left), MAPLE_B (right) and MAPLE_START (the wheel).
+void dcMoveMouse(struct DC* dc, unsigned port, int dx, int dy, int dz);
+// The keyboard: its shift keys (bit 0 left Ctrl, 1 left Shift, 2 left Alt, 3 S1, 4 right Ctrl, 5 right
+// Shift, 6 right Alt, 7 S2) and the other keys down now, as FT6's key codes (H'04 A to H'65 S3).
+void dcSetKeys(struct DC* dc, unsigned port, uint8_t shift, const uint8_t* keys, unsigned count);
+// How strongly the port's vibration (its packs', or the fishing controller's) shakes now: 0-7.
+unsigned dcVibration(struct DC* dc, unsigned port);
 // One field of the video, or one instruction.
 void dcRunFrame(struct DC* dc);
 void dcStep(struct DC* dc);

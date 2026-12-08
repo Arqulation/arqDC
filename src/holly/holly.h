@@ -85,6 +85,11 @@ struct Holly {
 	// count its progress)
 	uint32_t gdLength;
 
+	// The light gun's latch, armed by the machine while a gun has the Maple line and its trigger is
+	// pulled on the screen: bit 31 set, the line it sees the beam on in bits 16-25 and the place in the
+	// line in bits 0-9, which go into SPG_TRIGGER_POS when that line comes (holly.inc's hollyLine)
+	uint32_t gunLatch;
+
 	// The tile accelerator (ta.inc). The list it is taking (TA_LIST_NONE between lists); the words the
 	// CPU has written into its FIFO toward the next 32 bytes; a 64-byte parameter's first half while its
 	// second comes (taHalf).

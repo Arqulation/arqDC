@@ -180,16 +180,45 @@ manual, with Flycast and MAME as places to look; what they don't settle is liste
 18. **Maple.** The bus runs at 2 Mbps (Comstedt), so arqDC takes a word as 16 microseconds and a frame,
    each way, as its words and one more for its start, end and check byte. The DMA sends the list and
    writes the replies at its start, and SB_MDST goes back to 0 with the end interrupt when the bus would
-   be done. A device that doesn't answer costs the timeout in SB_MSYS's bits 16-31 (KallistiOS's
-   MAPLE_SPEED_TIMEOUT; the BIOS writes 50000 too), taken as 20 ns a count, 1 ms; the unit is a guess.
-   With SB_MDTSEL's bit 0 set, the DMA starts at each vblank-in (KallistiOS: "initiated at V-Blank");
-   SB_MSYS's other bits aren't known to change that. Writing 0 to SB_MDST doesn't stop a DMA under way,
-   SB_MDAPRO's range isn't checked, and the light gun's transfers send nothing. The standard controller's
-   identity (its name, the maker's line, area code H'FF, direction 0, 43.0 mA and 50.0 mA, the version
-   line) is DreamPicoPort's, a Maple device made for real consoles (MIT); its function data is
-   Comstedt's bits for the buttons a standard controller has (B, A, Start, the pad, Y, X, the two
-   analogue triggers and the stick). Sega's own Maple documents (in the Kochise dreamcast-docs
-   collection) would settle these.
+   be done. A device that doesn't answer costs the timeout in SB_MSYS's bits 16-31, 20 ns a count (the
+   system architecture manual; KallistiOS and the BIOS write 50000, 1 ms). With SB_MDTSEL's bit 0 set,
+   the DMA starts at each vblank-in (KallistiOS: "initiated at V-Blank"); SB_MSYS's other bits aren't
+   known to change that. Writing 0 to SB_MDST doesn't stop a DMA under way, and SB_MDAPRO's range isn't
+   checked.
+
+   The devices follow Sega's "Maple Bus 1.0" function type specifications (FT0 controller, FT1 storage,
+   FT2 LCD, FT3 timer, FT6 keyboard, FT7 gun, FT8 vibration, FT9 pointing) and its peripheral hardware
+   specifications for each (the controller, the Visual Memory, the vibration pack, the arcade stick, the
+   twin stick, the racing controller, the fishing controller, the gun, the mouse, the US keyboard), from
+   the Kochise dreamcast-docs collection; the DMA's patterns are the system architecture manual's. Where
+   they leave something open:
+   - The standard controller's, the VMU's and the vibration pack's product names and version lines, and
+     the VMU's media information, are DreamPicoPort's (a Maple device for real consoles, MIT): the sheets
+     give the fields, not all the text. A version line shorter than the 80 bytes is padded with spaces.
+   - The twin stick's version line: the copy of its sheet lost the spaces in it, so their places are a
+     guess. The racing controller's sheet doesn't say whether it has a socket: arqDC gives it one.
+   - The gun's trigger is FT0's A (its sheet names the trigger without a bit). Its read data is the
+     sheet's Table 5-1 (FF FF 00 00 80 80 80 80) rather than Table 4-3, which has FF in bytes 3 and 4.
+   - The gun's position: a real gun sees the beam, and Holly latches the place it was seen. arqDC arms the
+     latch while a gun has the line (DMA pattern 2) and its trigger is pulled at the picture, at the line
+     VO_STARTY + y (y / 2 in a field of 263 lines or fewer) and the place VO_STARTX + x, from where it
+     points in a 640 by 480 picture; the units and the beam's lag are a model, which games' calibration
+     screens take up. While a gun has the line, the plain transfers (pattern 0) send nothing until
+     pattern 4 frees it; SPG_TRIGGER_POS's line counts within the field, as SPG_STATUS's does.
+   - The mouse's wheel (z): FT9 gives the axis without a sign; arqDC counts up as it turns toward the
+     player.
+   - Vibration: the auto-stop times' source bits (ASR) are taken big endian, bit n source n. The sheets
+     describe the motor's settings, not how it feels, so arqDC turns a setting into 8 levels for the
+     frontend's rumble: the power given (0-7), for one cycle of the frequency for a single pulse or until
+     the auto-stop for a continuous one, stepping a level every Inc cycles when it converges or diverges.
+   - The VMU's clock: the year is read and written low byte first, and the day of the week 0 is Sunday.
+     A new VMU's system block has the date it was formatted, in BCD.
+     Its LCD has no contrast to set: Set Condition takes H'00 (back to the first) and H'FF (read) and
+     answers the rest with the LCD's error. The alarm is kept but doesn't sound (the VMU's buzzer isn't in).
+   - The VMU's screen as a frontend shows it: the LCD's data is kept as FT2's figures have it (row 0 the
+     top, each byte's bit 7 the left dot), but the VMU sits upside down in a controller and games draw
+     for that: two discs from the set drew text that reads only turned half round. The core's overlay
+     turns it so; dcrun's --lcd shows it as stored.
 
 19. **The tile accelerator and the renderer.** Sega's "Dreamcast/Dev.Box System Architecture" manual
    (§3.4-§3.7, the registers in §8.4) describes both; arqDC follows it and chooses where it is silent:
@@ -298,16 +327,16 @@ manual, with Flycast and MAME as places to look; what they don't settle is liste
   separate interrupts), NMI, the user break and the GPIO interrupt. The bus state controller with the
   refresh timer and port A, the clocks, the interrupt controller and the timer unit are in. A timer
   counts from its start, not from its prescaler's phase.
-- The video cable is composite (port A, pins 8 and 9) until the core has an option for it.
 - Holly's other DMA engines (sort, the four G2 channels, PVR): their registers keep what is written,
   nothing moves. The ch2, Maple and GD DMAs move, but the CPU's channel 2 doesn't raise its DMTE2
   interrupt.
 - The tile accelerator's YUV converter, palette textures with the VQ bit, and the renderer on the GPU
   (milestone 3); the software renderer isn't timed and draws a frame at a time.
-- The light gun latch, the AICA's channels, DSP, DMA and MIDI, the modem (the BIOS reads H'00600004
-  once).
+- The AICA's channels, DSP, DMA and MIDI, the modem (the BIOS reads H'00600004 once) and the
+  broadband adapter.
 - The flash's write commands: the BIOS's settings aren't kept, so it asks for the date at every boot
   (the flash it was tried with holds settings; it doesn't read the clock before asking).
 - Discs: CD-DA's sound, a .cdi with CD-Text, and the drive's answer to H'71.
-- Maple's other devices (the memory card, the vibration pack, the keyboard, the mouse, the light gun's
-  latch): only the standard controller answers.
+- Maple's other devices: the microphone, the camera and the other countries' keyboards. The VMU's own
+  CPU (its games, played away from the console) and its buzzer aren't in: on the bus it is the storage,
+  the screen and the clock.

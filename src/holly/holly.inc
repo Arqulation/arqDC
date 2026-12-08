@@ -175,6 +175,10 @@ static void hollyLine(struct Holly* H) {
 		H->field = HOLLY_PVR(H, PVR_SPG_CONTROL) & 0x10 ? H->field ^ 1 : 0;
 		++H->fields;
 	}
+	if (H->gunLatch >> 31 && H->line == ((H->gunLatch >> 16) & 0x3FF)) {
+		HOLLY_PVR(H, PVR_SPG_TRIGGER_POS) = H->gunLatch & 0x03FF03FF;
+		H->gunLatch = 0;
+	}
 	uint32_t vint = HOLLY_PVR(H, PVR_SPG_VBLANK_INT), hint = HOLLY_PVR(H, PVR_SPG_HBLANK_INT);
 	if (H->line == (vint & 0x3FF)) {
 		hollyRaise(H, HOLLY_INT_VBLANK_IN);
@@ -377,6 +381,7 @@ static void hollyReset(struct Holly* H) {
 	H->lineStart = HOLLY_NOW(H) * 27;
 	H->line = 0;
 	H->field = 0;
+	H->gunLatch = 0;
 	for (unsigned i = 0; i < HOLLY_EVENT_COUNT; ++i) {
 		H->eventAt[i] = HOLLY_NEVER;
 	}
