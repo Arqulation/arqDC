@@ -140,9 +140,9 @@ unsigned vmuFrameWidth(unsigned place, unsigned size, unsigned width, unsigned h
 	return frame <= VMU_FRAME_MAX ? frame : width;
 }
 
-void vmuDraw(uint32_t* frame, unsigned frameWidth, unsigned width, unsigned height, unsigned place, unsigned size, const uint8_t* lcd) {
-	if (place == VMU_SCREEN_OFF || !lcd || !height) {
-		return;
+bool vmuArea(unsigned frameWidth, unsigned width, unsigned height, unsigned place, unsigned size, unsigned area[4]) {
+	if (place == VMU_SCREEN_OFF || !height) {
+		return false;
 	}
 	unsigned dx, dy;
 	dotSize(size, width, height, &dx, &dy);
@@ -150,17 +150,41 @@ void vmuDraw(uint32_t* frame, unsigned frameWidth, unsigned width, unsigned heig
 	unsigned mx = LCD_EDGE * dx, my = LCD_EDGE * dy;
 	if (place == VMU_SCREEN_BESIDE) {
 		if (frameWidth < width + w + 2 * mx) {
-			return;
+			return false;
 		}
+		area[0] = width;
+		area[1] = 0;
+		area[2] = frameWidth - width;
+		area[3] = height;
+		return true;
+	}
+	if (w + 2 * mx > width || h + 2 * my > height) {
+		return false;
+	}
+	area[0] = place == VMU_SCREEN_TOP_LEFT || place == VMU_SCREEN_BOTTOM_LEFT ? mx : width - w - mx;
+	area[1] = place == VMU_SCREEN_TOP_LEFT || place == VMU_SCREEN_TOP_RIGHT ? my : height - h - my;
+	area[2] = w;
+	area[3] = h;
+	return true;
+}
+
+void vmuDraw(uint32_t* frame, unsigned frameWidth, unsigned width, unsigned height, unsigned place, unsigned size, const uint8_t* lcd) {
+	unsigned area[4];
+	if (!lcd || !vmuArea(frameWidth, width, height, place, size, area)) {
+		return;
+	}
+	unsigned dx, dy;
+	dotSize(size, width, height, &dx, &dy);
+	unsigned h = (LCD_HEIGHT + 2 * LCD_EDGE) * dy;
+	unsigned mx = LCD_EDGE * dx;
+	if (place == VMU_SCREEN_BESIDE) {
 		// the space beside the picture black, the screen in its middle
 		for (unsigned y = 0; y < height; ++y) {
 			memset(&frame[(size_t) y * frameWidth + width], 0, (frameWidth - width) * sizeof(frame[0]));
 		}
-	} else if (w + 2 * mx > width || h + 2 * my > height) {
-		return;
 	}
-	unsigned x0 = place == VMU_SCREEN_TOP_LEFT || place == VMU_SCREEN_BOTTOM_LEFT ? mx : place == VMU_SCREEN_BESIDE ? width + mx : width - w - mx;
-	unsigned y0 = place == VMU_SCREEN_TOP_LEFT || place == VMU_SCREEN_TOP_RIGHT ? my : place == VMU_SCREEN_BESIDE ? (height > h ? (height - h) / 2 : 0) : height - h - my;
+	unsigned x0 = place == VMU_SCREEN_BESIDE ? width + mx : area[0];
+	unsigned y0 = place == VMU_SCREEN_BESIDE ? (height > h ? (height - h) / 2 : 0) : area[1];
 	for (unsigned row = 0; row < LCD_HEIGHT + 2 * LCD_EDGE; ++row) {
 		for (unsigned col = 0; col < LCD_WIDTH + 2 * LCD_EDGE; ++col) {
 			uint32_t colour = LCD_GROUND;

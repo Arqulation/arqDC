@@ -45,9 +45,30 @@ target_include_directories(arq_dc_disc PUBLIC src)
 target_link_libraries(arq_dc_disc PUBLIC arqulators-disc)
 target_compile_options(arq_dc_disc PRIVATE -O2)
 
+# The GPU renderer (src/gpu), on Arqulators' gfx: Vulkan, or GL and GLES 3.0. Its shaders are compiled to
+# SPIR-V, and to GLSL for GL, as it builds. gfx needs C++ for AMD's Vulkan Memory Allocator, so what links
+# it links as C++.
+option(ARQ_DC_GPU "Build the GPU renderer" ON)
+set(ARQ_DC_LINKER_LANGUAGE C)
+if(ARQ_DC_GPU)
+	enable_language(CXX)
+	arqulators_gfx()
+	add_library(arq_dc_gpu STATIC src/gpu/gpu.c)
+	target_link_libraries(arq_dc_gpu PUBLIC arq_dc arqulators-gfx)
+	target_compile_options(arq_dc_gpu PRIVATE -O2)
+	target_compile_definitions(arq_dc_gpu PUBLIC ARQ_DC_GPU)
+	arqulators_spirv(arq_dc_gpu src/gpu/shaders/pvr.vert src/gpu/shaders/pvr.frag src/gpu/shaders/volume.frag src/gpu/shaders/fill.vert
+		src/gpu/shaders/fill.frag)
+	set(ARQ_DC_LINKER_LANGUAGE CXX)
+endif()
+
 # dcrun, the headless runner, and gdinfo, which shows what the drive reads from an image
 add_executable(dcrun tools/dcrun.c)
 target_link_libraries(dcrun arq_dc arq_dc_disc)
+if(ARQ_DC_GPU)
+	target_link_libraries(dcrun arq_dc_gpu)
+endif()
+set_target_properties(dcrun PROPERTIES LINKER_LANGUAGE ${ARQ_DC_LINKER_LANGUAGE})
 add_executable(gdinfo tools/gdinfo.c)
 target_link_libraries(gdinfo arq_dc_disc)
 
@@ -115,5 +136,8 @@ endif()
 # The libretro core, with Arqulators' libretro pieces
 add_library(arq_dc_libretro SHARED libretro/libretro.c libretro/controls.c libretro/vmu.c)
 target_link_libraries(arq_dc_libretro arq_dc arq_dc_disc arqulators-libretro)
-set_target_properties(arq_dc_libretro PROPERTIES PREFIX "" C_VISIBILITY_PRESET hidden)
+if(ARQ_DC_GPU)
+	target_link_libraries(arq_dc_libretro arq_dc_gpu)
+endif()
+set_target_properties(arq_dc_libretro PROPERTIES PREFIX "" C_VISIBILITY_PRESET hidden LINKER_LANGUAGE ${ARQ_DC_LINKER_LANGUAGE})
 target_link_options(arq_dc_libretro PRIVATE -Wl,--version-script=${ARQULATORS_LINK_SCRIPT} -Wl,--no-undefined)

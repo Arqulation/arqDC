@@ -146,4 +146,46 @@ struct HollyCore {
 	uint32_t* screen;
 	unsigned screenWidth, screenHeight;
 	uint32_t budget;
+	// For a renderer on the GPU, which keeps textures made from video RAM: renders counts the renders
+	// begun, and written[] has, for each 4 KB of video RAM (by its 64-bit path offset), the count when it
+	// was last written. What was made from video RAM during render n is still good while none of its
+	// pages has a count of n or more.
+	uint32_t renders;
+	uint32_t written[HOLLY_VRAM_SIZE >> 12];
+};
+
+// A render as a renderer on the GPU takes it (core.inc's hollyScene): the polygons of every tile's
+// lists, each once, set up as the CPU's renderer sets them up (those it culls left out), in their
+// lists' order. A polygon is a triangle, or a quad drawn as ABC and ACD. Its corners have their place,
+// Z (1/w), and each volume's U and V and base and offset colours (ARGB) as the CPU's planes give them
+// there; a flat-shaded polygon has vertex C's colours at every corner. tiles is the box of tiles that
+// listed it (x and y least, most), which is where it may draw; key is where its parameters are, which
+// orders it in its list.
+enum {
+	HOLLY_SCENE_BACKGROUND, HOLLY_SCENE_OPAQUE, HOLLY_SCENE_PUNCH_THROUGH, HOLLY_SCENE_OPAQUE_MODIFIER,
+	HOLLY_SCENE_TRANSLUCENT, HOLLY_SCENE_TRANSLUCENT_MODIFIER, HOLLY_SCENE_LISTS,
+};
+struct HollyScenePoly {
+	uint32_t isp, tsp[2], tcw[2];
+	uint8_t list, shadow, volumes, corners;
+	uint8_t tiles[4];
+	uint32_t key;
+	float x[4], y[4], z[4];
+	float u[2][4], v[2][4];
+	uint32_t base[2][4], offset[2][4];
+};
+// The lists' polygons one after another, the background first (a quad over the whole render, there when
+// a tile clears the depth): first[] says where each list starts, and first[HOLLY_SCENE_LISTS] where they
+// end. backgroundDepth is the depth that clear sets. preSort: the translucent list is drawn as it came,
+// else sorted. width and height: the tiles' extent in pixels. seen, seenSize and seenCount are the walk's
+// own (a table of the polygons a list has given so far). The machine frees polys and seen.
+struct HollyScene {
+	struct HollyScenePoly* polys;
+	uint32_t count, capacity;
+	uint32_t first[HOLLY_SCENE_LISTS + 1];
+	float backgroundDepth;
+	bool preSort;
+	unsigned width, height;
+	uint32_t* seen;
+	uint32_t seenSize, seenCount;
 };

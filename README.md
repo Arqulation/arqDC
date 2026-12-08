@@ -39,6 +39,7 @@ It is at the start. What there is:
   show the drive's packets, the AICA's register writes and a VMU's screen; and **gdinfo**, which shows what the drive reads from an image.
 
 - **The recompiler** (`src/jit/`), for x86-64 and AArch64, below.
+- **The GPU renderer** (`src/gpu/`), on Vulkan or GL and GLES 3.0, below.
 
 `docs/PLAN.md` is the plan: what comes next and in what order. `docs/OPEN.md` lists the questions the
 manuals leave open and what was chosen for each.
@@ -87,6 +88,26 @@ Some of arqGBA's mechanisms have nothing to do on the Dreamcast and are left out
   instructions.
 - The routines for ARM's shifts by a register and its multiplies' carry: SHAD and SHLD set no flag, and
   the SH-4's multiplies none.
+
+## The GPU renderer
+
+`src/gpu/` draws the PowerVR2's renders on the GPU with Arqulators' `gfx/`, on Vulkan or on GL 3.3 and
+GLES 3.0, at 1 to 8 times the console's resolution. The machine hands it each render as a scene, every
+tile's polygons once and set up by the software renderer's own code, and its shaders shade each pixel
+as the software renderer does. The opaque modifier volumes go through the stencil buffer, and the
+translucent polygons are sorted one polygon at a time on the CPU when the hardware would sort them. A
+render into the frame buffer is kept on the GPU and shown when the video output reads that frame
+buffer; a render to a texture is read back into video RAM, where the textures it makes come from.
+Textures are made from video RAM as it stores them and made again when that video RAM is written.
+Its renders match the software renderer's pixel for pixel; the picture shown differs on purpose: it
+keeps 8 bits a channel where the console writes 16-bit pixels, it skips the scaler's vertical filter
+that softens interlaced flicker (SCALER_CTL above 0x400 with Y_COEFF), and a picture stretched to PAL's
+height is interpolated where the console repeats lines. `docs/PLAN.md` lists what isn't in yet.
+
+In the libretro core, Video: Renderer picks Software, Vulkan or OpenGL, and Resolution the scale; both
+apply when a game next starts. `dcrun --gpu vulkan` (or `gl`, on an EGL context with no window) draws
+with it headless, and `--scale n` sets the scale; `--shot` then saves the GPU's picture. CMake builds it
+with `-DARQ_DC_GPU=ON`, the default; it needs a C++ compiler for `gfx/`.
 
 ## The BIOS
 

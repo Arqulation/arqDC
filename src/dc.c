@@ -61,7 +61,9 @@ static void dcSchedule(struct DC* dc) {
 static void dcCh2Dma(struct DC* dc);
 #define HOLLY_MAPLE_DMA(H) dcMapleDma(DC_OF_HOLLY(H))
 static uint64_t dcMapleDma(struct DC* dc);
-#define HOLLY_RENDER(H) hollyRender(H, &DC_OF_HOLLY(H)->core)
+#define HOLLY_RENDER(H) dcRender(DC_OF_HOLLY(H))
+static void dcRender(struct DC* dc);
+#define HOLLY_VRAM_WRITTEN(H, at) (DC_OF_HOLLY(H)->core.written[((at) & (HOLLY_VRAM_SIZE - 1)) >> 12] = DC_OF_HOLLY(H)->core.renders)
 #define HOLLY_GD_DMA(H) dcGdDma(DC_OF_HOLLY(H))
 static void dcGdDma(struct DC* dc);
 #define HOLLY_G2_DMA(H, c) dcG2Dma(DC_OF_HOLLY(H), c)
@@ -222,9 +224,12 @@ static inline void dcWrite(struct DC* dc, uint32_t a, unsigned size, uint32_t v)
 	uint8_t* p = dcMemory(dc, a, true);
 	if (p) {
 		memcpy(p, &v, size);
-		// a write into RAM that compiled code was made from
+		// a write into RAM that compiled code was made from, or into the video RAM that a renderer on the
+		// GPU may have made a texture from
 		if ((a >> 26) == 3 && dc->ramCode[(a & (DC_RAM_SIZE - 1)) >> 2]) {
 			jitCodeWritten(dc, a, (int) size);
+		} else if ((a >> 26) == 1) {
+			dc->core.written[(p - dc->holly.vram) >> 12] = dc->core.renders;
 		}
 	} else if (!dcIoWrite(dc, a, size, v)) {
 		dcUnmapped(dc, a, size, true);
@@ -440,6 +445,8 @@ void dcDestroy(struct DC* dc) {
 		jitDeinit(dc);
 		free(dc->core.polys);
 		free(dc->core.screen);
+		free(dc->scene.polys);
+		free(dc->scene.seen);
 	}
 	free(dc);
 }
@@ -471,6 +478,10 @@ static void dcResetParts(struct DC* dc) {
 	aicaReset(&dc->aica);
 	hollyReset(&dc->holly);
 	gdromReset(&dc->gdrom);
+	// the video RAM cleared: whatever a renderer made from it is gone
+	for (unsigned i = 0; i < HOLLY_VRAM_SIZE >> 12; ++i) {
+		dc->core.written[i] = dc->core.renders;
+	}
 }
 
 void dcReset(struct DC* dc) {
@@ -773,6 +784,9 @@ bool dcFramebuffer(struct DC* dc, uint32_t* pixels, unsigned* width, unsigned* h
 	if (!(control & 1) || (uint64_t) w * h > DC_SHOT_MAX) {
 		return false;
 	}
+	if (!pixels) {
+		return true;
+	}
 	uint32_t stride = (words + (skip ? skip - 1 : 0)) * 4;
 	for (unsigned y = 0; y < h; ++y) {
 		uint32_t start = interlaced && (y & 1) ? HOLLY_PVR(H, PVR_FB_R_SOF2) : HOLLY_PVR(H, PVR_FB_R_SOF1);
@@ -803,6 +817,63 @@ bool dcFramebuffer(struct DC* dc, uint32_t* pixels, unsigned* width, unsigned* h
 		}
 	}
 	return true;
+}
+
+void dcFramebufferSpan(const struct DC* dc, unsigned field, uint32_t* first, uint32_t* end) {
+	const struct Holly* H = &dc->holly;
+	uint32_t size = HOLLY_PVR(H, PVR_FB_R_SIZE);
+	uint32_t words = (size & 0x3FF) + 1, lines = ((size >> 10) & 0x3FF) + 1, skip = ((size >> 20) & 0x3FF);
+	*first = HOLLY_PVR(H, field ? PVR_FB_R_SOF2 : PVR_FB_R_SOF1) & (HOLLY_VRAM_SIZE - 1);
+	*end = *first + lines * (words + (skip ? skip - 1 : 0)) * 4;
+}
+
+// ---- A renderer of the frontend's
+
+// STARTRENDER: the frontend's renderer if it takes the render, else the CPU's
+static void dcRender(struct DC* dc) {
+	++dc->core.renders;
+	if (dc->renderer) {
+		hollyScene(&dc->holly, &dc->core, &dc->scene);
+		if (dc->renderer(dc->rendererUser, dc)) {
+			return;
+		}
+	}
+	hollyRender(&dc->holly, &dc->core);
+}
+
+void dcSetRenderer(struct DC* dc, bool (*draw)(void* user, struct DC* dc), void* user) {
+	dc->renderer = draw;
+	dc->rendererUser = user;
+}
+
+void dcTextureLevel(const struct DC* dc, uint32_t tcw, uint32_t tsp, unsigned level, uint32_t* out, unsigned pitch) {
+	hollyTextureLevel(&dc->holly, tcw, tsp, level, out, pitch);
+}
+
+void dcTextureSpan(const struct DC* dc, uint32_t tcw, uint32_t tsp, uint32_t* first, uint32_t* end) {
+	hollyTextureSpan(&dc->holly, tcw, tsp, first, end);
+}
+
+bool dcVramWrittenSince(const struct DC* dc, uint32_t first, uint32_t end, uint32_t render) {
+	if (end - first >= HOLLY_VRAM_SIZE) {
+		end = first + HOLLY_VRAM_SIZE;
+	}
+	for (uint32_t page = first >> 12; page <= (end - 1) >> 12; ++page) {
+		if ((int32_t) (dc->core.written[page & ((HOLLY_VRAM_SIZE >> 12) - 1)] - render) >= 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void dcPalette(const struct DC* dc, uint32_t* out) {
+	for (uint32_t i = 0; i < 1024; ++i) {
+		out[i] = corePalette(&dc->holly, i);
+	}
+}
+
+void dcWriteRender(struct DC* dc, const uint32_t* pixels, unsigned width, unsigned height) {
+	hollyWriteRender(&dc->holly, &dc->core, pixels, width, height);
 }
 
 uint16_t dcPeek(struct DC* dc, uint32_t address) {

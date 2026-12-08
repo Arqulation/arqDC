@@ -17,6 +17,8 @@
 //                         hollyGdWants() and hollyGdMoved(), now and whenever the drive reads more
 //   HOLLY_G2_DMA(H, c)    G2 DMA channel c (0 the AICA's) has started: the machine moves its data, as
 //                         its registers give it, and says how many of the CPU's clocks that takes
+//   HOLLY_VRAM_WRITTEN(H, at)  Holly wrote the video RAM's byte at at (a 64-bit path offset): textures
+//                         and the frame buffer through the tile accelerator's paths, the renderer's pixels
 // and calls hollyReset() at power-on, hollyEvents() when HOLLY_NOW() reaches H->nextEvent, and
 // hollySbRead/Write() and hollyPvrRead/Write() for the registers (32-bit accesses; the machine answers
 // for addresses these say they don't know).
@@ -26,6 +28,9 @@
 
 #ifndef HOLLY_NEVER
 #define HOLLY_NEVER UINT64_MAX
+#endif
+#ifndef HOLLY_VRAM_WRITTEN
+#define HOLLY_VRAM_WRITTEN(H, at) ((void) 0)
 #endif
 // A render's length: half a millisecond, whatever it draws, until the renderer is timed (docs/OPEN.md 16)
 #define HOLLY_RENDER_CLOCKS 100000

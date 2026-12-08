@@ -104,8 +104,12 @@ struct DC {
 	// The flash's command state; flashChip.changed is set by every change to flash[], for the frontend
 	// to save it and clear
 	struct FlashChip flashChip;
-	// The renderer's scratch, and how the disc in the drive is read: not part of the machine's state
+	// The renderer's scratch, and how the disc in the drive is read: not part of the machine's state.
+	// A renderer of the frontend's (dcSetRenderer()) and the render it is given.
 	struct HollyCore core;
+	struct HollyScene scene;
+	bool (*renderer)(void* user, struct DC* dc);
+	void* rendererUser;
 	bool (*discRead)(void* user, uint32_t fad, uint8_t* sector);
 	void* discUser;
 	// Told of each packet command the drive takes, for a runner to show
@@ -175,7 +179,26 @@ bool dcSetRecompiler(struct DC* dc, bool on);
 // to 0x00RRGGBB, without the border or the scaling. width and height say its size; false when the
 // output is off or the size won't fit in DC_SHOT_MAX pixels.
 enum { DC_SHOT_MAX = 1024 * 1024 };
+// pixels NULL: only the size. dcFramebufferSpan() says where a field's lines are: the 32-bit path offsets
+// from FB_R_SOF1's start (field 0) or FB_R_SOF2's (1) to past its last line.
 bool dcFramebuffer(struct DC* dc, uint32_t* pixels, unsigned* width, unsigned* height);
+void dcFramebufferSpan(const struct DC* dc, unsigned field, uint32_t* first, uint32_t* end);
+// A renderer of the frontend's in place of the CPU's (src/gpu draws on the GPU): at each STARTRENDER the
+// machine sets dc->scene up (holly.h's struct HollyScene) and calls draw, and draws the render on the CPU
+// only when that returns false. NULL for the CPU's alone. dc->core.renders counts the renders.
+void dcSetRenderer(struct DC* dc, bool (*draw)(void* user, struct DC* dc), void* user);
+// For such a renderer. A texture's mipmap level (0 the largest; tcw and tsp its words) as video RAM
+// stores its texels: a palette texture's palette indices (with the bank), a bump map's S and R (bits
+// 8-15 and 0-7), the others' colours as ARGB; (w >> level) by (h >> level), rows pitch texels apart.
+// Where its levels are in video RAM (64-bit path offsets, first and end), and whether any of that was
+// written since render n began. The palette's 1024 entries as ARGB. And a render drawn to be a texture
+// (ARGB, the scene's width by height), out to the frame buffer through the scaler as the CPU's renderer
+// writes it.
+void dcTextureLevel(const struct DC* dc, uint32_t tcw, uint32_t tsp, unsigned level, uint32_t* out, unsigned pitch);
+void dcTextureSpan(const struct DC* dc, uint32_t tcw, uint32_t tsp, uint32_t* first, uint32_t* end);
+bool dcVramWrittenSince(const struct DC* dc, uint32_t first, uint32_t end, uint32_t render);
+void dcPalette(const struct DC* dc, uint32_t* out);
+void dcWriteRender(struct DC* dc, const uint32_t* pixels, unsigned width, unsigned height);
 // For the runner's trace: the instruction at a virtual address, and its name.
 uint16_t dcPeek(struct DC* dc, uint32_t address);
 const char* dcOpName(uint16_t op);

@@ -587,8 +587,9 @@ static void hollyTaInput(struct Holly* H, uint32_t a, const uint32_t* block) {
 	if (a & 0x01000000) {
 		bool path32 = HOLLY_SB(H, (a & 0x02000000) ? SB_LMMODE1 : SB_LMMODE0) & 1;
 		for (unsigned i = 0; i < 8; ++i) {
-			uint32_t offset = (a + 4 * i) & (HOLLY_VRAM_SIZE - 1);
-			memcpy(H->vram + (path32 ? hollyVram32(offset) : offset), &block[i], 4);
+			uint32_t offset = (a + 4 * i) & (HOLLY_VRAM_SIZE - 1), at = path32 ? hollyVram32(offset) : offset;
+			memcpy(H->vram + at, &block[i], 4);
+			HOLLY_VRAM_WRITTEN(H, at);
 		}
 	} else if (!(a & 0x00800000)) {
 		hollyTaParameter(H, block);
@@ -599,8 +600,9 @@ static void hollyTaInput(struct Holly* H, uint32_t a, const uint32_t* block) {
 static void hollyTaWrite(struct Holly* H, uint32_t a, unsigned size, uint32_t v) {
 	if (a & 0x01000000) {
 		bool path32 = HOLLY_SB(H, (a & 0x02000000) ? SB_LMMODE1 : SB_LMMODE0) & 1;
-		uint32_t offset = a & (HOLLY_VRAM_SIZE - 1);
-		memcpy(H->vram + (path32 ? hollyVram32(offset) : offset), &v, size);
+		uint32_t offset = a & (HOLLY_VRAM_SIZE - 1), at = path32 ? hollyVram32(offset) : offset;
+		memcpy(H->vram + at, &v, size);
+		HOLLY_VRAM_WRITTEN(H, at);
 		return;
 	}
 	H->taBlock[H->taFill++] = v;

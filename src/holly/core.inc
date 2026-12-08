@@ -403,8 +403,9 @@ struct CoreTexture {
 	uint32_t bump;  // K1, K2, K3 and Q, for a bump map
 };
 
-// The texel at (u, v), whole numbers inside the level, as ARGB
-static uint32_t coreTexel(const struct Holly* H, const struct CoreTexture* T, uint32_t u, uint32_t v) {
+// The texel at (u, v), whole numbers inside the level, as it is stored: a palette texture's index into
+// the palette (with its bank), a bump map's S and R (bits 8-15 and 0-7), the others' colour as ARGB
+static uint32_t coreTexelStored(const struct Holly* H, const struct CoreTexture* T, uint32_t u, uint32_t v) {
 	uint32_t tcw = T->tcw, base = (tcw & 0x1FFFFF) << 3;
 	unsigned format = (tcw >> 27) & 7, w = T->w >> T->level, h = T->h >> T->level;
 	bool mip = (tcw & 0x80000000) && (format >= 5 || !(tcw & 0x04000000));
@@ -427,7 +428,7 @@ static uint32_t coreTexel(const struct Holly* H, const struct CoreTexture* T, ui
 		} else {
 			index = H->vram[(base + at) & (HOLLY_VRAM_SIZE - 1)] | ((tcw >> 25) & 3) << 8;
 		}
-		return corePalette(H, index);
+		return index;
 	}
 	uint32_t t;
 	bool twiddled = !(tcw & 0x04000000) || (tcw & 0x40000000);
@@ -463,8 +464,23 @@ static uint32_t coreTexel(const struct Holly* H, const struct CoreTexture* T, ui
 		}
 		t = coreVram16(H, at + coreTwiddle(u, v, w, h) * 2);
 	}
+	return coreColour16(t, format, twiddled);  // (a bump map's as it is)
+yuv: {
+	// Y, U, V to red, green and blue (§3.6.3)
+	double y = t & 255, cb = ((t >> 8) & 255) - 128.0, cr = ((t >> 16) & 255) - 128.0;
+	return coreArgb(255, coreByte(y + 11.0 / 8 * cr), coreByte(y - 0.25 * 11.0 / 8 * cb - 0.5 * 11.0 / 8 * cr), coreByte(y + 1.25 * 11.0 / 8 * cb));
+}
+}
+
+// The texel at (u, v) as ARGB: a palette texture's from the palette, a bump map's alpha from its S (bits
+// 8-15) and R (0-7) with the polygon's K1, K2, K3 and Q
+static uint32_t coreTexel(const struct Holly* H, const struct CoreTexture* T, uint32_t u, uint32_t v) {
+	uint32_t t = coreTexelStored(H, T, u, v);
+	unsigned format = (T->tcw >> 27) & 7;
+	if (format == 5 || format == 6) {
+		return corePalette(H, t);
+	}
 	if (format == 4) {
-		// a bump map: S (bits 8-15) and R (0-7) with the polygon's K1, K2, K3 and Q make the alpha
 		const double pi = 3.14159265358979323846;
 		uint32_t s = (t >> 8) & 255, r = t & 255, q = T->bump & 255;
 		double k1 = coreChannel(T->bump, 24), k2 = coreChannel(T->bump, 16), k3 = coreChannel(T->bump, 8);
@@ -473,12 +489,7 @@ static uint32_t coreTexel(const struct Holly* H, const struct CoreTexture* T, ui
 		double alpha = k1 + k2 * coreSin(sAngle) + k3 * coreSin(sAngle + pi / 2) * coreSin(rAngle - qAngle + pi / 2);
 		return coreArgb(coreByte(alpha), 255, 255, 255);
 	}
-	return coreColour16(t, format, twiddled);
-yuv: {
-	// Y, U, V to red, green and blue (§3.6.3)
-	double y = t & 255, cb = ((t >> 8) & 255) - 128.0, cr = ((t >> 16) & 255) - 128.0;
-	return coreArgb(255, coreByte(y + 11.0 / 8 * cr), coreByte(y - 0.25 * 11.0 / 8 * cb - 0.5 * 11.0 / 8 * cr), coreByte(y + 1.25 * 11.0 / 8 * cb));
-}
+	return t;
 }
 
 // A texel coordinate brought inside n texels: clamped, flipped (mirrored every other time) or repeated
@@ -914,7 +925,9 @@ static void coreWritePixel(struct Holly* H, uint32_t a, bool path64, uint32_t co
 	}
 	for (unsigned i = 0; i < bytes; ++i) {
 		uint32_t at = (a + i) & (HOLLY_VRAM_SIZE - 1);
-		H->vram[path64 ? at : hollyVram32(at)] = (uint8_t) (v >> (8 * i));
+		at = path64 ? at : hollyVram32(at);
+		H->vram[at] = (uint8_t) (v >> (8 * i));
+		HOLLY_VRAM_WRITTEN(H, at);
 	}
 }
 
@@ -1098,4 +1111,306 @@ static void hollyRender(struct Holly* H, struct HollyCore* C) {
 	if (scaled && C->screen) {
 		coreScale(H, C);
 	}
+}
+
+// ---- A render for a renderer on the GPU (holly.h's struct HollyScene)
+
+static struct HollyScenePoly* coreSceneNew(struct HollyScene* S) {
+	if (S->count == S->capacity) {
+		uint32_t capacity = S->capacity ? 2 * S->capacity : 1024;
+		struct HollyScenePoly* polys = realloc(S->polys, capacity * sizeof(*polys));
+		if (!polys) {
+			return NULL;
+		}
+		S->polys = polys;
+		S->capacity = capacity;
+	}
+	struct HollyScenePoly* Q = &S->polys[S->count++];
+	memset(Q, 0, sizeof(*Q));
+	return Q;
+}
+
+// A polygon set up (P, from coreSetup) into the scene, its corners at x and y: Z, U, V and the colours
+// at each from its planes, as coreShade() finds them at a pixel
+static bool coreSceneAdd(struct HollyScene* S, const struct HollyCorePoly* P, const double* x, const double* y, unsigned corners, uint32_t key, unsigned list) {
+	struct HollyScenePoly* Q = coreSceneNew(S);
+	if (!Q) {
+		return false;
+	}
+	Q->isp = P->isp;
+	Q->tsp[0] = P->tsp[0];
+	Q->tsp[1] = P->tsp[1];
+	Q->tcw[0] = P->tcw[0];
+	Q->tcw[1] = P->tcw[1];
+	Q->list = (uint8_t) list;
+	Q->shadow = P->shadow;
+	Q->volumes = P->volumes;
+	Q->corners = (uint8_t) corners;
+	Q->key = key;
+	bool modifier = list == HOLLY_SCENE_OPAQUE_MODIFIER || list == HOLLY_SCENE_TRANSLUCENT_MODIFIER;
+	bool textured = P->isp & (1u << 25), offset = textured && (P->isp & (1u << 24)), gouraud = P->isp & (1u << 23);
+	for (unsigned i = 0; i < corners; ++i) {
+		double dx = x[i] - P->x0, dy = y[i] - P->y0, z = corePlaneAt(&P->z, dx, dy);
+		Q->x[i] = (float) x[i];
+		Q->y[i] = (float) y[i];
+		Q->z[i] = (float) z;
+		if (modifier) {
+			continue;
+		}
+		for (unsigned vol = 0; vol < 2; ++vol) {
+			unsigned w = vol && P->volumes;  // a polygon without a second volume has its first's twice
+			const struct CorePlane* A = P->attr[w];
+			if (textured) {
+				Q->u[vol][i] = (float) (corePlaneAt(&A[0], dx, dy) / z);
+				Q->v[vol][i] = (float) (corePlaneAt(&A[1], dx, dy) / z);
+			}
+			if (gouraud) {
+				Q->base[vol][i] = coreArgb(coreByte(corePlaneAt(&A[2], dx, dy) / z), coreByte(corePlaneAt(&A[3], dx, dy) / z), coreByte(corePlaneAt(&A[4], dx, dy) / z), coreByte(corePlaneAt(&A[5], dx, dy) / z));
+				Q->offset[vol][i] = offset ? coreArgb(coreByte(corePlaneAt(&A[6], dx, dy) / z), coreByte(corePlaneAt(&A[7], dx, dy) / z), coreByte(corePlaneAt(&A[8], dx, dy) / z), coreByte(corePlaneAt(&A[9], dx, dy) / z)) : 0;
+			} else {
+				Q->base[vol][i] = P->base[w];
+				Q->offset[vol][i] = offset ? P->offset[w] : 0;
+			}
+		}
+	}
+	return true;
+}
+
+// The table of the polygons a list has given so far: a polygon's key (plus 1; 0 is a free place) and its
+// place in the scene (HOLLY_TA_NONE if it was culled)
+static uint32_t* coreSeen(struct HollyScene* S, uint32_t key) {
+	uint32_t mask = S->seenSize - 1, i = (key * 0x9E3779B1u) >> 7 & mask;
+	for (;; i = (i + 1) & mask) {
+		if (S->seen[2 * i] == 0 || S->seen[2 * i] == key + 1) {
+			return &S->seen[2 * i];
+		}
+	}
+}
+
+static int coreSceneKeys(const void* a, const void* b) {
+	uint32_t x = ((const struct HollyScenePoly*) a)->key, y = ((const struct HollyScenePoly*) b)->key;
+	return x < y ? -1 : x > y;
+}
+
+// A polygon of a list at tile (tx, ty): set up into the scene the first time a tile gives it, and the
+// box of its tiles grown each time
+static void coreSceneOne(struct Holly* H, struct HollyCore* C, struct HollyScene* S, uint32_t p, unsigned k, unsigned header, unsigned vertexWords, const unsigned* index, unsigned corners, bool reverse, bool shadow, bool volumes, unsigned list, unsigned tx, unsigned ty) {
+	uint32_t key = (p & (HOLLY_VRAM_SIZE - 1)) << 3 | k;
+	if (2 * (S->seenCount + 1) > S->seenSize) {
+		// the table grown: the keys put in again
+		uint32_t size = S->seenSize ? 2 * S->seenSize : 4096, oldSize = S->seenSize, *old = S->seen;
+		uint32_t* seen = calloc(2 * (size_t) size, sizeof(*seen));
+		if (!seen) {
+			return;
+		}
+		S->seen = seen;
+		S->seenSize = size;
+		for (uint32_t i = 0; i < oldSize; ++i) {
+			if (old[2 * i]) {
+				uint32_t* place = coreSeen(S, old[2 * i] - 1);
+				place[0] = old[2 * i];
+				place[1] = old[2 * i + 1];
+			}
+		}
+		free(old);
+	}
+	uint32_t* place = coreSeen(S, key);
+	if (place[0]) {
+		if (place[1] != HOLLY_TA_NONE) {
+			uint8_t* tiles = S->polys[place[1]].tiles;
+			tiles[0] = tx < tiles[0] ? (uint8_t) tx : tiles[0];
+			tiles[1] = ty < tiles[1] ? (uint8_t) ty : tiles[1];
+			tiles[2] = tx > tiles[2] ? (uint8_t) tx : tiles[2];
+			tiles[3] = ty > tiles[3] ? (uint8_t) ty : tiles[3];
+		}
+		return;
+	}
+	place[0] = key + 1;
+	place[1] = HOLLY_TA_NONE;
+	++S->seenCount;
+	unsigned taList = list == HOLLY_SCENE_OPAQUE ? TA_LIST_OPAQUE : list == HOLLY_SCENE_PUNCH_THROUGH ? TA_LIST_PUNCH_THROUGH
+	                  : list == HOLLY_SCENE_OPAQUE_MODIFIER ? TA_LIST_OPAQUE_MODIFIER : list == HOLLY_SCENE_TRANSLUCENT ? TA_LIST_TRANSLUCENT
+	                  : TA_LIST_TRANSLUCENT_MODIFIER;
+	C->count = 0;
+	if (coreSetup(H, C, p, header, vertexWords, index, corners, reverse, shadow, volumes, taList, false) < 0) {
+		return;
+	}
+	double x[4], y[4];
+	for (unsigned i = 0; i < corners; ++i) {
+		uint32_t v = p + 4 * (header + vertexWords * index[i]);
+		x[i] = taFloat(taRead(H, v));
+		y[i] = taFloat(taRead(H, v + 4));
+	}
+	if (coreSceneAdd(S, &C->polys[0], x, y, corners, key, list)) {
+		struct HollyScenePoly* Q = &S->polys[S->count - 1];
+		Q->tiles[0] = Q->tiles[2] = (uint8_t) tx;
+		Q->tiles[1] = Q->tiles[3] = (uint8_t) ty;
+		place[1] = S->count - 1;
+	}
+}
+
+// One of the lists (the region entries' slot-th pointer) from every tile, as coreList() walks a tile's,
+// each polygon once, then in the order the tile accelerator stored them
+static void coreSceneList(struct Holly* H, struct HollyCore* C, struct HollyScene* S, unsigned slot, unsigned list) {
+	uint32_t region = HOLLY_PVR(H, PVR_REGION_BASE) & 0xFFFFFC, params = HOLLY_PVR(H, PVR_PARAM_BASE) & 0xF00000;
+	bool type2 = HOLLY_PVR(H, PVR_FPU_PARAM_CFG) & (1u << 21);
+	bool modifier = list == HOLLY_SCENE_OPAQUE_MODIFIER || list == HOLLY_SCENE_TRANSLUCENT_MODIFIER;
+	bool selection = !(HOLLY_PVR(H, PVR_FPU_SHAD_SCALE) & 0x100);
+	uint32_t start = S->count;
+	S->first[list] = start;
+	if (S->seen) {
+		memset(S->seen, 0, 2 * (size_t) S->seenSize * sizeof(*S->seen));
+	}
+	S->seenCount = 0;
+	C->budget = HOLLY_VRAM_SIZE / 4;
+	while (C->budget >= CORE_PIXELS) {
+		C->budget -= CORE_PIXELS;
+		uint32_t control = taRead(H, region);
+		uint32_t pointer = slot < 4 || type2 ? taRead(H, region + 4 + 4 * slot) : 0x80000000;
+		region += type2 ? 24 : 20;
+		unsigned tx = (control >> 2) & 63, ty = (control >> 8) & 63;
+		for (uint32_t a = pointer & 0xFFFFFC; !(pointer & 0x80000000) && C->budget; --C->budget) {
+			uint32_t e = taRead(H, a);
+			unsigned kind = e >> 29;
+			if (kind == 7) {
+				if (e & 0x10000000) {
+					break;
+				}
+				a = e & 0xFFFFFC;
+				continue;
+			}
+			a += 4;
+			bool shadow = !modifier && ((e >> 24) & 1), volumes = shadow && selection;
+			unsigned skip = (e >> 21) & 7, vertexWords = 3 + skip * (volumes ? 2 : 1), header = volumes ? 5 : 3;
+			uint32_t p = params + (e & 0x1FFFFF) * 4;
+			if (!(e & 0x80000000)) {
+				for (unsigned k = 0; k < 6; ++k) {
+					if (e & (1u << (30 - k))) {
+						unsigned index[3] = { k, k + 1, k + 2 };
+						coreSceneOne(H, C, S, p, k, header, vertexWords, index, 3, k & 1, shadow, volumes, list, tx, ty);
+					}
+				}
+			} else if (kind == 4 || kind == 5) {
+				unsigned corners = kind == 4 ? 3 : 4, n = ((e >> 25) & 15) + 1;
+				static const unsigned index[4] = { 0, 1, 2, 3 };
+				for (unsigned i = 0; i < n; ++i) {
+					coreSceneOne(H, C, S, p, 0, header, vertexWords, index, corners, false, shadow, volumes, list, tx, ty);
+					p += 4 * (header + corners * vertexWords);
+				}
+			}
+		}
+		if (control & 0x80000000) {
+			break;
+		}
+	}
+	qsort(S->polys + start, S->count - start, sizeof(*S->polys), coreSceneKeys);
+}
+
+// The render's scene, from its region array and lists. Its extent is the tiles the region array names;
+// the background is there if a tile clears its depth; the translucent list is pre-sorted if a tile with
+// one says so (type 2 entries) or ISP_FEED_CFG does.
+static void hollyScene(struct Holly* H, struct HollyCore* C, struct HollyScene* S) {
+	uint32_t region = HOLLY_PVR(H, PVR_REGION_BASE) & 0xFFFFFC;
+	bool type2 = HOLLY_PVR(H, PVR_FPU_PARAM_CFG) & (1u << 21), clear = false, preSort = false;
+	unsigned most[2] = { 0, 0 };
+	S->count = 0;
+	for (unsigned budget = HOLLY_VRAM_SIZE / 4; budget >= CORE_PIXELS; budget -= CORE_PIXELS) {
+		uint32_t control = taRead(H, region), translucent = taRead(H, region + 12);
+		region += type2 ? 24 : 20;
+		unsigned tx = (control >> 2) & 63, ty = (control >> 8) & 63;
+		most[0] = tx > most[0] ? tx : most[0];
+		most[1] = ty > most[1] ? ty : most[1];
+		clear |= !(control & 0x40000000);
+		preSort |= type2 && (control & 0x20000000) && !(translucent & 0x80000000);
+		if (control & 0x80000000) {
+			break;
+		}
+	}
+	S->width = (most[0] + 1) * CORE_TILE;
+	S->height = (most[1] + 1) * CORE_TILE;
+	S->preSort = type2 ? preSort : HOLLY_PVR(H, PVR_ISP_FEED_CFG) & 1;
+	S->backgroundDepth = taFloat(HOLLY_PVR(H, PVR_ISP_BACKGND_D) & ~15u);
+	S->first[HOLLY_SCENE_BACKGROUND] = 0;
+	C->count = 0;
+	if (clear && coreBackground(H, C) == 0) {
+		// the background's planes over the whole render, as a quad
+		double x[4] = { 0, S->width, S->width, 0 }, y[4] = { 0, 0, S->height, S->height };
+		if (coreSceneAdd(S, &C->polys[0], x, y, 4, 0, HOLLY_SCENE_BACKGROUND)) {
+			struct HollyScenePoly* Q = &S->polys[S->count - 1];
+			Q->tiles[2] = (uint8_t) most[0];
+			Q->tiles[3] = (uint8_t) most[1];
+		}
+	}
+	coreSceneList(H, C, S, 0, HOLLY_SCENE_OPAQUE);
+	coreSceneList(H, C, S, 4, HOLLY_SCENE_PUNCH_THROUGH);
+	coreSceneList(H, C, S, 1, HOLLY_SCENE_OPAQUE_MODIFIER);
+	coreSceneList(H, C, S, 2, HOLLY_SCENE_TRANSLUCENT);
+	coreSceneList(H, C, S, 3, HOLLY_SCENE_TRANSLUCENT_MODIFIER);
+	S->first[HOLLY_SCENE_LISTS] = S->count;
+}
+
+// Where in video RAM (64-bit path offsets, first and last plus 1) a texture's texels are, all its levels
+static void hollyTextureSpan(const struct Holly* H, uint32_t tcw, uint32_t tsp, uint32_t* first, uint32_t* end) {
+	uint32_t base = (tcw & 0x1FFFFF) << 3, w = 8u << ((tsp >> 3) & 7), h = 8u << (tsp & 7);
+	unsigned format = (tcw >> 27) & 7, size = 0;
+	bool mip = (tcw & 0x80000000) && (format >= 5 || !(tcw & 0x04000000)), vq = tcw & 0x40000000;
+	while ((1u << size) < w) {
+		++size;
+	}
+	uint32_t bytes;
+	if (vq) {
+		bytes = 0x800 + (mip ? coreMipVq[size] : 0) + w * h / 4;
+	} else if (format == 5 || format == 6) {
+		uint32_t texels = (mip ? coreMipPalette[size] : 0) + w * h;
+		bytes = format == 5 ? (texels + 1) / 2 : texels;
+	} else if (!(tcw & 0x04000000) || mip) {
+		bytes = (mip ? coreMip16[size] : 0) + w * h * 2;
+	} else {
+		uint32_t stride = tcw & 0x02000000 ? (HOLLY_PVR(H, PVR_TEXT_CONTROL) & 31) * 32 : w;
+		bytes = h * stride * 2;
+	}
+	*first = base;
+	*end = base + bytes;
+}
+
+// A texture's level (0 the largest) as it is stored (coreTexelStored()), for a renderer on the GPU:
+// (w >> level) by (h >> level) texels, a row after another, pitch texels apart
+static void hollyTextureLevel(const struct Holly* H, uint32_t tcw, uint32_t tsp, unsigned level, uint32_t* out, unsigned pitch) {
+	struct CoreTexture T = { tcw, tsp, 8u << ((tsp >> 3) & 7), 8u << (tsp & 7), level, 0 };
+	unsigned w = T.w >> level, h = T.h >> level;
+	w = w ? w : 1;
+	h = h ? h : 1;
+	for (unsigned v = 0; v < h; ++v) {
+		for (unsigned u = 0; u < w; ++u) {
+			out[v * pitch + u] = coreTexelStored(H, &T, u, v);
+		}
+	}
+}
+
+// A render drawn elsewhere (on the GPU) out to the frame buffer, as the CPU's renderer writes its tiles:
+// its pixels (ARGB), width by height from the top left, through the scaler
+static void hollyWriteRender(struct Holly* H, struct HollyCore* C, const uint32_t* pixels, unsigned width, unsigned height) {
+	uint32_t scaler = HOLLY_PVR(H, PVR_SCALER_CTL);
+	bool scaled = (scaler & 0xFFFF) != 0x400 || (scaler & 0x20000);
+	if (!scaled) {
+		for (unsigned y = 0; y < height; ++y) {
+			coreWriteLine(H, y, 0, pixels + (size_t) y * width, width);
+		}
+		return;
+	}
+	if (!C->screen) {
+		C->screen = calloc(CORE_SCREEN_WIDTH * CORE_SCREEN_HEIGHT, 4);
+		if (!C->screen) {
+			return;
+		}
+	}
+	unsigned pitch = width;
+	width = width < CORE_SCREEN_WIDTH ? width : CORE_SCREEN_WIDTH;
+	height = height < CORE_SCREEN_HEIGHT ? height : CORE_SCREEN_HEIGHT;
+	for (unsigned y = 0; y < height; ++y) {
+		memcpy(C->screen + (size_t) y * CORE_SCREEN_WIDTH, pixels + (size_t) y * pitch, 4 * (size_t) width);
+	}
+	C->screenWidth = width;
+	C->screenHeight = height;
+	coreScale(H, C);
 }

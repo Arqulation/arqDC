@@ -34,6 +34,9 @@ enum { VMU_FRAME_MAX = 640 + 256 };
 // The frame's width for a picture width by height: wider by the screen and its margins when it goes
 // beside the picture, else the picture's.
 unsigned vmuFrameWidth(unsigned place, unsigned size, unsigned width, unsigned height);
+// Where vmuDraw() draws in the frame: the screen's place (x, y, width, height), or beside the picture
+// the whole of the space beside it. False when it draws nothing.
+bool vmuArea(unsigned frameWidth, unsigned width, unsigned height, unsigned place, unsigned size, unsigned area[4]);
 // The screen (lcd: MapleVmu's) drawn into the frame, frameWidth pixels a row, with the picture width by
 // height at its left.
 void vmuDraw(uint32_t* frame, unsigned frameWidth, unsigned width, unsigned height, unsigned place, unsigned size, const uint8_t* lcd);

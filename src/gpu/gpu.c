@@ -1,0 +1,801 @@
+/* Copyright (c) 2026 Magnominus
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+#include "gpu.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "fill.frag.h"
+#include "fill.vert.h"
+#include "pvr.frag.h"
+#include "pvr.vert.h"
+#include "volume.frag.h"
+
+// The PowerVR2's registers read here, by their offsets (holly.inc and core.inc name them)
+enum {
+	PVR_FB_W_SOF1 = 0x060, PVR_FPU_SHAD_SCALE = 0x074, PVR_HALF_OFFSET = 0x080, PVR_FOG_COL_RAM = 0x0B0, PVR_FOG_COL_VERT = 0x0B4,
+	PVR_FOG_DENSITY = 0x0B8, PVR_FOG_CLAMP_MAX = 0x0BC, PVR_FOG_CLAMP_MIN = 0x0C0, PVR_SPG_CONTROL = 0x0D0, PVR_TEXT_CONTROL = 0x0E4,
+	PVR_SCALER_CTL = 0x0F4, PVR_PT_ALPHA_REF = 0x11C, PVR_FOG_TABLE = 0x200,
+};
+#define PVR(dc, r) ((dc)->holly.pvr[(r) >> 2])
+
+enum {
+	// textures kept at most, and the renders one may go unused before it is let go when that fills
+	TEXTURES_MOST = 1024, TEXTURES_IDLE = 120,
+	// renders kept for the video output to show
+	FRAMES = 4,
+	// pvr.frag's flags
+	F_PUNCH_THROUGH = 1, F_SHADOW = 2, F_VOLUMES = 4, F_BACKGROUND = 8,
+	// the stencil's bits: a modifier volume's inside so far, area 1, the shown polygon has the shadow bit
+	S_INSIDE = 1, S_AREA = 2, S_SHADOW = 0x80,
+};
+
+// A corner, as pvr.vert takes it
+struct Vertex {
+	float x, y, z;
+	float uv[4];           // volume 0's U and V, then volume 1's
+	uint32_t colours[4];   // volume 0's base and offset colours, then volume 1's
+	uint32_t words[6];     // ISP/TSP; TSP and TCW of volume 0; TSP and TCW of volume 1; flags
+};
+
+// pvr.glsl's push constants
+struct Constants {
+	float screen[4];
+	uint32_t pass;
+	float background;
+	float tsp;  // how far the TSP samples from the ISP, across and down, in the GPU's pixels
+	uint32_t spare;
+};
+
+// pvr.frag's registers
+struct Registers {
+	uint32_t fog[128];
+	uint32_t colours[4];
+	uint32_t misc[4];
+};
+
+// A texture made from video RAM: what it was made from (its TCW, its TSP's sizes and the stride it
+// was read with), where it was in video RAM, the render it was made in, and the renders it was last
+// used and last checked in
+struct Texture {
+	uint64_t key;
+	GfxTexture* texture;
+	uint32_t first, end;
+	uint32_t made, used, checked;
+};
+
+// A render of the frame buffer at FB_W_SOF1's address (by the 32-bit path), kept to show: its extent in
+// the console's pixels, the scaler's (2 across for halved, and the vertical factor over 0x400) and the
+// render it was drawn in
+struct Frame {
+	GfxTexture* texture;
+	int textureWidth, textureHeight;
+	uint32_t address;
+	unsigned width, height, across, factor;
+	uint32_t render;
+	uint64_t used;
+};
+
+enum { DRAW_POLYGONS, DRAW_VOLUMES, DRAW_FILL };
+
+// A draw: what program, with what state, texture, scissor and stencil reference, which vertices
+struct Batch {
+	uint8_t kind, pass, reference;
+	GfxTexture* texture;
+	int scissor[4];
+	struct GfxState state;
+	uint32_t first, count;
+};
+
+struct Gpu {
+	GfxDevice* device;
+	int scale;
+	GfxProgram *polygons, *volumes, *fill;
+	GfxTexture *depth, *palette, *blank, *picture, *copy;
+	int depthWidth, depthHeight, pictureWidth, pictureHeight, copyWidth, copyHeight;
+	GfxReadback* readback;
+	size_t readbackSize;
+	uint32_t paletteWords[1024];
+	bool paletteSent;
+	struct Texture textures[TEXTURES_MOST];
+	uint32_t textureCount;
+	struct Frame frames[FRAMES];
+	uint64_t frameClock;
+	struct Vertex* vertices;
+	uint32_t vertexCount, vertexCapacity;
+	struct Batch* batches;
+	uint32_t batchCount, batchCapacity;
+	uint32_t* order;
+	float* depths;
+	uint32_t orderCapacity;
+	uint32_t* pixels;
+	size_t pixelCapacity;
+	uint32_t render;
+	struct GfxState base;
+};
+
+// ---- Resources
+
+static GfxTexture* makeTexture(struct Gpu* G, int width, int height, enum GfxFormat format, unsigned usage) {
+	return gfxCreateTexture(G->device, &(struct GfxTextureInfo) { width, height, format, usage, 1 });
+}
+
+static uint32_t* pixels(struct Gpu* G, size_t count) {
+	if (count > G->pixelCapacity) {
+		uint32_t* p = realloc(G->pixels, count * sizeof(*p));
+		if (!p) {
+			return NULL;
+		}
+		G->pixels = p;
+		G->pixelCapacity = count;
+	}
+	return G->pixels;
+}
+
+struct Gpu* gpuCreate(GfxDevice* device, int scale, char* error, size_t errorSize) {
+	struct Gpu* G = calloc(1, sizeof(*G));
+	if (!G || !device) {
+		snprintf(error, errorSize, "%s", G ? "no device" : "out of memory");
+		free(G);
+		return NULL;
+	}
+	G->device = device;
+	G->scale = scale < 1 ? 1 : scale > 8 ? 8 : scale;
+	G->polygons = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(pvr_vert), .fragment = GFX_CODE(pvr_frag),
+	                                                               .bindings = { GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_UNIFORM },
+	                                                               .constantBytes = sizeof(struct Constants), .name = "arqDC polygons" });
+	G->volumes = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(pvr_vert), .fragment = GFX_CODE(volume_frag),
+	                                                              .constantBytes = sizeof(struct Constants), .name = "arqDC modifier volumes" });
+	G->fill = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(fill_vert), .fragment = GFX_CODE(fill_frag),
+	                                                           .name = "arqDC stencil" });
+	G->palette = makeTexture(G, 1024, 1, GFX_FORMAT_BGRA8, GFX_TEXTURE_SAMPLED);
+	G->blank = makeTexture(G, 1, 1, GFX_FORMAT_BGRA8, GFX_TEXTURE_SAMPLED);
+	if (!G->polygons || !G->volumes || !G->fill || !G->palette || !G->blank) {
+		snprintf(error, errorSize, "%s", gfxError(device));
+		gpuDestroy(G);
+		return NULL;
+	}
+	// the state every polygon's draw starts from: pvr.vert's corners
+	static const struct GfxVertexAttribute attributes[GFX_ATTRIBUTES_MAX] = {
+		{ GFX_FLOAT3, 0, offsetof(struct Vertex, x) },
+		{ GFX_FLOAT4, 1, offsetof(struct Vertex, uv) },
+		{ GFX_UBYTE4, 2, offsetof(struct Vertex, colours[0]) },
+		{ GFX_UBYTE4, 3, offsetof(struct Vertex, colours[1]) },
+		{ GFX_UBYTE4, 4, offsetof(struct Vertex, colours[2]) },
+		{ GFX_UBYTE4, 5, offsetof(struct Vertex, colours[3]) },
+		{ GFX_UINT4, 6, offsetof(struct Vertex, words[0]) },
+		{ GFX_UINT2, 7, offsetof(struct Vertex, words[4]) },
+	};
+	G->base.topology = GFX_TRIANGLES;
+	G->base.depthTest = true;
+	G->base.stride = sizeof(struct Vertex);
+	memcpy(G->base.attributes, attributes, sizeof(attributes));
+	return G;
+}
+
+void gpuDestroy(struct Gpu* G) {
+	if (!G) {
+		return;
+	}
+	GfxDevice* D = G->device;
+	for (uint32_t i = 0; i < G->textureCount; ++i) {
+		gfxDestroyTexture(D, G->textures[i].texture);
+	}
+	for (unsigned i = 0; i < FRAMES; ++i) {
+		if (G->frames[i].texture) {
+			gfxDestroyTexture(D, G->frames[i].texture);
+		}
+	}
+	GfxTexture* textures[] = { G->depth, G->palette, G->blank, G->picture, G->copy };
+	for (unsigned i = 0; i < sizeof(textures) / sizeof(textures[0]); ++i) {
+		if (textures[i]) {
+			gfxDestroyTexture(D, textures[i]);
+		}
+	}
+	GfxProgram* programs[] = { G->polygons, G->volumes, G->fill };
+	for (unsigned i = 0; i < 3; ++i) {
+		if (programs[i]) {
+			gfxDestroyProgram(D, programs[i]);
+		}
+	}
+	if (G->readback) {
+		gfxDestroyReadback(D, G->readback);
+	}
+	free(G->vertices);
+	free(G->batches);
+	free(G->order);
+	free(G->depths);
+	free(G->pixels);
+	free(G);
+}
+
+// ---- Textures
+
+// Each level as video RAM stores it, side by side: level 0 at the left, the smaller ones down its right
+// (level n at x = w, y = w - (w >> (n - 1))), as pvr.frag finds them
+static bool makeFrom(struct Gpu* G, struct DC* dc, struct Texture* T, uint32_t tcw, uint32_t tsp) {
+	unsigned w = 8u << ((tsp >> 3) & 7), h = 8u << (tsp & 7), format = (tcw >> 27) & 7;
+	bool mip = (tcw & 0x80000000) && (format >= 5 || !(tcw & 0x04000000));
+	unsigned width = mip ? 2 * w : w, height = mip && w > h ? w : h;
+	uint32_t* p = pixels(G, (size_t) width * height);
+	if (!p) {
+		return false;
+	}
+	if (!T->texture) {
+		T->texture = makeTexture(G, (int) width, (int) height, GFX_FORMAT_BGRA8, GFX_TEXTURE_SAMPLED);
+		if (!T->texture) {
+			return false;
+		}
+	}
+	if (mip) {
+		memset(p, 0, (size_t) width * height * sizeof(*p));
+	}
+	dcTextureLevel(dc, tcw, tsp, 0, p, width);
+	for (unsigned level = 1; mip && (w >> level) >= 1; ++level) {
+		dcTextureLevel(dc, tcw, tsp, level, p + (size_t) (w - (w >> (level - 1))) * width + w, width);
+	}
+	gfxUploadTexture(G->device, T->texture, 0, 0, (int) width, (int) height, p, 0);
+	dcTextureSpan(dc, tcw, tsp, &T->first, &T->end);
+	T->made = G->render;
+	return true;
+}
+
+// The textures not used lately let go, and all of them if that isn't enough
+static void forget(struct Gpu* G) {
+	uint32_t kept = 0;
+	for (uint32_t i = 0; i < G->textureCount; ++i) {
+		struct Texture* T = &G->textures[i];
+		if (G->render - T->used < TEXTURES_IDLE) {
+			G->textures[kept++] = *T;
+		} else {
+			gfxDestroyTexture(G->device, T->texture);
+		}
+	}
+	G->textureCount = kept;
+	if (kept > TEXTURES_MOST / 2) {
+		for (uint32_t i = 0; i < kept; ++i) {
+			gfxDestroyTexture(G->device, G->textures[i].texture);
+		}
+		G->textureCount = 0;
+	}
+}
+
+// The texture for a polygon's TCW and TSP: kept, made again if its video RAM was written since, or made
+static GfxTexture* textureFor(struct Gpu* G, struct DC* dc, uint32_t tcw, uint32_t tsp) {
+	bool stride = (tcw & 0x04000000) && (tcw & 0x02000000) && !(tcw & 0x40000000);
+	uint64_t key = tcw | (uint64_t) (tsp & 0x3F) << 32 | (uint64_t) (stride ? PVR(dc, PVR_TEXT_CONTROL) & 31 : 0) << 38;
+	for (uint32_t i = 0; i < G->textureCount; ++i) {
+		struct Texture* T = &G->textures[i];
+		if (T->key != key) {
+			continue;
+		}
+		if (T->checked != G->render) {
+			T->checked = G->render;
+			if (dcVramWrittenSince(dc, T->first, T->end, T->made) && !makeFrom(G, dc, T, tcw, tsp)) {
+				return G->blank;
+			}
+		}
+		T->used = G->render;
+		// (found, it goes to the front: the next look finds it sooner)
+		if (i > 0) {
+			struct Texture t = *T;
+			G->textures[i] = G->textures[0];
+			G->textures[0] = t;
+		}
+		return G->textures[0].texture;
+	}
+	if (G->textureCount == TEXTURES_MOST) {
+		forget(G);
+	}
+	struct Texture* T = &G->textures[G->textureCount];
+	memset(T, 0, sizeof(*T));
+	T->key = key;
+	if (!makeFrom(G, dc, T, tcw, tsp)) {
+		if (T->texture) {
+			gfxDestroyTexture(G->device, T->texture);
+		}
+		return G->blank;
+	}
+	T->used = T->checked = G->render;
+	++G->textureCount;
+	return T->texture;
+}
+
+// ---- Draws
+
+static struct Vertex* moreVertices(struct Gpu* G, uint32_t n) {
+	if (G->vertexCount + n > G->vertexCapacity) {
+		uint32_t capacity = G->vertexCapacity ? 2 * G->vertexCapacity : 16384;
+		while (capacity < G->vertexCount + n) {
+			capacity *= 2;
+		}
+		struct Vertex* v = realloc(G->vertices, capacity * sizeof(*v));
+		if (!v) {
+			return NULL;
+		}
+		G->vertices = v;
+		G->vertexCapacity = capacity;
+	}
+	struct Vertex* v = G->vertices + G->vertexCount;
+	G->vertexCount += n;
+	return v;
+}
+
+// A draw of n vertices from first, joined to the last one where it can be
+static void batch(struct Gpu* G, uint8_t kind, uint8_t pass, uint8_t reference, GfxTexture* texture, const int scissor[4], const struct GfxState* state,
+                  uint32_t first, uint32_t n) {
+	if (G->batchCount) {
+		struct Batch* B = &G->batches[G->batchCount - 1];
+		if (B->kind == kind && kind != DRAW_FILL && B->pass == pass && B->reference == reference && B->texture == texture &&
+		    B->first + B->count == first && !memcmp(B->scissor, scissor, sizeof(B->scissor)) && !memcmp(&B->state, state, sizeof(*state))) {
+			B->count += n;
+			return;
+		}
+	}
+	if (G->batchCount == G->batchCapacity) {
+		uint32_t capacity = G->batchCapacity ? 2 * G->batchCapacity : 1024;
+		struct Batch* b = realloc(G->batches, capacity * sizeof(*b));
+		if (!b) {
+			return;
+		}
+		G->batches = b;
+		G->batchCapacity = capacity;
+	}
+	struct Batch* B = &G->batches[G->batchCount++];
+	memset(B, 0, sizeof(*B));
+	B->kind = kind;
+	B->pass = pass;
+	B->reference = reference;
+	B->texture = texture;
+	memcpy(B->scissor, scissor, sizeof(B->scissor));
+	B->state = *state;
+	B->first = first;
+	B->count = n;
+}
+
+// A polygon's tiles as a scissor, in the target's pixels
+static void tilesOf(const uint8_t* tiles, int scale, int scissor[4]) {
+	scissor[0] = tiles[0] * 32 * scale;
+	scissor[1] = tiles[1] * 32 * scale;
+	scissor[2] = (tiles[2] - tiles[0] + 1) * 32 * scale;
+	scissor[3] = (tiles[3] - tiles[1] + 1) * 32 * scale;
+}
+
+// A polygon's corners: three, or a quad's six (ABC and ACD)
+static uint32_t corners(struct Gpu* G, const struct HollyScenePoly* P, uint32_t flags) {
+	static const unsigned order[6] = { 0, 1, 2, 0, 2, 3 };
+	uint32_t n = P->corners == 4 ? 6 : 3, first = G->vertexCount;
+	struct Vertex* v = moreVertices(G, n);
+	if (!v) {
+		return UINT32_MAX;
+	}
+	for (uint32_t i = 0; i < n; ++i) {
+		unsigned c = order[i];
+		v[i] = (struct Vertex) {
+			P->x[c], P->y[c], P->z[c],
+			{ P->u[0][c], P->v[0][c], P->u[1][c], P->v[1][c] },
+			{ P->base[0][c], P->offset[0][c], P->base[1][c], P->offset[1][c] },
+			{ P->isp, P->tsp[0], P->tcw[0], P->tsp[1], P->tcw[1], flags },
+		};
+	}
+	return first;
+}
+
+static const uint8_t sourceFactor[8] = { GFX_ZERO, GFX_ONE, GFX_DST_COLOR, GFX_ONE_MINUS_DST_COLOR, GFX_SRC_ALPHA, GFX_ONE_MINUS_SRC_ALPHA, GFX_DST_ALPHA, GFX_ONE_MINUS_DST_ALPHA };
+static const uint8_t destinationFactor[8] = { GFX_ZERO, GFX_ONE, GFX_SRC_COLOR, GFX_ONE_MINUS_SRC_COLOR, GFX_SRC_ALPHA, GFX_ONE_MINUS_SRC_ALPHA, GFX_DST_ALPHA, GFX_ONE_MINUS_DST_ALPHA };
+
+// A polygon of the background, opaque, punch-through or translucent list, as drawn the first time (pass
+// 0) or again in area 1 (pass 1). stencil: the render has opaque modifier volumes.
+static void polygon(struct Gpu* G, struct DC* dc, const struct HollyScenePoly* P, unsigned pass, bool stencil, bool preSort, int scale) {
+	unsigned list = P->list, vol = pass && P->volumes;
+	uint32_t isp = P->isp, tsp = P->tsp[vol];
+	uint32_t flags = (list == HOLLY_SCENE_PUNCH_THROUGH ? F_PUNCH_THROUGH : 0) | (P->shadow ? F_SHADOW : 0) | (P->volumes ? F_VOLUMES : 0) |
+	                 (list == HOLLY_SCENE_BACKGROUND ? F_BACKGROUND : 0);
+	struct GfxState state = G->base;
+	bool translucent = list == HOLLY_SCENE_TRANSLUCENT;
+	state.depthCompare = list == HOLLY_SCENE_BACKGROUND ? GFX_ALWAYS : list == HOLLY_SCENE_PUNCH_THROUGH ? GFX_GREATER_EQUAL
+	                     : translucent && !preSort ? GFX_GREATER_EQUAL : (uint8_t) (isp >> 29);
+	state.depthWrite = list == HOLLY_SCENE_BACKGROUND || (!(isp & (1u << 26)) && !(translucent && !preSort));
+	uint8_t reference = 0;
+	if (translucent) {
+		state.blend = true;
+		state.colorSrc = state.alphaSrc = sourceFactor[tsp >> 29];
+		state.colorDst = state.alphaDst = destinationFactor[(tsp >> 26) & 7];
+		state.colorOp = state.alphaOp = GFX_ADD;
+	} else if (pass) {
+		// area 1: where this polygon is the one shown, with its shadow bit, inside the volumes
+		state.depthCompare = GFX_EQUAL;
+		state.depthWrite = false;
+		state.stencil = true;
+		state.stencilCompare = GFX_EQUAL;
+		state.stencilRead = S_AREA | S_SHADOW;
+		reference = S_AREA | S_SHADOW;
+	} else if (stencil) {
+		// the shown polygon's shadow bit kept in the stencil
+		state.stencil = true;
+		state.stencilCompare = GFX_ALWAYS;
+		state.stencilPass = GFX_REPLACE;
+		state.stencilWrite = S_SHADOW;
+		reference = P->shadow ? S_SHADOW : 0;
+	}
+	GfxTexture* texture = isp & (1u << 25) ? textureFor(G, dc, P->tcw[vol], tsp) : G->blank;
+	int scissor[4];
+	tilesOf(P->tiles, scale, scissor);
+	uint32_t first = corners(G, P, flags);
+	if (first != UINT32_MAX) {
+		batch(G, DRAW_POLYGONS, (uint8_t) pass, reference, texture, scissor, &state, first, G->vertexCount - first);
+	}
+}
+
+// The opaque modifier volumes: each one's triangles count the insides against the depth in the stencil,
+// and at its last (ISP/TSP bits 29-31: 1 inclusion, 2 exclusion) area 1 is set where it's inside (or
+// cleared, for exclusion) and the count cleared, over the volume's tiles
+static void volumes(struct Gpu* G, const struct HollyScene* S, int scale) {
+	struct GfxState inside = G->base, fill = { 0 };
+	inside.depthCompare = GFX_GREATER_EQUAL;
+	inside.noWrite = GFX_NO_RED | GFX_NO_GREEN | GFX_NO_BLUE | GFX_NO_ALPHA;
+	inside.stencil = true;
+	inside.stencilCompare = GFX_ALWAYS;
+	inside.stencilPass = GFX_INVERT;
+	inside.stencilWrite = S_INSIDE;
+	fill.noWrite = inside.noWrite;
+	fill.stencil = true;
+	uint8_t box[4] = { 255, 255, 0, 0 };
+	uint32_t start = G->vertexCount;  // the volume's first triangle's
+	for (uint32_t i = S->first[HOLLY_SCENE_OPAQUE_MODIFIER]; i < S->first[HOLLY_SCENE_TRANSLUCENT]; ++i) {
+		const struct HollyScenePoly* P = &S->polys[i];
+		for (unsigned k = 0; k < 2; ++k) {
+			box[k] = P->tiles[k] < box[k] ? P->tiles[k] : box[k];
+			box[k + 2] = P->tiles[k + 2] > box[k + 2] ? P->tiles[k + 2] : box[k + 2];
+		}
+		uint32_t first = corners(G, P, 0);
+		if (first == UINT32_MAX) {
+			return;
+		}
+		unsigned instruction = P->isp >> 29;
+		if (instruction != 1 && instruction != 2) {
+			continue;
+		}
+		int scissor[4];
+		tilesOf(box, scale, scissor);
+		batch(G, DRAW_VOLUMES, 0, 0, NULL, scissor, &inside, start, G->vertexCount - start);
+		fill.stencilCompare = GFX_EQUAL;
+		fill.stencilRead = S_INSIDE;
+		fill.stencilWrite = S_AREA;
+		fill.stencilPass = GFX_REPLACE;
+		batch(G, DRAW_FILL, 0, instruction == 1 ? S_AREA | S_INSIDE : S_INSIDE, NULL, scissor, &fill, 0, 3);
+		fill.stencilCompare = GFX_ALWAYS;
+		fill.stencilRead = 0;
+		fill.stencilWrite = S_INSIDE;
+		batch(G, DRAW_FILL, 0, 0, NULL, scissor, &fill, 0, 3);
+		start = G->vertexCount;
+		box[0] = box[1] = 255;
+		box[2] = box[3] = 0;
+	}
+}
+
+// The translucent polygons' order when the hardware sorts them: from the back (the least Z at their
+// middle) to the front, the earlier first of two at the same depth
+static const float* sortDepths;
+static int byDepth(const void* a, const void* b) {
+	uint32_t i = *(const uint32_t*) a, j = *(const uint32_t*) b;
+	float x = sortDepths[i], y = sortDepths[j];
+	return x < y ? -1 : x > y ? 1 : i < j ? -1 : i > j;
+}
+
+// The scene's draws, in order: vertices into G->vertices and draws into G->batches
+static void draws(struct Gpu* G, struct DC* dc, const struct HollyScene* S, int scale) {
+	const uint32_t* first = S->first;
+	bool stencil = first[HOLLY_SCENE_OPAQUE_MODIFIER] < first[HOLLY_SCENE_TRANSLUCENT];
+	G->vertexCount = G->batchCount = 0;
+	for (uint32_t i = first[HOLLY_SCENE_BACKGROUND]; i < first[HOLLY_SCENE_OPAQUE_MODIFIER]; ++i) {
+		polygon(G, dc, &S->polys[i], 0, stencil, S->preSort, scale);
+	}
+	if (stencil) {
+		volumes(G, S, scale);
+		for (uint32_t i = first[HOLLY_SCENE_BACKGROUND]; i < first[HOLLY_SCENE_OPAQUE_MODIFIER]; ++i) {
+			if (S->polys[i].shadow) {
+				polygon(G, dc, &S->polys[i], 1, stencil, S->preSort, scale);
+			}
+		}
+	}
+	uint32_t n = first[HOLLY_SCENE_TRANSLUCENT_MODIFIER] - first[HOLLY_SCENE_TRANSLUCENT];
+	if (S->preSort || n < 2) {
+		for (uint32_t i = first[HOLLY_SCENE_TRANSLUCENT]; i < first[HOLLY_SCENE_TRANSLUCENT_MODIFIER]; ++i) {
+			polygon(G, dc, &S->polys[i], 0, false, S->preSort, scale);
+		}
+		return;
+	}
+	if (n > G->orderCapacity) {
+		uint32_t* order = realloc(G->order, n * sizeof(*order));
+		float* depths = realloc(G->depths, n * sizeof(*depths));
+		G->order = order ? order : G->order;
+		G->depths = depths ? depths : G->depths;
+		if (!order || !depths) {
+			return;
+		}
+		G->orderCapacity = n;
+	}
+	for (uint32_t i = 0; i < n; ++i) {
+		const struct HollyScenePoly* P = &S->polys[first[HOLLY_SCENE_TRANSLUCENT] + i];
+		float z = 0;
+		for (unsigned c = 0; c < P->corners; ++c) {
+			z += P->z[c];
+		}
+		G->order[i] = i;
+		G->depths[i] = z / P->corners;
+	}
+	sortDepths = G->depths;
+	qsort(G->order, n, sizeof(*G->order), byDepth);
+	for (uint32_t i = 0; i < n; ++i) {
+		polygon(G, dc, &S->polys[first[HOLLY_SCENE_TRANSLUCENT] + G->order[i]], 0, false, false, scale);
+	}
+}
+
+// ---- Renders
+
+// The target for a render of the frame buffer at address, width by height: the one kept for it, or the
+// one shown longest ago
+static struct Frame* frameFor(struct Gpu* G, uint32_t address, int width, int height) {
+	struct Frame* F = NULL;
+	for (unsigned i = 0; i < FRAMES && !F; ++i) {
+		F = G->frames[i].texture && G->frames[i].address == address ? &G->frames[i] : NULL;
+	}
+	for (unsigned i = 0; i < FRAMES && !F; ++i) {
+		F = !G->frames[i].texture ? &G->frames[i] : NULL;
+	}
+	if (!F) {
+		F = &G->frames[0];
+		for (unsigned i = 1; i < FRAMES; ++i) {
+			F = G->frames[i].used < F->used ? &G->frames[i] : F;
+		}
+	}
+	if (F->texture && (F->textureWidth != width || F->textureHeight != height)) {
+		gfxDestroyTexture(G->device, F->texture);
+		F->texture = NULL;
+	}
+	if (!F->texture) {
+		F->texture = makeTexture(G, width, height, GFX_FORMAT_RGBA8, GFX_TEXTURE_TARGET | GFX_TEXTURE_SAMPLED);
+		F->textureWidth = width;
+		F->textureHeight = height;
+	}
+	F->address = address;
+	F->used = ++G->frameClock;
+	return F->texture ? F : NULL;
+}
+
+// The render's registers for pvr.frag
+static void registers(struct DC* dc, struct Registers* R) {
+	for (unsigned i = 0; i < 128; ++i) {
+		R->fog[i] = PVR(dc, PVR_FOG_TABLE + 4 * i) & 0xFFFF;
+	}
+	R->colours[0] = PVR(dc, PVR_FOG_COL_RAM);
+	R->colours[1] = PVR(dc, PVR_FOG_COL_VERT);
+	R->colours[2] = PVR(dc, PVR_FOG_CLAMP_MIN);
+	R->colours[3] = PVR(dc, PVR_FOG_CLAMP_MAX);
+	R->misc[0] = PVR(dc, PVR_FOG_DENSITY);
+	R->misc[1] = PVR(dc, PVR_FPU_SHAD_SCALE);
+	R->misc[2] = PVR(dc, PVR_PT_ALPHA_REF);
+	R->misc[3] = PVR(dc, PVR_HALF_OFFSET);
+}
+
+static float depthOf(float z) {
+	if (!(z > 0)) {
+		return 0;
+	}
+	// pvr.glsl's: log2(z), from the float's exponent and its mantissa's own log2 (near enough: the clear
+	// only has to sit at the background's depth, which the background's draw writes exactly)
+	int e;
+	float m = frexpf(z, &e);
+	float v = ((float) (e - 1) + log2f(2 * m) + 64) / 128;
+	return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+bool gpuRender(void* user, struct DC* dc) {
+	struct Gpu* G = user;
+	GfxDevice* D = G->device;
+	const struct HollyScene* S = &dc->scene;
+	G->render = dc->core.renders;
+	uint32_t sof1 = PVR(dc, PVR_FB_W_SOF1), scaler = PVR(dc, PVR_SCALER_CTL);
+	bool toTexture = sof1 & 0x01000000;
+	int scale = toTexture ? 1 : G->scale, width = (int) S->width * scale, height = (int) S->height * scale;
+	if (width <= 0 || height <= 0 || width > gfxCaps(D)->maxTextureSize || height > gfxCaps(D)->maxTextureSize) {
+		return false;
+	}
+	// what the draws read, made and sent before the pass: the textures (as the draws find them), the
+	// palette, the vertices and the registers
+	draws(G, dc, S, scale);
+	uint32_t palette[1024];
+	dcPalette(dc, palette);
+	if (!G->paletteSent || memcmp(palette, G->paletteWords, sizeof(palette))) {
+		memcpy(G->paletteWords, palette, sizeof(palette));
+		gfxUploadTexture(D, G->palette, 0, 0, 1024, 1, palette, 0);
+		G->paletteSent = true;
+	}
+	GfxRef vertices = { 0 }, uniforms = { 0 };
+	if (G->vertexCount) {
+		void* v = gfxStream(D, G->vertexCount * sizeof(struct Vertex), 16, &vertices);
+		if (!v) {
+			return false;
+		}
+		memcpy(v, G->vertices, G->vertexCount * sizeof(struct Vertex));
+	}
+	struct Registers* R = gfxStream(D, sizeof(struct Registers), 256, &uniforms);
+	if (!R) {
+		return false;
+	}
+	registers(dc, R);
+	// the target, and the depth and stencil
+	struct Frame* F = NULL;
+	GfxTexture* target;
+	if (toTexture) {
+		if (!G->copy || G->copyWidth != width || G->copyHeight != height) {
+			if (G->copy) {
+				gfxDestroyTexture(D, G->copy);
+			}
+			G->copy = makeTexture(G, width, height, GFX_FORMAT_RGBA8, GFX_TEXTURE_TARGET | GFX_TEXTURE_SAMPLED);
+			G->copyWidth = width;
+			G->copyHeight = height;
+		}
+		target = G->copy;
+	} else {
+		F = frameFor(G, sof1 & (HOLLY_VRAM_SIZE - 1), width, height);
+		target = F ? F->texture : NULL;
+	}
+	if (!G->depth || G->depthWidth < width || G->depthHeight < height) {
+		if (G->depth) {
+			gfxDestroyTexture(D, G->depth);
+		}
+		G->depthWidth = width > G->depthWidth ? width : G->depthWidth;
+		G->depthHeight = height > G->depthHeight ? height : G->depthHeight;
+		G->depth = makeTexture(G, G->depthWidth, G->depthHeight, GFX_FORMAT_DEPTH_STENCIL, GFX_TEXTURE_TARGET);
+	}
+	if (!target || !G->depth) {
+		return false;
+	}
+	bool background = S->first[HOLLY_SCENE_OPAQUE] > S->first[HOLLY_SCENE_BACKGROUND];
+	gfxBeginPass(D, &(struct GfxPass) {
+		.colors = { { target, GFX_CLEAR, false, { 0, 0, 0, 0 } } },
+		.depth = { G->depth, GFX_CLEAR, true, { background ? depthOf(S->backgroundDepth) : 0, 0, 0, 0 } },
+		.area = { 0, 0, width, height },
+	});
+	gfxViewport(D, 0, 0, (float) width, (float) height);
+	// the ISP samples a pixel at its corner or its centre (HALF_OFFSET bit 0), the TSP at its own (bit 1)
+	uint32_t half = PVR(dc, PVR_HALF_OFFSET);
+	float shift = half & 1 ? 0 : 0.5f, tsp = (float) ((int) ((half >> 1) & 1) - (int) (half & 1)) * 0.5f * (float) scale;
+	struct Constants k = { { 2.0f / (float) S->width, 2.0f / (float) S->height, shift, shift }, 0, S->backgroundDepth, tsp, 0 };
+	for (uint32_t i = 0; i < G->batchCount; ++i) {
+		const struct Batch* B = &G->batches[i];
+		int x0 = B->scissor[0] < width ? B->scissor[0] : width, y0 = B->scissor[1] < height ? B->scissor[1] : height;
+		int x1 = B->scissor[0] + B->scissor[2], y1 = B->scissor[1] + B->scissor[3];
+		x1 = x1 < width ? x1 : width;
+		y1 = y1 < height ? y1 : height;
+		if (x1 <= x0 || y1 <= y0) {
+			continue;
+		}
+		gfxScissor(D, x0, y0, x1 - x0, y1 - y0);
+		if (B->state.stencil) {
+			gfxStencilReference(D, B->reference);
+		}
+		if (B->kind == DRAW_FILL) {
+			gfxUse(D, G->fill, &B->state);
+			gfxDraw(D, 3, 0);
+			continue;
+		}
+		k.pass = B->pass;
+		gfxUse(D, B->kind == DRAW_VOLUMES ? G->volumes : G->polygons, &B->state);
+		gfxConstants(D, &k, sizeof(k));
+		if (B->kind == DRAW_POLYGONS) {
+			gfxBindTexture(D, 0, B->texture, (struct GfxSampler) { 0 });
+			gfxBindTexture(D, 1, G->palette, (struct GfxSampler) { 0 });
+			gfxBindBuffer(D, 2, uniforms, sizeof(struct Registers));
+		}
+		gfxBindVertices(D, vertices);
+		gfxDraw(D, (int) B->count, (int) B->first);
+	}
+	gfxEndPass(D);
+	if (!toTexture) {
+		F->width = S->width;
+		F->height = S->height;
+		F->across = scaler & 0x10000 ? 2 : 1;
+		F->factor = scaler & 0xFFFF ? scaler & 0xFFFF : 0x400;
+		F->render = G->render;
+		return true;
+	}
+	// a texture: read back and written into video RAM as the CPU's renderer writes it
+	size_t bytes = (size_t) width * height * 4;
+	if (!G->readback || G->readbackSize < bytes) {
+		if (G->readback) {
+			gfxDestroyReadback(D, G->readback);
+		}
+		G->readback = gfxCreateReadback(D, bytes);
+		G->readbackSize = G->readback ? bytes : 0;
+	}
+	if (!G->readback) {
+		return false;
+	}
+	gfxReadTexture(D, G->readback, target, 0, 0, width, height);
+	const uint8_t* rgba = gfxReadbackWait(D, G->readback);
+	uint32_t* argb = pixels(G, (size_t) width * height);
+	if (!rgba || !argb) {
+		return false;
+	}
+	for (size_t i = 0; i < (size_t) width * height; ++i) {
+		argb[i] = (uint32_t) rgba[4 * i + 3] << 24 | (uint32_t) rgba[4 * i] << 16 | (uint32_t) rgba[4 * i + 1] << 8 | rgba[4 * i + 2];
+	}
+	dcWriteRender(dc, argb, (unsigned) width, (unsigned) height);
+	return true;
+}
+
+// ---- The picture
+
+bool gpuShow(struct Gpu* G, struct DC* dc, GfxTexture* target) {
+	GfxDevice* D = G->device;
+	unsigned width, height;
+	if (!dcFramebuffer(dc, NULL, &width, &height)) {
+		return false;
+	}
+	int s = G->scale, to[4] = { 0, 0, (int) width * s, (int) height * s };
+	// a render of the frame buffer the output reads, unless the CPU wrote into it since
+	uint32_t first, end, first2, end2;
+	dcFramebufferSpan(dc, 0, &first, &end);
+	dcFramebufferSpan(dc, 1, &first2, &end2);
+	bool interlaced = PVR(dc, PVR_SPG_CONTROL) & 0x10;
+	for (unsigned i = 0; i < FRAMES; ++i) {
+		struct Frame* F = &G->frames[i];
+		if (!F->texture || F->address != first) {
+			continue;
+		}
+		// (the 32-bit path's offsets below 4 MB are the 64-bit path's even words: twice as far)
+		bool written = dcVramWrittenSince(dc, 2 * (first & 0x3FFFFF), 2 * (end & 0x3FFFFF), F->render);
+		written |= interlaced && dcVramWrittenSince(dc, 2 * (first2 & 0x3FFFFF), 2 * (end2 & 0x3FFFFF), F->render);
+		if (written) {
+			break;
+		}
+		// the frame buffer's pixels from the render's: halved across, and a line every factor over 0x400
+		int from[4] = { 0, 0, (int) (width * F->across) * s, (int) ((uint64_t) height * F->factor / 0x400) * s };
+		from[2] = from[2] < F->textureWidth ? from[2] : F->textureWidth;
+		from[3] = from[3] < F->textureHeight ? from[3] : F->textureHeight;
+		F->used = ++G->frameClock;
+		gfxBlitTexture(D, target, to, F->texture, from, GFX_LINEAR);
+		return true;
+	}
+	// the frame buffer as it is in video RAM
+	uint32_t* p = pixels(G, (size_t) width * height);
+	return p && dcFramebuffer(dc, p, &width, &height) && gpuPixels(G, target, p, width, height, width, to);
+}
+
+bool gpuPixels(struct Gpu* G, GfxTexture* target, const uint32_t* from, unsigned width, unsigned height, size_t pitch, const int to[4]) {
+	GfxDevice* D = G->device;
+	if (!width || !height) {
+		return false;
+	}
+	if (!G->picture || G->pictureWidth < (int) width || G->pictureHeight < (int) height) {
+		if (G->picture) {
+			gfxDestroyTexture(D, G->picture);
+		}
+		G->pictureWidth = (int) width > G->pictureWidth ? (int) width : G->pictureWidth;
+		G->pictureHeight = (int) height > G->pictureHeight ? (int) height : G->pictureHeight;
+		G->picture = makeTexture(G, G->pictureWidth, G->pictureHeight, GFX_FORMAT_BGRA8, GFX_TEXTURE_SAMPLED);
+		if (!G->picture) {
+			return false;
+		}
+	}
+	// (opaque: the frontend may mind the alpha)
+	uint32_t* p = malloc((size_t) width * height * sizeof(*p));
+	if (!p) {
+		return false;
+	}
+	for (unsigned y = 0; y < height; ++y) {
+		for (unsigned x = 0; x < width; ++x) {
+			p[(size_t) y * width + x] = from[y * pitch + x] | 0xFF000000;
+		}
+	}
+	gfxUploadTexture(D, G->picture, 0, 0, (int) width, (int) height, p, 0);
+	free(p);
+	gfxBlitTexture(D, target, to, G->picture, (int[4]) { 0, 0, (int) width, (int) height }, GFX_NEAREST);
+	return true;
+}

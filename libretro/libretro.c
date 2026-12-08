@@ -12,15 +12,23 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+
+#ifdef ARQ_DC_GPU
+#include "gfx-gl.h"
+#include "gfx-vulkan.h"
+#include "gpu/gpu.h"
+#endif
 
 // The libretro core. For now it boots the Dreamcast's BIOS from the system folder (dc/dc_boot.bin,
 // and dc/dc_flash.bin if it is there) and runs the machine a frame at a time, with the devices the
 // frontend chose in the ports (controls.c) and the VMUs and vibration packs the options put in their
 // sockets (vmu.c keeps the VMUs' files), with the disc it was given in the drive (src/disc/gdimage.h's
 // kinds; none: the BIOS's own screens). The picture is the framebuffer as it stands in video RAM, which
-// the software renderer draws, with the first VMU's screen on it or beside it if the options say; the
-// sound is silent until the AICA's channels are in.
+// the software renderer draws, or with the Vulkan or OpenGL renderer the GPU's render of it (src/gpu) in
+// the frontend's own picture, at the resolution the options say; the first VMU's screen is on it or
+// beside it if the options say.
 
 #ifndef ARQ_DC_VERSION
 #define ARQ_DC_VERSION "0.1"
@@ -138,7 +146,7 @@ static bool addImage(void) {
 #define CHOICES(...) { __VA_ARGS__, { NULL, NULL } }
 static struct retro_core_option_v2_category categories[] = {
 	{ "system", "System", "How the CPU is emulated." },
-	{ "video", "Video", "The video cable and the VMU's screen." },
+	{ "video", "Video", "The renderer, the video cable and the VMU's screen." },
 	{ "input", "Input", "What is in the controllers' sockets." },
 	{ "media", "Media and Saves", "The VMUs' files." },
 	{ NULL, NULL, NULL },
@@ -158,6 +166,14 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 	{ "arq_dc_cpu", "CPU Emulation", NULL,
 		"The recompiler is much faster; the interpreter is there for checking a problem. Applies on Restart.",
 		NULL, "system", CHOICES({ "Recompiler", NULL }, { "Interpreter", NULL }), "Recompiler" },
+	{ "arq_dc_renderer", "Renderer", NULL,
+		"Software draws on the CPU. Vulkan and OpenGL draw on the GPU, at the Resolution below, and leave the CPU much "
+		"more time. Applies when a game next starts.",
+		NULL, "video", CHOICES({ "Software", NULL }, { "Vulkan", NULL }, { "OpenGL", NULL }), "Software" },
+	{ "arq_dc_resolution", "Resolution", NULL,
+		"How many times the console's resolution the Vulkan and OpenGL renderers draw at. Applies when a game next starts.",
+		NULL, "video",
+		CHOICES({ "1x", NULL }, { "2x", NULL }, { "3x", NULL }, { "4x", NULL }, { "5x", NULL }, { "6x", NULL }, { "7x", NULL }, { "8x", NULL }), "2x" },
 	{ "arq_dc_cable", "Video Cable", NULL,
 		"What the console is connected to the screen with. Every game plays over Composite and RGB; VGA gives a sharper "
 		"picture (480p) in the games that allow it, and the rest refuse it. Applies on Restart.",
@@ -212,12 +228,197 @@ static void readOptions(void) {
 	}
 }
 
-// The VMU screen's size shows only while the screen is on
+// The VMU screen's size shows only while the screen is on, the resolution only with a GPU renderer
 static bool showOptions(void) {
 	struct retro_core_option_display display = { "arq_dc_vmu_screen_size", !optionIs(environ_cb, "arq_dc_vmu_screen", "Off") };
 	environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &display);
+	struct retro_core_option_display resolution = { "arq_dc_resolution", !optionIs(environ_cb, "arq_dc_renderer", "Software") };
+	environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &resolution);
 	return true;
 }
+
+// ---- The GPU renderer: Arqulators' gfx on the frontend's Vulkan device or OpenGL context, the renders
+// drawn there (src/gpu) and the picture drawn straight into the frontend's
+
+// How many times the console's resolution the picture is (1 with the software renderer)
+static int scale = 1;
+#ifdef ARQ_DC_GPU
+static struct retro_hw_render_callback hw;
+static const struct retro_hw_render_interface_vulkan* vulkan;
+static GfxDevice* device;
+static struct Gpu* gpu;
+// Compiled programs (GL program binaries, Vulkan pipelines) are kept in system/arqDC/cache, so a game
+// started again doesn't compile them again.
+static char cacheDir[4096];
+
+static void gfxSaid(void* user, const char* message) {
+	(void) user;
+	if (log_cb) {
+		log_cb(RETRO_LOG_WARN, "arqDC: gfx: %s\n", message);
+	}
+}
+
+static void* glProc(const char* name) {
+	return (void*) hw.get_proc_address(name);
+}
+
+static void gpuStop(void) {
+	if (dc) {
+		dcSetRenderer(dc, NULL, NULL);
+	}
+	gpuDestroy(gpu);
+	gpu = NULL;
+	if (device) {
+		gfxDestroy(device);
+	}
+	device = NULL;
+}
+
+// The renderer on the device the frontend's context gave, or why there's none (the CPU's renders are
+// shown then)
+static void gpuStart(GfxDevice* made, const char* error) {
+	char why[256] = "";
+	device = made;
+	gpu = made ? gpuCreate(made, scale, why, sizeof(why)) : NULL;
+	if (!gpu) {
+		if (log_cb) {
+			log_cb(RETRO_LOG_ERROR, "arqDC: GPU renderer: %s; the software renderer draws\n", made ? why : error);
+		}
+		return;
+	}
+	if (log_cb) {
+		log_cb(RETRO_LOG_INFO, "arqDC: GPU renderer on %s, at %dx\n", gfxCaps(made)->renderer, scale);
+	}
+	if (dc) {
+		dcSetRenderer(dc, gpuRender, gpu);
+	}
+}
+
+static void glReset(void) {
+	char error[256] = "";
+	gpuStop();
+	const struct GfxGlOptions options = { .getProcAddress = glProc, .log = gfxSaid, .cacheDirectory = cacheDir[0] ? cacheDir : NULL };
+	gpuStart(gfxGlCreate(&options, error, sizeof(error)), error);
+}
+
+static void vulkanReset(void) {
+	char error[256] = "the frontend's Vulkan interface is missing or of another version";
+	gpuStop();
+	vulkan = NULL;
+	if (!environ_cb(RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE, (void*) &vulkan) || !vulkan ||
+	    vulkan->interface_type != RETRO_HW_RENDER_INTERFACE_VULKAN || vulkan->interface_version != RETRO_HW_RENDER_INTERFACE_VULKAN_VERSION) {
+		vulkan = NULL;
+		gpuStart(NULL, error);
+		return;
+	}
+	const struct GfxVkOptions options = { .log = gfxSaid, .cacheDirectory = cacheDir[0] ? cacheDir : NULL };
+	gpuStart(gfxVkCreateLibretro(vulkan, &options, error, sizeof(error)), error);
+}
+
+static void contextDestroy(void) {
+	gpuStop();
+	vulkan = NULL;
+}
+
+static void cacheFolder(void) {
+	const char* system = NULL;
+	cacheDir[0] = 0;
+	if (environ_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &system) && system) {
+		snprintf(cacheDir, sizeof(cacheDir), "%s/arqDC", system);
+		mkdir(cacheDir, 0755);
+		snprintf(cacheDir, sizeof(cacheDir), "%s/arqDC/cache", system);
+		mkdir(cacheDir, 0755);
+	}
+}
+
+// A context like the frontend's: GLES 3.0, or a 3.3 core profile (both run gfx's GLSL)
+static bool askContext(void) {
+	cacheFolder();
+	unsigned preferred = RETRO_HW_CONTEXT_NONE;
+	environ_cb(RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER, &preferred);
+	bool core = preferred == RETRO_HW_CONTEXT_OPENGL_CORE || preferred == RETRO_HW_CONTEXT_OPENGL;
+	hw = (struct retro_hw_render_callback) { 0 };
+	hw.context_type = core ? RETRO_HW_CONTEXT_OPENGL_CORE : RETRO_HW_CONTEXT_OPENGLES3;
+	hw.version_major = 3;
+	hw.version_minor = core ? 3 : 0;
+	hw.context_reset = glReset;
+	hw.context_destroy = contextDestroy;
+	hw.bottom_left_origin = true;
+	if (environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER, &hw)) {
+		return true;
+	}
+	hw.context_type = core ? RETRO_HW_CONTEXT_OPENGLES3 : RETRO_HW_CONTEXT_OPENGL_CORE;
+	hw.version_minor = core ? 0 : 3;
+	if (environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER, &hw)) {
+		return true;
+	}
+	hw.context_type = RETRO_HW_CONTEXT_NONE;
+	return false;
+}
+
+// The frontend's Vulkan device. Where the frontend lets the core have a say in making it, gfx asks for
+// what it draws better with.
+static bool askVulkan(void) {
+	cacheFolder();
+	hw = (struct retro_hw_render_callback) { 0 };
+	hw.context_type = RETRO_HW_CONTEXT_VULKAN;
+	hw.version_major = VK_API_VERSION_1_0;
+	hw.context_reset = vulkanReset;
+	hw.context_destroy = contextDestroy;
+	if (!environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER, &hw)) {
+		hw.context_type = RETRO_HW_CONTEXT_NONE;
+		return false;
+	}
+	struct retro_hw_render_context_negotiation_interface support = { RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_VULKAN, 0 };
+	if (environ_cb(RETRO_ENVIRONMENT_GET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_SUPPORT, &support) && support.interface_version >= 2) {
+		static const VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "arqDC", 1, "arqDC", 1, VK_API_VERSION_1_1 };
+		environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE, (void*) gfxVkNegotiation(&app));
+	}
+	return true;
+}
+
+// The frontend's picture for this frame, w by h: with GL its frame buffer, drawn bottom row first as GL
+// shows it; with Vulkan the image set_image hands over (pictureGiven)
+static GfxTexture* pictureTarget(int w, int h) {
+	if (!gpu) {
+		return NULL;
+	}
+	if (hw.context_type == RETRO_HW_CONTEXT_VULKAN) {
+		return gfxVkPicture(device, w, h, GFX_FORMAT_RGBA8);
+	}
+	return gfxGlScreen(device, (unsigned) hw.get_current_framebuffer(), w, h);
+}
+
+static void pictureGiven(GfxTexture* picture) {
+	if (hw.context_type == RETRO_HW_CONTEXT_VULKAN) {
+		gfxVkShow(device, picture);
+	} else {
+		gfxGlPresent(device);
+	}
+}
+
+// The renderer the options ask for, at its resolution, if the frontend gives it a context
+static void askRenderer(void) {
+	scale = 1;
+	hw.context_type = RETRO_HW_CONTEXT_NONE;
+	bool wantVulkan = optionIs(environ_cb, "arq_dc_renderer", "Vulkan"), wantGl = optionIs(environ_cb, "arq_dc_renderer", "OpenGL");
+	if (!wantVulkan && !wantGl) {
+		return;
+	}
+	const char* resolution = optionValue(environ_cb, "arq_dc_resolution");
+	int asked = resolution ? atoi(resolution) : 2;
+	asked = asked < 1 ? 1 : asked > 8 ? 8 : asked;
+	if ((wantVulkan && askVulkan()) || (wantGl && askContext()) || (wantVulkan && askContext())) {
+		scale = asked;
+	} else if (log_cb) {
+		log_cb(RETRO_LOG_WARN, "arqDC: the frontend gives no %s context; the software renderer draws\n", wantVulkan ? "Vulkan" : "OpenGL");
+	}
+}
+#else
+static void askRenderer(void) {
+	scale = 1;
+}
+#endif
 
 // ---- The flash: the console's settings, kept in <saves>/arqDC/dc_flash.bin once the console changes
 // them (the system folder's dc/dc_flash.bin is only read), saved as the VMUs are
@@ -328,8 +529,8 @@ void retro_get_system_av_info(struct retro_system_av_info* info) {
 	memset(info, 0, sizeof(*info));
 	info->geometry.base_width = WIDTH;
 	info->geometry.base_height = HEIGHT;
-	info->geometry.max_width = MAX_FRAME_WIDTH;
-	info->geometry.max_height = MAX_HEIGHT;
+	info->geometry.max_width = MAX_FRAME_WIDTH * scale;
+	info->geometry.max_height = MAX_HEIGHT * scale;
 	info->geometry.aspect_ratio = 4.0f / 3.0f;
 	info->timing.fps = FPS;
 	info->timing.sample_rate = SAMPLE_RATE;
@@ -367,6 +568,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 		return false;
 	}
 	free(bios);
+	askRenderer();
 	uint8_t* flash = arqSystemFile(environ_cb, "dc/dc_flash.bin", &size);
 	if (flash && !dcLoadFlash(dc, flash, size) && log_cb) {
 		log_cb(RETRO_LOG_WARN, "arqDC: dc/dc_flash.bin isn't 128 KB; left out\n");
@@ -427,6 +629,7 @@ void retro_unload_game(void) {
 	if (dc) {
 		vmuSave(dc, true);
 		saveFlash(true);
+		dcSetRenderer(dc, NULL, NULL);
 	}
 	controlsStop();
 	dcDestroy(dc);
@@ -450,7 +653,14 @@ void retro_run(void) {
 		saveFlash(false);
 	}
 	unsigned width = WIDTH, height = HEIGHT;
-	if (!dc || !dcFramebuffer(dc, frame, &width, &height) || width > MAX_WIDTH || height > MAX_HEIGHT) {
+#ifdef ARQ_DC_GPU
+	bool onGpu = gpu != NULL;
+#else
+	bool onGpu = false;
+#endif
+	// (on the GPU, the picture is drawn there: here only its size)
+	bool on = dc && dcFramebuffer(dc, onGpu ? NULL : frame, &width, &height) && width <= MAX_WIDTH && height <= MAX_HEIGHT;
+	if (!on) {
 		// the output off, or a size the frontend wasn't told of: black
 		width = WIDTH;
 		height = HEIGHT;
@@ -461,7 +671,7 @@ void retro_run(void) {
 	const uint8_t* lcd = shownVmu();
 	unsigned place = lcd ? vmuPlace : VMU_SCREEN_OFF;
 	unsigned frameWidth = vmuFrameWidth(place, vmuSize, width, height);
-	if (frameWidth != width) {
+	if (frameWidth != width && !onGpu) {
 		for (unsigned y = height; y-- > 0;) {
 			memmove(&frame[(size_t) y * frameWidth], &frame[(size_t) y * width], width * sizeof(frame[0]));
 		}
@@ -471,10 +681,29 @@ void retro_run(void) {
 	float wanted = (float) (4.0 / 3.0 * frameWidth / width);
 	if (wanted != aspect) {
 		aspect = wanted;
-		struct retro_game_geometry geometry = { frameWidth, height, MAX_FRAME_WIDTH, MAX_HEIGHT, aspect };
+		struct retro_game_geometry geometry = { frameWidth * scale, height * scale, MAX_FRAME_WIDTH * scale, MAX_HEIGHT * scale, aspect };
 		environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &geometry);
 	}
-	video_cb(frame, frameWidth, height, frameWidth * sizeof(frame[0]));
+#ifdef ARQ_DC_GPU
+	GfxTexture* target = onGpu ? pictureTarget((int) frameWidth * scale, (int) height * scale) : NULL;
+	if (target) {
+		if (!on || !gpuShow(gpu, dc, target)) {
+			gfxClearTexture(device, target, (const float[4]) { 0, 0, 0, 1 });
+		}
+		unsigned area[4];
+		if (lcd && vmuArea(frameWidth, width, height, place, vmuSize, area)) {
+			int to[4] = { (int) area[0] * scale, (int) area[1] * scale, (int) area[2] * scale, (int) area[3] * scale };
+			gpuPixels(gpu, target, frame + (size_t) area[1] * frameWidth + area[0], area[2], area[3], frameWidth, to);
+		}
+		pictureGiven(target);
+		video_cb(RETRO_HW_FRAME_BUFFER_VALID, frameWidth * scale, height * scale, 0);
+	} else if (onGpu) {
+		video_cb(NULL, frameWidth * scale, height * scale, 0);  // (the last picture again)
+	} else
+#endif
+	{
+		video_cb(frame, frameWidth, height, frameWidth * sizeof(frame[0]));
+	}
 	size_t samples = dcTakeAudio(dc, sound, AICA_OUT_MAX);
 	if (samples) {
 		audio_batch_cb(sound, samples);

@@ -5,6 +5,7 @@
 // dcrun --bios folder [--disc image] [--frames n] [--trace n] [--shot file.ppm] [--packets]
 //       [--press button@frame ...] [--clock now|seconds] [--device port=kind ...] [--socket A1=kind ...]
 //       [--vmu A1=file ...] [--lcd] [--flash file] [--wav file.wav] [--aica-writes n] [--jit] [--hashes n]
+//       [--gpu vulkan|gl] [--scale n]
 // Runs the Dreamcast headless from its boot ROM (dc_boot.bin, and dc_flash.bin if it is there, in the
 // folder given), with a disc in the drive if one is given (src/disc/gdimage.h's kinds), and says where
 // the CPU got to: its registers, and the addresses it read or wrote that no part of the machine
@@ -26,6 +27,9 @@
 // the VMU sits upside down in a controller).
 // --jit runs the SH-4 recompiler (src/jit) where it can; --hashes shows, every n frames, the clocks, the
 // PC and a hash of main RAM and video RAM, to set a run with the recompiler beside one without.
+// --gpu draws the renders on the GPU (src/gpu) with Vulkan or GL (a GLES 3.0 context of EGL's own, with
+// no window), at --scale times the console's resolution; --shot then gives the GPU's picture, that many
+// times as big.
 
 #include <math.h>
 #include <stdio.h>
@@ -35,6 +39,16 @@
 
 #include "dc.h"
 #include "disc/gdimage.h"
+#ifdef ARQ_DC_GPU
+#include "gfx-egl.h"
+#include "gfx-vulkan.h"
+#include "gpu/gpu.h"
+
+static void gfxSaid(void* user, const char* message) {
+	(void) user;
+	fprintf(stderr, "dcrun: gfx: %s\n", message);
+}
+#endif
 
 // FNV-1a, for --hashes
 static uint64_t hash(const uint8_t* data, size_t size) {
@@ -268,6 +282,8 @@ int main(int argc, char** argv) {
 	bool lcd = false;
 	bool jit = false;
 	long hashes = 0;
+	const char* gpuName = NULL;
+	int scale = 1;
 	// --device, --socket and --vmu, done once the machine is made
 	const char* later[64][2];
 	unsigned laterCount = 0;
@@ -291,6 +307,10 @@ int main(int argc, char** argv) {
 			lcd = true;
 		} else if (!strcmp(argv[i], "--jit")) {
 			jit = true;
+		} else if (!strcmp(argv[i], "--gpu") && i + 1 < argc) {
+			gpuName = argv[++i];
+		} else if (!strcmp(argv[i], "--scale") && i + 1 < argc) {
+			scale = (int) strtol(argv[++i], NULL, 0);
 		} else if (!strcmp(argv[i], "--hashes") && i + 1 < argc) {
 			hashes = strtol(argv[++i], NULL, 0);
 		} else if (!strcmp(argv[i], "--flash") && i + 1 < argc) {
@@ -316,7 +336,8 @@ int main(int argc, char** argv) {
 	}
 	if (!bios) {
 		fprintf(stderr, "usage: dcrun --bios folder [--disc image] [--frames n] [--trace n] [--shot file.ppm] [--packets] [--press button@frame ...] [--clock now|seconds]\n"
-			"             [--device A=controller|arcade|twin|racing|pedals|fishing|gun|mouse|keyboard|none ...] [--socket A1=vmu|pack|empty ...] [--vmu A1=file ...] [--lcd] [--flash file] [--wav file.wav] [--aica-writes n] [--jit] [--hashes n]\n");
+			"             [--device A=controller|arcade|twin|racing|pedals|fishing|gun|mouse|keyboard|none ...] [--socket A1=vmu|pack|empty ...] [--vmu A1=file ...] [--lcd] [--flash file] [--wav file.wav] [--aica-writes n] [--jit] [--hashes n]\n"
+			"             [--gpu vulkan|gl] [--scale n]\n");
 		return 2;
 	}
 	struct DC* dc = dcCreate();
@@ -369,6 +390,35 @@ int main(int argc, char** argv) {
 	if (clock) {
 		dcSetClock(dc, strcmp(clock, "now") ? (uint32_t) strtoul(clock, NULL, 0) : dcLocalTime(time(NULL)));
 	}
+#ifdef ARQ_DC_GPU
+	GfxDevice* device = NULL;
+	struct GfxEgl* egl = NULL;
+	struct Gpu* gpu = NULL;
+	if (gpuName) {
+		char error[512] = "";
+		if (!strcmp(gpuName, "vulkan")) {
+			device = gfxVkCreate(&(struct GfxVkOptions) { .application = "dcrun", .log = gfxSaid }, error, sizeof(error));
+		} else if (!strcmp(gpuName, "gl")) {
+			egl = gfxEglCreate(false, error, sizeof(error));
+			device = egl ? gfxEglDevice(egl, &(struct GfxGlOptions) { .log = gfxSaid }, error, sizeof(error)) : NULL;
+		} else {
+			snprintf(error, sizeof(error), "--gpu takes vulkan or gl");
+		}
+		gpu = device ? gpuCreate(device, scale, error, sizeof(error)) : NULL;
+		if (!gpu) {
+			fprintf(stderr, "dcrun: no GPU renderer: %s\n", error);
+			return 1;
+		}
+		printf("GPU: %s\n", gfxCaps(device)->renderer);
+		dcSetRenderer(dc, gpuRender, gpu);
+	}
+#else
+	if (gpuName) {
+		fprintf(stderr, "dcrun: built without the GPU renderer (ARQ_DC_GPU)\n");
+		return 1;
+	}
+	(void) scale;
+#endif
 	dc->packetTrace = packets ? showPacket : NULL;
 	if (aicaShowLeft) {
 		aicaTraced = true;
@@ -399,6 +449,11 @@ int main(int argc, char** argv) {
 			dcSetButtons(dc, 0, buttonsAt(f));
 		}
 		dcRunFrame(dc);
+#ifdef ARQ_DC_GPU
+		if (gpu) {
+			gfxFlush(device);
+		}
+#endif
 		size_t n = dcTakeAudio(dc, sound, AICA_OUT_MAX);
 		for (size_t i = 0; i < 2 * n; ++i) {
 			unsigned a = (unsigned) abs(sound[i]);
@@ -565,6 +620,49 @@ int main(int argc, char** argv) {
 		const struct DCUnmapped* u = &sorted[i];
 		printf("  %-5s %u bytes at %08X  x%u\n", u->write ? "write" : "read", (unsigned) u->size, (unsigned) u->address, (unsigned) u->count);
 	}
+#ifdef ARQ_DC_GPU
+	if (shot && gpu) {
+		// the GPU's picture, read back
+		unsigned w, h;
+		GfxTexture* picture = NULL;
+		GfxReadback* readback = NULL;
+		const uint8_t* rgba = NULL;
+		if (dcFramebuffer(dc, NULL, &w, &h)) {
+			w *= (unsigned) scale;
+			h *= (unsigned) scale;
+			picture = gfxCreateTexture(device, &(struct GfxTextureInfo) { (int) w, (int) h, GFX_FORMAT_RGBA8, GFX_TEXTURE_TARGET, 1 });
+			readback = gfxCreateReadback(device, (size_t) w * h * 4);
+		}
+		if (picture && readback && gpuShow(gpu, dc, picture)) {
+			gfxReadTexture(device, readback, picture, 0, 0, (int) w, (int) h);
+			rgba = gfxReadbackWait(device, readback);
+		}
+		FILE* f = rgba ? fopen(shot, "wb") : NULL;
+		if (f) {
+			fprintf(f, "P6\n%u %u\n255\n", w, h);
+			for (size_t i = 0; i < (size_t) w * h; ++i) {
+				fwrite(rgba + 4 * i, 1, 3, f);
+			}
+			fclose(f);
+			printf("picture: %ux%u in %s (GPU)\n", w, h, shot);
+		} else {
+			printf("no picture from the GPU (%s)\n", rgba ? "can't write the file" : "the video output is off");
+		}
+		if (picture) {
+			gfxDestroyTexture(device, picture);
+		}
+		if (readback) {
+			gfxDestroyReadback(device, readback);
+		}
+		shot = NULL;
+	}
+	if (gpu) {
+		dcSetRenderer(dc, NULL, NULL);
+		gpuDestroy(gpu);
+		gfxDestroy(device);
+		gfxEglDestroy(egl);
+	}
+#endif
 	if (shot) {
 		static uint32_t pixels[DC_SHOT_MAX];
 		unsigned w, h;

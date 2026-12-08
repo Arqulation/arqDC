@@ -80,12 +80,19 @@ beside it that holds the other CRCs.
 - **Software renderer** (`src/holly/core.inc`): the CORE as Sega's System Architecture manual describes
   it, tile by tile on the CPU, every pixel the same on every host. It is the reference the GPU renderer
   is checked against, and what the core shows until that is in.
-- **Renderer**: written on Arqulators' `gfx/`, so one renderer runs on Vulkan and on GLES 3.0. It
-  is made for small GPUs: translucent polygons sorted per triangle
-  on the CPU, modifier volumes through the stencil buffer, textures decoded once into a cache and
-  dropped when their VRAM is written. Per-pixel sorting, the way the chip does it, is an option for desktop
-  GPUs later. For tilers (both handhelds' GPUs): few passes, nothing read back that isn't needed, and
-  render targets invalidated rather than loaded. Internal resolution and widescreen come after.
+- **Renderer** (`src/gpu/`): written on Arqulators' `gfx/`, so one renderer runs on Vulkan and on GLES
+  3.0, at 1 to 8 times the console's resolution. The machine hands it each render as a scene: every
+  tile's polygons once, set up by the software renderer's own code. Its shaders shade a pixel as
+  `core.inc` does, with the same 8-bit arithmetic (texture modes, offset colour, fog table, colour clamp,
+  bump maps, mipmaps with tri-linear's two passes). The depth buffer holds Z by its logarithm, so a 24-bit
+  one is as fine far off as near. It is made for small GPUs: translucent polygons sorted per polygon
+  on the CPU, the opaque modifier volumes through the stencil buffer (insides counted, then area 1 drawn
+  again with the second parameters or the shadow's intensity), textures made from VRAM as it stores them
+  and made again when that VRAM is written (4 KB pages, counted by render). A render into the frame
+  buffer stays on the GPU and is shown when the output reads that frame buffer; a render to a texture is
+  drawn at 1x and read back into VRAM. Still to do: the translucent modifier volumes, per-pixel sorting
+  (an option for desktop GPUs), the secondary accumulation buffer, region arrays that draw a tile in
+  several passes, and the shown frame buffer copied back for games that read it.
 - **Threads**: in RetroArch the GPU is ours only inside `retro_run`, so the emulation runs on a worker
   thread and `retro_run` draws the lists it hands over; the CPU waits for the renderer only when it
   reads what was drawn. The emulation stays single threaded and deterministic.
