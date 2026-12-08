@@ -1214,6 +1214,137 @@ static void fpuWriteBack(struct Compiler* c, const struct Inst* in, int size) {
 
 // An FPU move, compiled (I_FPU). Its clocks are counted on the compiled path; the other path is
 // emitExecute()'s, where sh4Execute() counts them.
+// A logical operation with a constant: w7 holds it when it can't be encoded.
+static void logicConst(struct Emitter* e, uint32_t immOp, uint32_t regOp, int rd, int rn, uint32_t value) {
+	if (!aLogicImm(e, immOp, rd, rn, value)) {
+		aMovImm(e, 7, value);
+		aDp(e, regOp, rd, rn, 7, S_LSL, 0);
+	}
+}
+
+// Compares wn with a constant, with w7 when it doesn't fit 12 bits.
+static void compareConst(struct Emitter* e, int rn, uint32_t value) {
+	if (value < 0x1000) {
+		aDpImm(e, A_SUBS_IMM, ZR, rn, value);
+	} else {
+		aMovImm(e, 7, value);
+		aDp(e, A_SUBS, ZR, rn, 7, S_LSL, 0);
+	}
+}
+
+// The FPU arithmetic compiled code does itself, as the x64 backend's fpuNative() says.
+static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail, int* failCount) {
+	struct Emitter* e = &c->e;
+	int n = in->n, m = in->m;
+	uint32_t fpscr = c->dc->cpu.regs.fpscr, mask;
+	switch (in->id) {
+	case SH4_OP_FNEG:
+	case SH4_OP_FABS:
+		loadField(e, 0, FR(n), 4);
+		if (in->id == SH4_OP_FNEG) {
+			logicConst(e, A_EOR_IMM, A_EOR, 0, 0, 0x80000000);
+		} else {
+			logicConst(e, A_AND_IMM, A_AND, 0, 0, 0x7FFFFFFF);
+		}
+		storeField(e, 0, FR(n), 4);
+		return true;
+	case SH4_OP_FCMPEQ:
+	case SH4_OP_FCMPGT:
+		mask = SH4_FPSCR_PR;
+		break;
+	case SH4_OP_FADD:
+	case SH4_OP_FSUB:
+	case SH4_OP_FMUL:
+		mask = SH4_FPSCR_PR | SH4_FPSCR_RM | 0x1Fu << SH4_FPSCR_ENABLE_SHIFT;
+		if ((fpscr & SH4_FPSCR_RM) > 1) {
+			return false;
+		}
+		break;
+	default:
+		return false;
+	}
+	if (fpscr & mask & ~(uint32_t) SH4_FPSCR_RM) {
+		return false;
+	}
+	loadField(e, 0, OFF(cpu.regs.fpscr), 4);
+	logicConst(e, A_AND_IMM, A_AND, 0, 0, mask);
+	compareConst(e, 0, fpscr & mask);
+	fail[(*failCount)++] = aBcond(e, C_NE, NULL);
+	if (in->id == SH4_OP_FCMPEQ || in->id == SH4_OP_FCMPGT) {
+		for (int i = 0; i < 2; ++i) {
+			int key = 2 + i;
+			loadField(e, 0, FR(i ? m : n), 4);
+			logicConst(e, A_AND_IMM, A_AND, key, 0, 0x7FFFFFFF);
+			compareConst(e, key, 0x7F800000);
+			fail[(*failCount)++] = aBcond(e, C_HI, NULL);  // a NaN
+			aDpImm(e, A_SUB_IMM, 1, key, 1);
+			compareConst(e, 1, 0x7FFFFF);
+			fail[(*failCount)++] = aBcond(e, C_LO, NULL);  // denormalized
+			aAsrImm(e, 0, 0, 31);
+			aDp(e, A_EOR, key, key, 0, S_LSL, 0);
+			aDp(e, A_SUB, key, key, 0, S_LSL, 0);
+		}
+		loadField(e, 0, OFF(cpu.regs.fpscr), 4);
+		logicConst(e, A_AND_IMM, A_AND, 0, 0, ~(0x3Fu << SH4_FPSCR_CAUSE_SHIFT));
+		storeField(e, 0, OFF(cpu.regs.fpscr), 4);
+		aDp(e, A_SUBS, ZR, 2, 3, S_LSL, 0);
+		aCset(e, R_T, in->id == SH4_OP_FCMPEQ ? C_EQ : C_GT);
+		return true;
+	}
+	loadField(e, 0, FR(n), 4);
+	loadField(e, 1, FR(m), 4);
+	if (in->id == SH4_OP_FSUB) {
+		logicConst(e, A_EOR_IMM, A_EOR, 1, 1, 0x80000000);
+	}
+	aFmovSW(e, 0, 0);
+	aFmovSW(e, 1, 1);
+	aUbfx(e, 2, 0, 23, 8);
+	aUbfx(e, 3, 1, 23, 8);
+	for (int i = 0; i < 2; ++i) {
+		aDpImm(e, A_SUB_IMM, 4, 2 + i, 1);
+		aDpImm(e, A_SUBS_IMM, ZR, 4, 253);
+		fail[(*failCount)++] = aBcond(e, C_HI, NULL);  // not a normal number
+	}
+	if (in->id != SH4_OP_FMUL) {
+		aDp(e, A_SUB, 4, 2, 3, S_LSL, 0);
+		aDpImm(e, A_ADD_IMM, 4, 4, 29);
+		aDpImm(e, A_SUBS_IMM, ZR, 4, 58);
+		fail[(*failCount)++] = aBcond(e, C_HI, NULL);
+	}
+	aFcvtDS(e, 0, 0);
+	aFcvtDS(e, 1, 1);
+	aFpD(e, in->id == SH4_OP_FMUL ? A_FMUL_D : A_FADD_D, 0, 0, 1);  // FSUB's FRm was negated above
+	// the exact result in d0; rounded to the nearest single in w0, which must be a normal number
+	aFcvtSD(e, 1, 0);
+	aFmovWS(e, 0, 1);
+	aUbfx(e, 2, 0, 23, 8);
+	aDpImm(e, A_SUB_IMM, 2, 2, 1);
+	aDpImm(e, A_SUBS_IMM, ZR, 2, 253);
+	fail[(*failCount)++] = aBcond(e, C_HI, NULL);
+	// inexact if it differs from the exact result; rounded away from zero if its magnitude is larger
+	aFcvtDS(e, 1, 1);
+	aFmovXD(e, 2, 1);
+	aFmovXD(e, 3, 0);
+	aLslImmX(e, 2, 2, 1);
+	aLslImmX(e, 3, 3, 1);
+	aDp(e, A_SUBS | W64, ZR, 2, 3, S_LSL, 0);
+	aCset(e, 2, C_HI);
+	aCset(e, 3, C_NE);
+	if (fpscr & SH4_FPSCR_RM) {
+		aDp(e, A_SUB, 0, 0, 2, S_LSL, 0);
+		aUbfx(e, 4, 0, 23, 8);
+		fail[(*failCount)++] = aCbz(e, 4, NULL);
+	}
+	storeField(e, 0, FR(n), 4);
+	aDp(e, A_ORR, 4, ZR, 3, S_LSL, SH4_FPSCR_CAUSE_SHIFT);
+	aDp(e, A_ORR, 4, 4, 3, S_LSL, SH4_FPSCR_FLAG_SHIFT);
+	loadField(e, 0, OFF(cpu.regs.fpscr), 4);
+	logicConst(e, A_AND_IMM, A_AND, 0, 0, ~(0x3Fu << SH4_FPSCR_CAUSE_SHIFT));
+	aDp(e, A_ORR, 0, 0, 4, S_LSL, 0);
+	storeField(e, 0, OFF(cpu.regs.fpscr), 4);
+	return true;
+}
+
 static void emitFpu(struct Compiler* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
 	uint8_t* slow[3];
@@ -1231,7 +1362,7 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 	}
 	aAddImm(e, R_CYC, R_CYC, in->clocks, 17);
 	int n = in->n, m = in->m;
-	uint8_t* done[2];
+	uint8_t* done[4];
 	int doneCount = 0;
 	switch (in->id) {
 	case SH4_OP_PREF:
@@ -1300,7 +1431,18 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 		}
 		break;
 	}
-	default: {  // the arithmetic, by its own helper
+	default: {  // the arithmetic, compiled or by its own helper
+		uint8_t* fail[12];
+		int failCount = 0;
+		if (fpuNative(c, in, fail, &failCount)) {
+			if (!failCount) {
+				break;
+			}
+			done[doneCount++] = aB(e, NULL);
+			for (int i = 0; i < failCount; ++i) {
+				patchHere(e, fail[i]);
+			}
+		}
 		spill(c);
 		aMovImm(e, 1, in->opcode);
 		aMovImm(e, 2, in->address);

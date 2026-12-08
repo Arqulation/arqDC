@@ -1179,6 +1179,130 @@ static void fpuWriteBack(struct Compiler* c, const struct Inst* in, int size) {
 
 // An FPU move, compiled (I_FPU). Its clocks are counted on the compiled path; the other path is
 // emitExecute()'s, where sh4Execute() counts them.
+// The FPU arithmetic compiled code does itself: FNEG and FABS always; FADD, FSUB and FMUL in single
+// precision of two normal numbers to a normal number (an add's exponents at most 29 apart, so that
+// the sum is exact as a double), and FCMP/EQ and FCMP/GT of two numbers that are neither NaNs nor
+// denormalized, the FPSCR it was compiled with (rounding, precision, enables) still being FPSCR's.
+// Anything else jumps to fail, for the instruction's helper. Returns false if it emitted nothing.
+static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail, int* failCount) {
+	struct Emitter* e = &c->e;
+	int n = in->n, m = in->m;
+	uint32_t fpscr = c->dc->cpu.regs.fpscr, mask;
+	switch (in->id) {
+	case SH4_OP_FNEG:
+		xAluI(e, X_XOR, 4, M(R15, FR(n)), (int32_t) 0x80000000);
+		return true;
+	case SH4_OP_FABS:
+		xAluI(e, X_AND, 4, M(R15, FR(n)), 0x7FFFFFFF);
+		return true;
+	case SH4_OP_FCMPEQ:
+	case SH4_OP_FCMPGT:
+		mask = SH4_FPSCR_PR;
+		break;
+	case SH4_OP_FADD:
+	case SH4_OP_FSUB:
+	case SH4_OP_FMUL:
+		mask = SH4_FPSCR_PR | SH4_FPSCR_RM | 0x1Fu << SH4_FPSCR_ENABLE_SHIFT;
+		if ((fpscr & SH4_FPSCR_RM) > 1) {
+			return false;
+		}
+		break;
+	default:
+		return false;
+	}
+	if (fpscr & mask & ~(uint32_t) SH4_FPSCR_RM) {
+		return false;  // double precision or an exception enabled
+	}
+	xLoad(e, 4, RAX, M(R15, OFF(cpu.regs.fpscr)));
+	xAluI(e, X_AND, 4, R(RAX), (int32_t) mask);
+	xAluI(e, X_CMP, 4, R(RAX), (int32_t) (fpscr & mask));
+	fail[(*failCount)++] = xJcc(e, CC_NE, NULL);
+	if (in->id == SH4_OP_FCMPEQ || in->id == SH4_OP_FCMPGT) {
+		// each as an integer that orders as the number does: its magnitude, negated if negative
+		for (int i = 0; i < 2; ++i) {
+			int key = i ? RCX : RDX;
+			xLoad(e, 4, RAX, M(R15, FR(i ? m : n)));
+			xMovRR(e, 4, key, RAX);
+			xAluI(e, X_AND, 4, R(key), 0x7FFFFFFF);
+			xAluI(e, X_CMP, 4, R(key), 0x7F800000);
+			fail[(*failCount)++] = xJcc(e, CC_A, NULL);  // a NaN
+			xLea(e, 4, RAX, M(key, -1));
+			xAluI(e, X_CMP, 4, R(RAX), 0x7FFFFF);
+			fail[(*failCount)++] = xJcc(e, CC_B, NULL);  // denormalized
+			xLoad(e, 4, RAX, M(R15, FR(i ? m : n)));
+			xShiftI(e, X_SAR, 4, R(RAX), 31);
+			xAluRR(e, X_XOR, 4, R(key), RAX);
+			xAluRR(e, X_SUB, 4, R(key), RAX);
+		}
+		xAluI(e, X_AND, 4, M(R15, OFF(cpu.regs.fpscr)), ~(0x3F << SH4_FPSCR_CAUSE_SHIFT));
+		xAluRR(e, X_CMP, 4, R(RDX), RCX);
+		xSetcc(e, in->id == SH4_OP_FCMPEQ ? CC_E : CC_G, R(RBP));
+		return true;
+	}
+	xLoad(e, 4, RAX, M(R15, FR(n)));
+	xLoad(e, 4, RCX, M(R15, FR(m)));
+	if (in->id == SH4_OP_FSUB) {
+		xAluI(e, X_XOR, 4, R(RCX), (int32_t) 0x80000000);
+	}
+	xMovToXmm(e, 4, 0, RAX);
+	xMovToXmm(e, 4, 1, RCX);
+	xShiftI(e, X_SHR, 4, R(RAX), 23);
+	xAluI(e, X_AND, 4, R(RAX), 0xFF);
+	xShiftI(e, X_SHR, 4, R(RCX), 23);
+	xAluI(e, X_AND, 4, R(RCX), 0xFF);
+	for (int i = 0; i < 2; ++i) {
+		xLea(e, 4, RDX, M(i ? RCX : RAX, -1));
+		xAluI(e, X_CMP, 4, R(RDX), 253);
+		fail[(*failCount)++] = xJcc(e, CC_A, NULL);  // not a normal number
+	}
+	if (in->id != SH4_OP_FMUL) {
+		xAluRR(e, X_SUB, 4, R(RAX), RCX);
+		xAluI(e, X_ADD, 4, R(RAX), 29);
+		xAluI(e, X_CMP, 4, R(RAX), 58);
+		fail[(*failCount)++] = xJcc(e, CC_A, NULL);
+	}
+	xCvtss2sd(e, 0, 0);
+	xCvtss2sd(e, 1, 1);
+	xSseD(e, in->id == SH4_OP_FMUL ? X_MULSD : X_ADDSD, 0, 1);  // FSUB's FRm was negated above
+	// the exact result in xmm0; rounded to the nearest single in eax, which must be a normal number
+	xCvtsd2ss(e, 1, 0);
+	xMovFromXmm(e, 4, RAX, 1);
+	xMovRR(e, 4, RDX, RAX);
+	xShiftI(e, X_SHR, 4, R(RDX), 23);
+	xAluI(e, X_AND, 4, R(RDX), 0xFF);
+	xAluI(e, X_SUB, 4, R(RDX), 1);
+	xAluI(e, X_CMP, 4, R(RDX), 253);
+	fail[(*failCount)++] = xJcc(e, CC_A, NULL);
+	// inexact if it differs from the exact result; rounded away from zero if its magnitude is larger
+	xCvtss2sd(e, 1, 1);
+	xMovFromXmm(e, 8, RCX, 1);
+	xMovFromXmm(e, 8, RDX, 0);
+	xShiftI(e, X_SHL, 8, R(RCX), 1);
+	xShiftI(e, X_SHL, 8, R(RDX), 1);
+	xAluRR(e, X_CMP, 8, R(RCX), RDX);
+	xSetcc(e, CC_A, R(RCX));
+	xSetcc(e, CC_NE, R(RDX));
+	xMovzx(e, RCX, 1, R(RCX));
+	xMovzx(e, RDX, 1, R(RDX));
+	if (fpscr & SH4_FPSCR_RM) {
+		// toward zero: one less in magnitude, which may leave the normal numbers
+		xAluRR(e, X_SUB, 4, R(RAX), RCX);
+		xTestI(e, 4, R(RAX), 0x7F800000);
+		fail[(*failCount)++] = xJcc(e, CC_E, NULL);
+	}
+	xStore(e, 4, M(R15, FR(n)), RAX);
+	// FPSCR: the cause cleared, then inexact's cause and flag if it was
+	xLea(e, 4, RAX, MI(RDX, RDX, 1, 0));
+	xShiftI(e, X_SHL, 4, R(RDX), SH4_FPSCR_CAUSE_SHIFT);
+	xShiftI(e, X_SHL, 4, R(RAX), SH4_FPSCR_FLAG_SHIFT - 1);
+	xAluRR(e, X_OR, 4, R(RAX), RDX);
+	xLoad(e, 4, RCX, M(R15, OFF(cpu.regs.fpscr)));
+	xAluI(e, X_AND, 4, R(RCX), ~(0x3F << SH4_FPSCR_CAUSE_SHIFT));
+	xAluRR(e, X_OR, 4, R(RCX), RAX);
+	xStore(e, 4, M(R15, OFF(cpu.regs.fpscr)), RCX);
+	return true;
+}
+
 static void emitFpu(struct Compiler* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
 	uint8_t* slow[3];
@@ -1197,7 +1321,7 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 	}
 	xLea(e, 4, R14, M(R14, in->clocks));
 	int n = in->n, m = in->m;
-	uint8_t* done[2];
+	uint8_t* done[4];
 	int doneCount = 0;
 	switch (in->id) {
 	case SH4_OP_PREF:
@@ -1265,7 +1389,18 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 		}
 		break;
 	}
-	default:  // the arithmetic, by its own helper
+	default: {  // the arithmetic, compiled or by its own helper
+		uint8_t* fail[12];
+		int failCount = 0;
+		if (fpuNative(c, in, fail, &failCount)) {
+			if (!failCount) {
+				break;
+			}
+			done[doneCount++] = xJmp(e, NULL);
+			for (int i = 0; i < failCount; ++i) {
+				patchHere(e, fail[i]);
+			}
+		}
 		spill(c);
 		xMovI(e, RSI, in->opcode);
 		xMovI(e, RDX, in->address);
@@ -1273,6 +1408,7 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 		xAluI(e, X_CMP, 4, R(RAX), -1);
 		xJcc(e, CC_NE, c->jit->dispatchKey);
 		break;
+	}
 	}
 	done[doneCount++] = xJmp(e, NULL);
 	for (int i = 0; i < slowCount; ++i) {
