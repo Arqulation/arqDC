@@ -53,6 +53,37 @@ struct DCUnmapped {
 // The machine's state: one flat struct, the CPU first (the bus finds the machine from it).
 struct DC {
 	struct SH4 cpu;
+	// The recompiler (src/jit), when dcSetRecompiler() turned it on, and what its compiled code keeps
+	// here: not part of the machine's state. Compiled code finds these from the machine, so they sit
+	// next to the CPU, where ARM64 code reaches them with one instruction; ramCode is at the end.
+	struct Jit* jit;
+	struct LookupEntry* lookup;
+	void* hostStack;
+	uint32_t exitPc;
+	int32_t exitReason;
+	struct Link* exitLink;
+	// The return address of the memory routine's caller, for the slow path to find the guest PC
+	uint8_t* siteReturn;
+	bool siteValid;
+	bool jitRunning;
+	// A compiled access that the exact CPU would take an exception for: compiled code leaves before
+	// its instruction
+	bool jitFault;
+	// While the recompiler goes round a loop on the exact CPU to see whether it waits (jit.c)
+	bool idleProbing;
+	// Counts the times events ran; and for idle loops, its value when the run loop last looked at an
+	// idle head, and the block key, count, cycles and next event of a loop's last time round.
+	uint32_t eventRuns;
+	uint32_t idleHeadRuns;
+	uint32_t idleMark;
+	uint32_t idleRuns;
+	int32_t idleCycles;
+	uint64_t idleNext;
+	// A delayed branch's target and T, kept across its slot, and PR from before a BSR, BSRF or JSR
+	// set it, for an exception in the slot to put back
+	uint32_t jitTarget;
+	uint32_t jitT;
+	uint32_t jitPr;
 	uint64_t frames;
 	uint64_t limit;      // the clock dcRunFrame() stops at, at the latest
 	uint64_t nextEvent;  // the earliest of Holly's and the AICA's next events
@@ -79,6 +110,8 @@ struct DC {
 	void* discUser;
 	// Told of each packet command the drive takes, for a runner to show
 	void (*packetTrace)(const struct DC* dc, const uint8_t* packet);
+	// For each word of RAM, whether compiled code was made from it (jit-internal.h's CODE_MAP_*)
+	uint8_t ramCode[DC_RAM_SIZE / 4];
 };
 
 // A machine with nothing loaded, or NULL without the memory for one.
@@ -134,6 +167,9 @@ void dcRunFrame(struct DC* dc);
 // samples: how many. Take it each frame: the AICA keeps up to AICA_OUT_MAX.
 size_t dcTakeAudio(struct DC* dc, int16_t* lr, size_t max);
 void dcStep(struct DC* dc);
+// The SH-4 recompiler (src/jit) on or off: dcRunFrame() then runs compiled code where it can. False
+// when it can't be turned on (a host it doesn't compile for, or no executable memory). It starts off.
+bool dcSetRecompiler(struct DC* dc, bool on);
 // The picture the video output shows, as it stands in video RAM: FB_R_CTRL's format, FB_R_SIZE's size
 // and FB_R_SOF1's start (and FB_R_SOF2's for an interlaced mode's second field, woven in), converted
 // to 0x00RRGGBB, without the border or the scaling. width and height say its size; false when the

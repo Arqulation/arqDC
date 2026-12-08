@@ -5,6 +5,7 @@
 #define _POSIX_C_SOURCE 200809L  // localtime_r
 
 #include "dc.h"
+#include "jit/jit.h"
 
 #include <math.h>
 #include <stddef.h>
@@ -221,28 +222,49 @@ static inline void dcWrite(struct DC* dc, uint32_t a, unsigned size, uint32_t v)
 	uint8_t* p = dcMemory(dc, a, true);
 	if (p) {
 		memcpy(p, &v, size);
+		// a write into RAM that compiled code was made from
+		if ((a >> 26) == 3 && dc->ramCode[(a & (DC_RAM_SIZE - 1)) >> 2]) {
+			jitCodeWritten(dc, a, (int) size);
+		}
 	} else if (!dcIoWrite(dc, a, size, v)) {
 		dcUnmapped(dc, a, size, true);
 	}
 }
 
+// The CPU's data accesses, which the recompiler watches while it goes round a loop to see whether it
+// waits.
+static inline uint32_t dcCpuRead(struct DC* dc, uint32_t a, unsigned size) {
+	uint32_t v = dcRead(dc, a, size);
+	if (dc->idleProbing) {
+		jitIdleRead(dc, a, (int) size, v);
+	}
+	return v;
+}
+
+static inline void dcCpuWrite(struct DC* dc, uint32_t a, unsigned size, uint32_t v) {
+	if (dc->idleProbing) {
+		jitIdleWrite(dc, a, v, (int) size);
+	}
+	dcWrite(dc, a, size, v);
+}
+
 static inline uint64_t dcRead64(struct DC* dc, uint32_t a) {
-	return dcRead(dc, a, 4) | (uint64_t) dcRead(dc, a + 4, 4) << 32;
+	return dcCpuRead(dc, a, 4) | (uint64_t) dcCpuRead(dc, a + 4, 4) << 32;
 }
 
 static inline void dcWrite64(struct DC* dc, uint32_t a, uint64_t v) {
-	dcWrite(dc, a, 4, (uint32_t) v);
-	dcWrite(dc, a + 4, 4, (uint32_t) (v >> 32));
+	dcCpuWrite(dc, a, 4, (uint32_t) v);
+	dcCpuWrite(dc, a + 4, 4, (uint32_t) (v >> 32));
 }
 
 #define SH4_FETCH(S, a) ((uint16_t) dcRead(DC_OF(S), a, 2))
-#define SH4_READ8(S, a) dcRead(DC_OF(S), a, 1)
-#define SH4_READ16(S, a) dcRead(DC_OF(S), a, 2)
-#define SH4_READ32(S, a) dcRead(DC_OF(S), a, 4)
+#define SH4_READ8(S, a) dcCpuRead(DC_OF(S), a, 1)
+#define SH4_READ16(S, a) dcCpuRead(DC_OF(S), a, 2)
+#define SH4_READ32(S, a) dcCpuRead(DC_OF(S), a, 4)
 #define SH4_READ64(S, a) dcRead64(DC_OF(S), a)
-#define SH4_WRITE8(S, a, v) dcWrite(DC_OF(S), a, 1, v)
-#define SH4_WRITE16(S, a, v) dcWrite(DC_OF(S), a, 2, v)
-#define SH4_WRITE32(S, a, v) dcWrite(DC_OF(S), a, 4, v)
+#define SH4_WRITE8(S, a, v) dcCpuWrite(DC_OF(S), a, 1, v)
+#define SH4_WRITE16(S, a, v) dcCpuWrite(DC_OF(S), a, 2, v)
+#define SH4_WRITE32(S, a, v) dcCpuWrite(DC_OF(S), a, 4, v)
 #define SH4_WRITE64(S, a, v) dcWrite64(DC_OF(S), a, v)
 // Port A as the board wires it: the cable on pins 8 and 9, and pins 0 and 1 joined to each other. The
 // BIOS checks the second at its start: it drives pin 0 and reads pin 1, then the other way round, and
@@ -394,6 +416,7 @@ static uint64_t dcMapleDma(struct DC* dc) {
 #define SH4_PORT_A(S) dcPortA(DC_OF(S))
 #define SH4_SERIAL_OUT(S, byte) dcSerialOut(DC_OF(S), byte)
 #define SH4_SQ_BURST(S, a, data) dcSqBurst(DC_OF(S), a, data)
+#define SH4_ON_OTHER(S) (DC_OF(S)->idleProbing ? jitIdleOther(DC_OF(S)) : (void) 0)
 #include "sh4/sh4.inc"
 
 struct DC* dcCreate(void) {
@@ -414,6 +437,7 @@ struct DC* dcCreate(void) {
 
 void dcDestroy(struct DC* dc) {
 	if (dc) {
+		jitDeinit(dc);
 		free(dc->core.polys);
 		free(dc->core.screen);
 	}
@@ -425,6 +449,9 @@ bool dcLoadBios(struct DC* dc, const uint8_t* data, size_t size) {
 		return false;
 	}
 	memcpy(dc->bios, data, size);
+	if (dc->jit) {
+		jitFlush(dc);
+	}
 	return true;
 }
 
@@ -448,6 +475,10 @@ static void dcResetParts(struct DC* dc) {
 
 void dcReset(struct DC* dc) {
 	memset(dc->ram, 0, sizeof(dc->ram));
+	if (dc->jit) {
+		jitFlush(dc);
+		jitForgetRewrites(dc);
+	}
 	dc->frames = 0;
 	dc->limit = SH4_NEVER;
 	dc->unmappedCount = dc->unmappedKept = 0;
@@ -590,10 +621,10 @@ unsigned dcVibration(struct DC* dc, unsigned port) {
 	return port < MAPLE_PORTS ? mapleShaking(&dc->maple.port[port], dc->cpu.cycles) : 0;
 }
 
-// An instruction, then what the machine has to do by the clock it ends at.
-static inline void dcRun(struct DC* dc) {
-	sh4Step(&dc->cpu);
+// What the machine has to do by the clock an instruction ended at.
+static inline void dcEvents(struct DC* dc) {
 	if (dc->cpu.cycles >= dc->nextEvent) {
+		++dc->eventRuns;
 		if (dc->cpu.cycles >= dc->holly.nextEvent) {
 			hollyEvents(&dc->holly);
 		}
@@ -609,16 +640,108 @@ static inline void dcRun(struct DC* dc) {
 	}
 }
 
+// An instruction (sh4Step() runs the CPU's modules' events first when they are due), then what the
+// machine has to do by the clock it ends at.
+static inline void dcRun(struct DC* dc) {
+	if (dc->cpu.cycles >= dc->cpu.nextEvent) {
+		++dc->eventRuns;
+	}
+	sh4Step(&dc->cpu);
+	dcEvents(dc);
+}
+
 void dcRunFrame(struct DC* dc) {
 	uint64_t fields = dc->holly.fields;
 	dc->limit = dc->cpu.cycles + 2 * DC_FRAME_CLOCKS;
 	dcSchedule(dc);
-	while (dc->holly.fields == fields && dc->cpu.cycles < dc->limit) {
-		dcRun(dc);
+	if (dc->jit) {
+		jitRunLoop(dc);
+	} else {
+		while (dc->holly.fields == fields && dc->cpu.cycles < dc->limit) {
+			dcRun(dc);
+		}
 	}
 	dc->limit = SH4_NEVER;
 	dcSchedule(dc);
 	++dc->frames;
+}
+
+bool dcSetRecompiler(struct DC* dc, bool on) {
+	if (!on) {
+		jitDeinit(dc);
+		return true;
+	}
+	return dc->jit || jitInit(dc);
+}
+
+// For the recompiler (jit/jit-internal.h): the interpreter and the bus as compiled code needs them.
+void dcJitStep(struct DC* dc) {
+	dcRun(dc);
+}
+
+void dcJitEvents(struct DC* dc) {
+	dcEvents(dc);
+}
+
+bool dcJitBoundary(struct DC* dc) {
+	uint32_t runs = dc->eventRuns;
+	uint64_t fields = dc->holly.fields;
+	dcEvents(dc);
+	// The next instruction's are left to the next frame once this one ends, as dcRunFrame() leaves
+	// them.
+	if (dc->holly.fields == fields && dc->cpu.cycles < dc->limit && dc->cpu.cycles >= dc->cpu.nextEvent) {
+		++dc->eventRuns;
+		sh4ModuleEvents(&dc->cpu);
+	}
+	return runs != dc->eventRuns;
+}
+
+bool dcJitExecute(struct DC* dc, uint32_t pc, uint16_t op, bool slot) {
+	return sh4Execute(&dc->cpu, pc, op, slot);
+}
+
+uint16_t dcJitFetch(struct DC* dc, uint32_t pc) {
+	return SH4_FETCH(&dc->cpu, sh4FetchAddr(&dc->cpu, pc));
+}
+
+bool dcJitDataOk(struct DC* dc, uint32_t a, int size) {
+	return !sh4DataFaults(&dc->cpu, a, (unsigned) size);
+}
+
+uint32_t dcJitRead(struct DC* dc, uint32_t a, int size) {
+	switch (size) {
+	case 1: return sh4Rd8(&dc->cpu, a);
+	case 2: return sh4Rd16(&dc->cpu, a);
+	}
+	return sh4Rd32(&dc->cpu, a);
+}
+
+void dcJitWrite(struct DC* dc, uint32_t a, int size, uint32_t v) {
+	switch (size) {
+	case 1: sh4Wr8(&dc->cpu, a, v); break;
+	case 2: sh4Wr16(&dc->cpu, a, v); break;
+	default: sh4Wr32(&dc->cpu, a, v); break;
+	}
+}
+
+// sh4Interrupt()'s test, without taking it.
+bool dcJitInterruptDue(struct DC* dc) {
+	const struct SH4* S = &dc->cpu;
+	unsigned level = S->interruptLevel;
+	return level && !((S->regs.sr & SH4_SR_BL) && !S->sleeping) && !(level <= ((S->regs.sr >> 4) & 15) && level < 16);
+}
+
+unsigned dcJitOpId(uint16_t op) {
+	sh4DecodeInit();
+	return sh4OpOf[op];
+}
+
+unsigned dcJitOpClocks(unsigned id) {
+	return sh4OpInfo[id].clocks;
+}
+
+unsigned dcJitOpFlags(unsigned id) {
+	return sh4OpInfo[id].flags;
 }
 
 void dcStep(struct DC* dc) {

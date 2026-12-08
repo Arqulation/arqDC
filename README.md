@@ -38,6 +38,8 @@ It is at the start. What there is:
   runs it headless, says where the CPU got to, can save the framebuffer and the sound, press buttons,
   show the drive's packets, the AICA's register writes and a VMU's screen; and **gdinfo**, which shows what the drive reads from an image.
 
+- **The recompiler** (`src/jit/`), for x86-64 and AArch64, below.
+
 `docs/PLAN.md` is the plan: what comes next and in what order. `docs/OPEN.md` lists the questions the
 manuals leave open and what was chosen for each.
 
@@ -57,6 +59,34 @@ build folder runs `sh4test`, `hollytest`, `coretest`, `aicatest`, `mapletest`, `
 when CMake was given `-DARQ_DC_SST=<folder>` with the SingleStepTests SH-4 set, and `fscatest` when
 given `-DARQ_DC_FSCA=<file>` with a console's table of FSCA's sines (`tests/README.md` says where
 each comes from).
+
+## The recompiler
+
+The SH-4 recompiler (`src/jit/`) is arqGBA's, laid out the same way and with the same names: the run
+loop, blocks keyed by address and mode, the lookup table, links patched in place, careful copies for
+the instructions an event falls in, the code map and self-modifying code by 64 KB pages, the code
+memory in stretches with hot and cold parts, and waiting loops skipped. `jit.c` is shared;
+`x64/backend.c` and `a64/backend.c` emit the code. The integer instructions, loads and stores, and the
+branches with their delay slots are compiled; the FPU's instructions, the MMU's and the cache's, and
+those that write SR run on the interpreter's own code from compiled code. Its pictures and sound are the
+interpreter's, frame for frame: `dcrun --jit --hashes n` shows hashes of main RAM and video RAM every n
+frames to check that. The core's System: CPU Emulation option turns it off; on other hosts the
+interpreter runs everything.
+
+Some of arqGBA's mechanisms have nothing to do on the Dreamcast and are left out:
+
+- The cartridge's wait states, the prefetch buffer and the times they need (`jit-tiny.h`'s timing
+  routines): an SH-4 instruction's time here is its own clocks, which compiled code adds as one number.
+- The warm list (cartridge blocks compiled ahead from an earlier run): a disc's program is loaded into
+  RAM, where its code can change.
+- The cheat cartridge's hook block, the prefetched words after a block (`CODE_MAP_TAIL`) and the opcodes a
+  store leaves stale in the prefetch: the SH-4 has no cheat cartridge, and its fetches aren't seen.
+- Patchable and polymorphic instructions (an ARM instruction whose constant or shape a game rewrites):
+  arqGBA has them only for ARM code. A rewritten SH-4 word recompiles its block.
+- Events deferred to the end of an instruction (`jitDeferred`): the SH-4's events come between
+  instructions.
+- The routines for ARM's shifts by a register and its multiplies' carry: SHAD and SHLD set no flag, and
+  the SH-4's multiplies none.
 
 ## The BIOS
 

@@ -137,6 +137,7 @@ static bool addImage(void) {
 
 #define CHOICES(...) { __VA_ARGS__, { NULL, NULL } }
 static struct retro_core_option_v2_category categories[] = {
+	{ "system", "System", "How the CPU is emulated." },
 	{ "video", "Video", "The video cable and the VMU's screen." },
 	{ "input", "Input", "What is in the controllers' sockets." },
 	{ "media", "Media and Saves", "The VMUs' files." },
@@ -154,6 +155,9 @@ static struct retro_core_option_v2_category categories[] = {
 		NULL, "input", CHOICES({ SOCKETS }), "Vibration Pack" }
 
 static struct retro_core_option_v2_definition optionDefinitions[] = {
+	{ "arq_dc_cpu", "CPU Emulation", NULL,
+		"The recompiler is much faster; the interpreter is there for checking a problem. Applies on Restart.",
+		NULL, "system", CHOICES({ "Recompiler", NULL }, { "Interpreter", NULL }), "Recompiler" },
 	{ "arq_dc_cable", "Video Cable", NULL,
 		"What the console is connected to the screen with. Every game plays over Composite and RGB; VGA gives a sharper "
 		"picture (480p) in the games that allow it, and the rest refuse it. Applies on Restart.",
@@ -386,6 +390,9 @@ bool retro_load_game(const struct retro_game_info* game) {
 	}
 	readOptions();
 	dc->cable = (uint8_t) cableOption();
+	if (!optionIs(environ_cb, "arq_dc_cpu", "Interpreter") && !dcSetRecompiler(dc, true) && log_cb) {
+		log_cb(RETRO_LOG_INFO, "arqDC: no recompiler for this CPU; the interpreter runs the games\n");
+	}
 	dcReset(dc);
 	dcSetClock(dc, dcLocalTime(time(NULL)));
 	// the VMUs: the set every game shares, or the game's own (named as its file, without the folder or

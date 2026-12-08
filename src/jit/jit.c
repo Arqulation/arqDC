@@ -1,0 +1,2309 @@
+/* Copyright (c) 2026 Magnominus
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+#include "jit-internal.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/mman.h>
+
+// Settings from the environment for finding faults, read as the first machine starts: ARQDC_SMCLOG
+// logs writes to compiled code, ARQDC_DUMP=<directory> writes each block's host code there for
+// disassembly, ARQDC_PERFMAP writes a perf map, ARQDC_STEP=<hex mask of InstKind bits> leaves those
+// kinds to the exact CPU too, to find which one compiled code gets wrong, ARQDC_CODE_MB=n gives n MiB
+// of code memory (to make slots be reclaimed often in tests), ARQDC_NO_RECLAIM flushes a full code
+// memory instead, and ARQDC_STATS prints the counts when the recompiler is freed.
+static struct {
+	bool read;
+	bool smcLog;
+	const char* dumpDir;
+	FILE* perfMap;
+	int stepMask;
+	int codeMb;
+	bool noReclaim;
+} debug;
+
+static void readDebugSettings(void) {
+	if (debug.read) {
+		return;
+	}
+	debug.read = true;
+	debug.smcLog = getenv("ARQDC_SMCLOG") != NULL;
+	debug.dumpDir = getenv("ARQDC_DUMP");
+	debug.stepMask = getenv("ARQDC_STEP") ? (int) strtol(getenv("ARQDC_STEP"), NULL, 16) : 0;
+	debug.codeMb = getenv("ARQDC_CODE_MB") ? (int) strtol(getenv("ARQDC_CODE_MB"), NULL, 10) : 0;
+	debug.noReclaim = getenv("ARQDC_NO_RECLAIM") != NULL;
+	if (getenv("ARQDC_PERFMAP")) {
+		char path[64];
+		snprintf(path, sizeof(path), "/tmp/perf-%d.map", (int) getpid());
+		debug.perfMap = fopen(path, "w");
+	}
+}
+
+// The recompiler's machine-independent side: blocks and how they are found and linked,
+// self-modifying code, the run loop that switches between compiled code and the exact CPU, idle
+// loops, and the helpers compiled code calls. The backends in x64/ and a64/ emit the code.
+
+enum {
+	PAGE_SHIFT = 8,
+};
+
+static const uint32_t codeKindSpan[CODE_KINDS] = {
+	[CODE_BIOS] = DC_BIOS_SIZE,
+	[CODE_RAM] = DC_RAM_SIZE,
+};
+
+// Which memory an address's code lives in: the boot ROM in area 0 (whose upper half repeats the
+// lower), or the RAM in area 3, by the address's 29 physical bits. Blocks are indexed by this kind and
+// by their offset within it, so all mirrors of a memory map to one place.
+int codeKindOf(struct DC* dc, uint32_t address) {
+	(void) dc;
+	if (address >= 0xE0000000) {
+		return CODE_NONE;
+	}
+	uint32_t physical = address & 0x1FFFFFFF;
+	switch (physical >> 26) {
+	case 0:
+		return (physical & 0x01FFFFFF) < DC_BIOS_SIZE ? CODE_BIOS : CODE_NONE;
+	case 3:
+		return CODE_RAM;
+	default:
+		return CODE_NONE;
+	}
+}
+
+// Returns an address's offset within the memory backing its kind, folding mirrors together.
+static uint32_t canonical(int kind, uint32_t address) {
+	switch (kind) {
+	case CODE_BIOS:
+		return address & (DC_BIOS_SIZE - 1);
+	case CODE_RAM:
+		return address & (DC_RAM_SIZE - 1);
+	default:
+		return address;
+	}
+}
+
+// Where the code at an address is in the machine, or NULL.
+static const uint8_t* codePointer(struct DC* dc, uint32_t address) {
+	int kind = codeKindOf(dc, address);
+	switch (kind) {
+	case CODE_BIOS:
+		return dc->bios + canonical(kind, address);
+	case CODE_RAM:
+		return dc->ram + canonical(kind, address);
+	default:
+		return NULL;
+	}
+}
+
+// Makes compiled code leave at its next check; every instruction that calls out is followed by one.
+// The CPU's modules work their next event out again at the next step.
+static void yield(struct DC* dc) {
+	dc->cpu.nextEvent = dc->cpu.cycles;
+}
+
+// Whether the frame the run loop runs has ended: a field of the video, or dcRunFrame()'s limit.
+static bool frameOver(struct DC* dc) {
+	return dc->holly.fields != dc->jit->fields || dc->cpu.cycles >= dc->limit;
+}
+
+// The CPU's mode, as block keys have it.
+static bool userMode(struct DC* dc) {
+	return !(dc->cpu.regs.sr & SH4_SR_MD);
+}
+
+// Blocks are found by key: the address, with the mode in its low bit.
+static uint32_t hashBlock(uint32_t key) {
+	return ((key ^ (key >> 16)) * 0x9E3779B1u >> 16) & (BLOCK_HASH_SIZE - 1);
+}
+
+// Returns the block starting at a key, or NULL.
+static struct Block* findBlock(struct Jit* jit, uint32_t key) {
+	struct Block* block = jit->hash[hashBlock(key)];
+	for (; block; block = block->hashNext) {
+		if (blockKey(block->pc, block->user) == key) {
+			return block;
+		}
+	}
+	return NULL;
+}
+
+// A valid block (not a careful copy) whose instructions run through pc, other than one starting
+// there.
+static const struct Block* blockWithin(struct Jit* jit, uint32_t pc, bool user) {
+	for (uint32_t back = 1; back < MAX_BLOCK_INSTS && back * 2 <= pc; ++back) {
+		const struct Block* block = findBlock(jit, blockKey(pc - back * 2, user));
+		if (block && block->valid && !block->careful && block->end > pc) {
+			return block;
+		}
+	}
+	return NULL;
+}
+
+// A map with one byte per word of RAM, saying how compiled code depends on that word.
+static uint8_t* codeMapFor(struct DC* dc, int kind) {
+	return kind == CODE_RAM ? dc->ramCode : NULL;
+}
+
+enum {
+	SPLIT_THRESHOLD = 2,
+	// Shape changes up to this many frames apart still count together (arqGBA's figure).
+	REWRITE_FRAMES = 1200,
+};
+
+// The rewrite counts for the 64 KB of RAM an offset is in, made the first time code is compiled
+// there; NULL for memory that isn't RAM, or when there was no memory for them.
+static struct SmcPage* smcPage(struct Jit* jit, int kind, uint32_t offset, bool make) {
+	if (kind != CODE_RAM) {
+		return NULL;
+	}
+	struct SmcPage** page = &jit->smc[offset >> SMC_PAGE_SHIFT];
+	if (!*page && make) {
+		*page = calloc(1, sizeof(**page));
+	}
+	return *page;
+}
+
+static uint32_t smcIndex(uint32_t offset) {
+	return (offset & ((1u << SMC_PAGE_SHIFT) - 1)) >> 2;
+}
+
+// The word of code at an offset in RAM.
+static uint32_t ramWord(struct DC* dc, uint32_t offset) {
+	uint32_t word;
+	memcpy(&word, dc->ram + (offset & (DC_RAM_SIZE - 4)), 4);
+	return word;
+}
+
+// Notes the words a block covers as they are now, so a write that changes one can be told from one
+// that writes what is there.
+static void noteWords(struct Jit* jit, const struct Block* block) {
+	for (uint32_t offset = block->start & ~3u; offset < block->stop; offset += 4) {
+		struct SmcPage* page = smcPage(jit, block->codeKind, offset, true);
+		if (page) {
+			page->smcWord[smcIndex(offset)] = ramWord(jit->dc, offset);
+		}
+	}
+}
+
+// How a block depends on a word it covers: its bits are compiled in.
+static void markWords(uint8_t* map, struct Block* block, uint32_t from, uint32_t to) {
+	(void) block;
+	for (uint32_t offset = from; offset < to; offset += 4) {
+		map[offset >> 2] = CODE_MAP_BAKED;
+	}
+}
+
+// Blocks are also listed by the guest memory pages they cover, so a write can find the blocks it
+// lands in without looking at all of them.
+static void addPages(struct Jit* jit, struct Block* block) {
+	int kind = block->codeKind;
+	if (!jit->pages[kind]) {
+		return;
+	}
+	for (uint32_t page = block->start >> PAGE_SHIFT; page <= (block->stop - 1) >> PAGE_SHIFT; ++page) {
+		struct PageNode* node = malloc(sizeof(*node));
+		node->block = block;
+		node->next = jit->pages[kind][page];
+		jit->pages[kind][page] = node;
+	}
+	uint8_t* map = codeMapFor(jit->dc, kind);
+	if (map) {
+		markWords(map, block, block->start & ~3u, block->stop);
+	}
+}
+
+// Points jumps into a block that is going away back at their stubs, which look the target up.
+static void unlinkIncoming(struct Block* block) {
+	for (struct Link* link = block->incoming; link; link = link->nextIncoming) {
+		backendPatchJump(link->site, link->stub);
+		link->to = NULL;
+	}
+	block->incoming = NULL;
+}
+
+// Also takes a block that is going away off the lists of the blocks it jumps to.
+static void removeOutgoing(struct Block* block) {
+	for (int i = 0; i < block->outCount; ++i) {
+		struct Link* link = &block->out[i];
+		if (!link->to) {
+			continue;
+		}
+		// Points the exit back at its stub, so a revived block links afresh.
+		backendPatchJump(link->site, link->stub);
+		struct Link** prev = &link->to->incoming;
+		while (*prev && *prev != link) {
+			prev = &(*prev)->nextIncoming;
+		}
+		if (*prev) {
+			*prev = link->nextIncoming;
+		}
+		link->to = NULL;
+	}
+}
+
+// Counts a block's code in its slot's bytes in use, or no longer.
+static void countLive(struct Jit* jit, const struct Block* block, bool live) {
+	if (!jit->slotCount || !block->entry || block->entry < jit->codeStart) {
+		return;
+	}
+	struct CodeSlot* slot = &jit->slots[(size_t) (block->entry - jit->codeStart) / JIT_SLOT];
+	uint64_t const bytes = live ? block->codeBytes : (slot->live < block->codeBytes ? slot->live : block->codeBytes);
+	slot->live = live ? slot->live + bytes : slot->live - bytes;
+	jit->liveBytes = live ? jit->liveBytes + bytes : jit->liveBytes - (jit->liveBytes < bytes ? jit->liveBytes : bytes);
+	if (jit->liveBytes > jit->peakLiveBytes) {
+		jit->peakLiveBytes = jit->liveBytes;
+	}
+}
+
+// An empty lookup entry: no key a branch makes but ~0u, and that one reaches the miss path.
+static void emptyLookup(struct Jit* jit, struct LookupEntry* entry) {
+	entry->key = ~0u;
+	entry->entry = jit->lookupMiss;
+}
+
+// Makes a block unreachable: no jump leads to it and no lookup finds it. Its code stays in place
+// until its slot is reclaimed or the code memory flushed, since the CPU may be inside it.
+static void removeBlock(struct Jit* jit, struct Block* block) {
+	if (!block->valid) {
+		return;
+	}
+	block->valid = false;
+	countLive(jit, block, false);
+	unlinkIncoming(block);
+	removeOutgoing(block);
+	if (block->twin) {
+		removeBlock(jit, block->twin);
+		block->twin->parent = NULL;
+		block->twin = NULL;
+	}
+	uint32_t key = blockKey(block->pc, block->user);
+	if (block->cached) {
+		struct Block** prev = &jit->hash[hashBlock(key)];
+		while (*prev && *prev != block) {
+			prev = &(*prev)->hashNext;
+		}
+		if (*prev) {
+			*prev = block->hashNext;
+		}
+		struct LookupEntry* entry = &jit->lookup[lookupHash(key)];
+		if (entry->key == key && entry->entry == block->entry) {
+			emptyLookup(jit, entry);
+		}
+		if (block->bytes) {
+			uint32_t h = hashBlock(key);
+			block->dormantNext = jit->dormant[h];
+			jit->dormant[h] = block;
+		}
+	}
+}
+
+// Frees every block and list, for a flush or at shutdown.
+static void freeAll(struct Jit* jit) {
+	for (int kind = 0; kind < CODE_KINDS; ++kind) {
+		if (!jit->pages[kind]) {
+			continue;
+		}
+		for (uint32_t page = 0; page < jit->pageCount[kind]; ++page) {
+			struct PageNode* node = jit->pages[kind][page];
+			while (node) {
+				struct PageNode* next = node->next;
+				free(node);
+				node = next;
+			}
+			jit->pages[kind][page] = NULL;
+		}
+	}
+	struct Block* block = jit->allBlocks;
+	while (block) {
+		struct Block* next = block->allNext;
+		free(block->sites);
+		free(block->bytes);
+		free(block->out);
+		free(block->entries);
+		free(block);
+		block = next;
+	}
+	jit->allBlocks = NULL;
+	memset(jit->hash, 0, sizeof(jit->hash));
+	memset(jit->dormant, 0, sizeof(jit->dormant));
+}
+
+// A site is a place in a block's code that calls out to C, with the guest PC that goes with it.
+// Compiled code keeps the PC nowhere, so a helper that needs it finds its site by its return
+// address.
+void jitRecordSite(struct Block* block, uint32_t offset, uint32_t pc, uint32_t at) {
+	if (block->siteCount == block->siteCap) {
+		block->siteCap = block->siteCap ? block->siteCap * 2 : 8;
+		block->sites = realloc(block->sites, block->siteCap * sizeof(*block->sites));
+	}
+	block->sites[block->siteCount++] = (struct Site) { offset, pc, at };
+}
+
+// Puts a block in its slot's lists, in the order of its body and of its cold code: always the last
+// so far within a stretch, but a stretch laid out in another's room for bodies puts cold code below
+// code already there (jit-layout.h). A block whose body is in the cold code (a careful copy) is found
+// by that alone.
+static void insertRange(struct Block*** list, size_t* count, size_t* cap, struct Block* block, bool cold) {
+	if (*count == *cap) {
+		*cap = *cap ? *cap * 2 : 256;
+		*list = realloc(*list, *cap * sizeof(**list));
+	}
+	size_t at = *count;
+	while (at && (cold ? (*list)[at - 1]->cold > block->cold : (*list)[at - 1]->entry > block->entry)) {
+		--at;
+	}
+	memmove(&(*list)[at + 1], &(*list)[at], (*count - at) * sizeof(**list));
+	(*list)[at] = block;
+	++*count;
+}
+
+static void addRanges(struct Jit* jit, struct Block* block) {
+	if (!block->cold || !backendColdSide(jit, block->entry)) {
+		struct CodeSlot* slot = &jit->slots[(size_t) (block->entry - jit->codeStart) / JIT_SLOT];
+		insertRange(&slot->hot, &slot->hotCount, &slot->hotCap, block, false);
+	}
+	if (block->cold) {
+		struct CodeSlot* slot = &jit->slots[(size_t) (block->cold - jit->codeStart) / JIT_SLOT];
+		insertRange(&slot->cold, &slot->coldCount, &slot->coldCap, block, true);
+	}
+}
+
+// Sets the PC (and where an exception taken now returns to) to their values at the site the current
+// helper was called from.
+static void syncSite(struct DC* dc) {
+	struct Jit* jit = dc->jit;
+	if (!dc->jitRunning || !dc->siteValid || !jit->allBlocks) {
+		return;
+	}
+	dc->siteValid = false;
+	uint8_t* ret = dc->siteReturn;
+	struct SiteCacheEntry* cached = &jit->siteCache[((uintptr_t) ret >> 2) & (SITE_CACHE_SIZE - 1)];
+	if (cached->ret == ret) {
+		dc->cpu.regs.pc = cached->pc;
+		dc->cpu.at = cached->at;
+		return;
+	}
+	// (a return into the shared routines, below the slots, is no block's)
+	if (ret < jit->codeStart || (size_t) (ret - jit->codeStart) / JIT_SLOT >= (size_t) jit->slotCount) {
+		return;
+	}
+	struct CodeSlot* slot = &jit->slots[(size_t) (ret - jit->codeStart) / JIT_SLOT];
+	bool coldSide = slot->coldCount && backendColdSide(jit, ret);
+	struct Block** ranges = coldSide ? slot->cold : slot->hot;
+	size_t lo = 0;
+	size_t hi = coldSide ? slot->coldCount : slot->hotCount;
+	if (!hi) {
+		return;
+	}
+	while (hi - lo > 1) {
+		size_t mid = (lo + hi) / 2;
+		if ((coldSide ? ranges[mid]->cold : ranges[mid]->entry) <= ret) {
+			lo = mid;
+		} else {
+			hi = mid;
+		}
+	}
+	struct Block* block = ranges[lo];
+	uint32_t offset = ret - block->entry;
+	// Sites are recorded in code order.
+	int first = 0;
+	int last = block->siteCount - 1;
+	while (first <= last) {
+		int mid = (first + last) / 2;
+		struct Site* site = &block->sites[mid];
+		if (site->offset < offset) {
+			first = mid + 1;
+		} else if (site->offset > offset) {
+			last = mid - 1;
+		} else {
+			dc->cpu.regs.pc = site->pc;
+			dc->cpu.at = site->at;
+			cached->ret = ret;
+			cached->pc = site->pc;
+			cached->at = site->at;
+			return;
+		}
+	}
+}
+
+// For C code reached from compiled code that needs the guest PC to be right.
+void jitSyncPc(struct DC* dc) {
+	if (dc->jit) {
+		syncSite(dc);
+	}
+}
+
+// The boot ROM and RAM change only by stores, which the code map watches, or for the boot ROM not at
+// all; a PC-relative load from them reads them as it runs, without the memory routines.
+bool jitPlainRead(struct DC* dc, uint32_t address, int size, int32_t* offset) {
+	if (address & (uint32_t) (size - 1)) {
+		return false;
+	}
+	switch (codeKindOf(dc, address)) {
+	case CODE_BIOS:
+		if (offset) {
+			*offset = (int32_t) (offsetof(struct DC, bios) + canonical(CODE_BIOS, address));
+		}
+		return true;
+	case CODE_RAM:
+		if (offset) {
+			*offset = (int32_t) (offsetof(struct DC, ram) + canonical(CODE_RAM, address));
+		}
+		return true;
+	default:
+		return false;
+	}
+}
+
+static void slotFailed(struct DC* dc, uint32_t branch);
+
+// The instruction running now: its branch's, for a delay slot.
+static uint32_t currentInstruction(struct DC* dc) {
+	return dc->cpu.at;
+}
+
+// Handles a compiled load or store that left the inline path. An access the exact CPU would take an
+// exception for isn't made: compiled code leaves before the instruction (its branch, for a delay
+// slot), taking off what it counted for them, and the exact CPU runs it again and takes the
+// exception.
+uint32_t jitSlowAccess(struct DC* dc, int kind, uint32_t address, uint32_t value) {
+	struct SH4* S = &dc->cpu;
+	int size = accessSize(kind);
+	dc->siteValid = true;
+	if (!dcJitDataOk(dc, address, size)) {
+		syncSite(dc);
+		uint32_t at = S->at;
+		S->cycles -= dcJitOpClocks(dcJitOpId(dcJitFetch(dc, at)));
+		if (S->regs.pc != at) {
+			S->cycles -= dcJitOpClocks(dcJitOpId(dcJitFetch(dc, S->regs.pc)));
+		}
+		if (S->regs.pc != at) {
+			slotFailed(dc, at);
+		}
+		dc->exitPc = blockKey(at, userMode(dc));
+		dc->jitFault = true;
+		++dc->jit->faults;
+		dc->siteValid = false;
+		return 0;
+	}
+	uint32_t result = 0;
+	if (kind >= MEM_STORE32) {
+		dcJitWrite(dc, address, size, value);
+	} else {
+		result = dcJitRead(dc, address, size);
+	}
+	// A register write can raise an interrupt the CPU takes before its next instruction, or reset the
+	// machine.
+	if (dcJitInterruptDue(dc) || dc->resetPending || dc->jit->flushRequested) {
+		yield(dc);
+	}
+	dc->siteValid = false;
+	return result;
+}
+
+// Throws all compiled code away and starts again from the bottom of the code memory.
+void jitFlush(struct DC* dc) {
+	struct Jit* jit = dc->jit;
+	freeAll(jit);
+	for (int i = 0; i < jit->slotCount; ++i) {
+		jit->slots[i].hotCount = 0;
+		jit->slots[i].coldCount = 0;
+		jit->slots[i].live = 0;
+	}
+	jit->liveBytes = 0;
+	++jit->codeEpoch;
+	for (int i = 0; i < LOOKUP_SIZE; ++i) {
+		emptyLookup(jit, &jit->lookup[i]);
+	}
+	memset(dc->ramCode, 0, sizeof(dc->ramCode));
+	jit->codeNext = jit->codeStart;
+	backendReset(jit);
+	memset(jit->siteCache, 0, sizeof(jit->siteCache));
+	memset(jit->idleLoops, 0, sizeof(jit->idleLoops));
+	memset(jit->idleSpans, 0, sizeof(jit->idleSpans));
+	memset(jit->idleHeads, 0, sizeof(jit->idleHeads));
+	memset(jit->idleRejected, 0, sizeof(jit->idleRejected));
+	++jit->idleSpanGen;
+	jit->midResume = false;
+	jit->irqReturn = ~0u;
+	jit->carefulAtFlush = jit->carefulBytes;
+	++jit->flushes;
+}
+
+static int slotOf(const struct Jit* jit, const uint8_t* p) {
+	return (int) ((size_t) (p - jit->codeStart) / JIT_SLOT);
+}
+
+// Adds a block to those going away with a slot, once.
+static void evictBlock(struct Jit* jit, struct Block* block) {
+	if (block->evicting) {
+		return;
+	}
+	if (jit->evictedCount == jit->evictedCap) {
+		jit->evictedCap = jit->evictedCap ? jit->evictedCap * 2 : 1024;
+		jit->evicted = realloc(jit->evicted, (size_t) jit->evictedCap * sizeof(*jit->evicted));
+	}
+	block->evicting = true;
+	jit->evicted[jit->evictedCount++] = block;
+}
+
+// Takes a block going away off a slot's list it is on (one in another slot than the one reclaimed,
+// with its careful copy or the block it copies).
+static void dropRange(struct Block** list, size_t* count, const struct Block* block) {
+	for (size_t i = 0; i < *count; ++i) {
+		if (list[i] == block) {
+			memmove(&list[i], &list[i + 1], (*count - i - 1) * sizeof(*list));
+			--*count;
+			return;
+		}
+	}
+}
+
+// Takes the blocks going away off the pages they were listed on, a page at a time, and marks the
+// words they covered again from the blocks still there.
+static void dropPages(struct Jit* jit) {
+	jit->evictPageCount = 0;
+	for (int i = 0; i < jit->evictedCount; ++i) {
+		struct Block* block = jit->evicted[i];
+		int kind = block->codeKind;
+		if (!jit->pages[kind] || block->stop <= block->start) {
+			continue;
+		}
+		for (uint32_t page = block->start >> PAGE_SHIFT; page <= (block->stop - 1) >> PAGE_SHIFT && page < jit->pageCount[kind]; ++page) {
+			if (jit->evictPageCount == jit->evictPageCap) {
+				jit->evictPageCap = jit->evictPageCap ? jit->evictPageCap * 2 : 256;
+				jit->evictPages = realloc(jit->evictPages, (size_t) jit->evictPageCap * sizeof(*jit->evictPages));
+			}
+			jit->evictPages[jit->evictPageCount++] = (uint32_t) kind << 24 | page;
+		}
+	}
+	for (int i = 0; i < jit->evictPageCount; ++i) {
+		uint32_t const at = jit->evictPages[i];
+		bool seen = false;
+		for (int j = 0; j < i && !seen; ++j) {
+			seen = jit->evictPages[j] == at;
+		}
+		if (seen) {
+			continue;
+		}
+		int const kind = (int) (at >> 24);
+		uint32_t const page = at & 0xFFFFFF;
+		uint32_t const base = page << PAGE_SHIFT;
+		uint32_t const top = base + (1 << PAGE_SHIFT);
+		uint32_t from = top;
+		uint32_t to = base;
+		struct PageNode** prev = &jit->pages[kind][page];
+		while (*prev) {
+			struct PageNode* node = *prev;
+			struct Block* block = node->block;
+			if (block->evicting) {
+				uint32_t f = block->start & ~3u;
+				from = f < from ? (f < base ? base : f) : from;
+				to = block->stop > to ? (block->stop > top ? top : block->stop) : to;
+				*prev = node->next;
+				free(node);
+				continue;
+			}
+			prev = &node->next;
+		}
+		uint8_t* map = codeMapFor(jit->dc, kind);
+		if (!map || from >= to) {
+			continue;
+		}
+		memset(&map[from >> 2], 0, (to - from + 3) >> 2);
+		for (struct PageNode* node = jit->pages[kind][page]; node; node = node->next) {
+			uint32_t f = node->block->start & ~3u;
+			uint32_t t = node->block->stop;
+			f = f < from ? from : f;
+			t = t > to ? to : t;
+			if (f < t) {
+				markWords(map, node->block, f, t);
+			}
+		}
+	}
+}
+
+// Throws away every block with code in a slot, with its careful copy or the block it copies, so
+// nothing leads into the slot any more and it can be laid out again. Jumps into those blocks from
+// others are pointed back at their stubs, as when a block's code changes. The slot's lists hold
+// all its blocks, removed ones too, so only those are looked at.
+static void evictSlot(struct Jit* jit, int victim) {
+	struct CodeSlot* const slot = &jit->slots[victim];
+	jit->evictedCount = 0;
+	for (size_t i = 0; i < slot->hotCount; ++i) {
+		evictBlock(jit, slot->hot[i]);
+	}
+	for (size_t i = 0; i < slot->coldCount; ++i) {
+		evictBlock(jit, slot->cold[i]);
+	}
+	int const inSlot = jit->evictedCount;
+	// A block and its careful copy go together: each points at the other.
+	for (int i = 0; i < jit->evictedCount; ++i) {
+		struct Block* block = jit->evicted[i];
+		if (block->twin) {
+			evictBlock(jit, block->twin);
+		}
+		if (block->parent) {
+			evictBlock(jit, block->parent);
+		}
+	}
+	for (int i = 0; i < jit->evictedCount; ++i) {
+		struct Block* block = jit->evicted[i];
+		removeBlock(jit, block);
+		// Off the dormant list it may wait on
+		struct Block** prev = &jit->dormant[hashBlock(blockKey(block->pc, block->user))];
+		while (*prev && *prev != block) {
+			prev = &(*prev)->dormantNext;
+		}
+		if (*prev) {
+			*prev = block->dormantNext;
+		}
+	}
+	// The slot's lists empty, and those of the few blocks from other slots that go with them
+	slot->hotCount = 0;
+	slot->coldCount = 0;
+	slot->live = 0;
+	for (int i = inSlot; i < jit->evictedCount; ++i) {
+		struct Block* block = jit->evicted[i];
+		struct CodeSlot* other = &jit->slots[slotOf(jit, block->entry)];
+		dropRange(other->hot, &other->hotCount, block);
+		if (block->cold) {
+			other = &jit->slots[slotOf(jit, block->cold)];
+			dropRange(other->cold, &other->coldCount, block);
+		}
+	}
+	dropPages(jit);
+	for (int i = 0; i < jit->evictedCount; ++i) {
+		struct Block* block = jit->evicted[i];
+		if (block->allPrev) {
+			block->allPrev->allNext = block->allNext;
+		} else {
+			jit->allBlocks = block->allNext;
+		}
+		if (block->allNext) {
+			block->allNext->allPrev = block->allPrev;
+		}
+		free(block->sites);
+		free(block->bytes);
+		free(block->out);
+		free(block->entries);
+		free(block);
+	}
+	// Whatever else still points into the slot's code
+	uint8_t* const lo = jit->codeStart + (size_t) victim * JIT_SLOT;
+	uint8_t* const hi = lo + JIT_SLOT;
+	for (int i = 0; i < LOOKUP_SIZE; ++i) {
+		uint8_t* entry = jit->lookup[i].entry;
+		if (entry >= lo && entry < hi) {
+			emptyLookup(jit, &jit->lookup[i]);
+		}
+	}
+	memset(jit->siteCache, 0, sizeof(jit->siteCache));
+	++jit->reclaims;
+	++jit->codeEpoch;
+	jit->evictedCount = 0;
+}
+
+// The code memory is full: the slot whose blocks still in use take the fewest bytes is emptied, as
+// a game that keeps compiling leaves most of the code memory to blocks thrown away since. Neither
+// the slot being filled nor that of a block whose careful copy is being compiled can go.
+uint8_t* jitReclaimSlot(struct Jit* jit) {
+	int const used = (int) ((size_t) (jit->freshNext - jit->codeStart) / JIT_SLOT);
+	// ARQDC_NO_RECLAIM: a full code memory is flushed, to compare
+	if (debug.noReclaim || used < 2 || used > jit->slotCount) {
+		return NULL;
+	}
+	int pinned = -1;
+	int pinnedCold = -1;
+	if (jit->pinned) {
+		pinned = slotOf(jit, jit->pinned->entry);
+		pinnedCold = jit->pinned->cold ? slotOf(jit, jit->pinned->cold) : -1;
+	}
+	int victim = -1;
+	for (int i = 0; i < used; ++i) {
+		if (i == jit->currentSlot || i == pinned || i == pinnedCold) {
+			continue;
+		}
+		if (victim < 0 || jit->slots[i].live < jit->slots[victim].live) {
+			victim = i;
+		}
+	}
+	if (victim < 0) {
+		return NULL;
+	}
+	evictSlot(jit, victim);
+	return jit->codeStart + (size_t) victim * JIT_SLOT;
+}
+
+size_t jitCodeUsed(struct DC* dc, size_t* size) {
+	struct Jit* jit = dc->jit;
+	if (size) {
+		*size = jit ? jit->codeSize : 0;
+	}
+	// (past every stretch laid out: the bodies' cursor can be below cold code already there)
+	return jit ? (size_t) ((jit->freshNext ? jit->freshNext : jit->codeNext) - jit->codeStart) : 0;
+}
+
+// Forgets what has been learned about which code rewrites itself, as after a reset.
+void jitForgetRewrites(struct DC* dc) {
+	struct Jit* jit = dc->jit;
+	for (int i = 0; i < SMC_PAGES; ++i) {
+		if (jit->smc[i]) {
+			memset(jit->smc[i]->smcShapes, 0, sizeof(jit->smc[i]->smcShapes));
+		}
+	}
+}
+
+// Whether any block covers the page an address is in.
+bool jitCovers(struct DC* dc, uint32_t address) {
+	struct Jit* jit = dc->jit;
+	int kind = codeKindOf(dc, address);
+	if (!jit || !jit->pages[kind]) {
+		return false;
+	}
+	return jit->pages[kind][canonical(kind, address) >> PAGE_SHIFT] != NULL;
+}
+
+// Removes the blocks whose instructions overlap [start, stop). Returns true if one of them holds
+// currentOffset.
+static bool removeBlocks(struct DC* dc, int kind, uint32_t start, uint32_t stop, uint32_t currentOffset) {
+	struct Jit* jit = dc->jit;
+	bool current = false;
+	uint8_t* map = codeMapFor(dc, kind);
+	for (uint32_t page = start >> PAGE_SHIFT; page <= (stop - 1) >> PAGE_SHIFT && page < jit->pageCount[kind]; ++page) {
+		uint32_t base = page << PAGE_SHIFT;
+		uint32_t top = base + (1 << PAGE_SHIFT);
+		// The part of the page the dropped blocks covered.
+		uint32_t dirtyFrom = top;
+		uint32_t dirtyTo = base;
+		struct PageNode** prev = &jit->pages[kind][page];
+		while (*prev) {
+			struct PageNode* node = *prev;
+			struct Block* block = node->block;
+			if (block->valid && block->start < stop && block->bodyStop > start) {
+				if (currentOffset >= block->start && currentOffset < block->bodyStop) {
+					current = true;
+				}
+				removeBlock(jit, block);
+			}
+			if (!block->valid) {
+				uint32_t from = block->start & ~3u;
+				if (from < dirtyFrom) {
+					dirtyFrom = from < base ? base : from;
+				}
+				if (block->stop > dirtyTo) {
+					dirtyTo = block->stop > top ? top : block->stop;
+				}
+				*prev = node->next;
+				free(node);
+				continue;
+			}
+			prev = &node->next;
+		}
+		// Words there stay marked while a remaining block still covers them.
+		if (map && dirtyFrom < dirtyTo) {
+			memset(&map[dirtyFrom >> 2], 0, (dirtyTo - dirtyFrom + 3) >> 2);
+			for (struct PageNode* node = jit->pages[kind][page]; node; node = node->next) {
+				uint32_t from = node->block->start & ~3u;
+				uint32_t to = node->block->stop;
+				from = from < dirtyFrom ? dirtyFrom : from;
+				to = to > dirtyTo ? dirtyTo : to;
+				if (from < to) {
+					markWords(map, node->block, from, to);
+				}
+			}
+		}
+	}
+	return current;
+}
+
+// Called when guest memory in [address, address + size) changes: the blocks compiled from it are
+// removed. If the running block is one of them, compiled code is made to leave at its next check.
+void jitInvalidate(struct DC* dc, uint32_t address, uint32_t size) {
+	struct Jit* jit = dc->jit;
+	int kind = codeKindOf(dc, address);
+	if (!jit || !jit->pages[kind]) {
+		return;
+	}
+	uint32_t start = canonical(kind, address);
+	++jit->codeWrites;
+	syncSite(dc);
+	uint32_t current = dc->jitRunning ? canonical(kind, currentInstruction(dc)) : ~0u;
+	if (removeBlocks(dc, kind, start, start + size, current) && dc->jitRunning) {
+		// The running block changed under itself, so leave at the next instruction boundary.
+		yield(dc);
+	}
+}
+
+// Called when a store changes a RAM word the map marks. Rewrites are counted, and later compiles
+// decide by that count: a word the game keeps rewriting gets a block of its own. A write of what is
+// there already needs nothing done; anything else removes the blocks compiled from the word.
+static void wordWritten(struct DC* dc, int kind, uint32_t address) {
+	struct Jit* jit = dc->jit;
+	uint8_t* map = codeMapFor(dc, kind);
+	uint32_t offset = canonical(kind, address & ~3u);
+	if (!map || !map[offset >> 2]) {
+		return;
+	}
+	struct SmcPage* page = smcPage(jit, kind, offset, false);
+	uint32_t index = smcIndex(offset);
+	uint32_t now = ramWord(dc, offset);
+	if (page && now == page->smcWord[index]) {
+		return;
+	}
+	uint32_t old = page ? page->smcWord[index] : 0;
+	++jit->codeWrites;
+	syncSite(dc);
+	if (page) {
+		// A game reloading code here now and then isn't rewriting it as it runs.
+		uint16_t frame = (uint16_t) dc->frames;
+		if ((uint16_t) (frame - page->smcShapeFrame[index]) > REWRITE_FRAMES) {
+			page->smcShapes[index] = 0;
+		}
+		page->smcShapeFrame[index] = frame;
+		if (page->smcShapes[index] < 255) {
+			++page->smcShapes[index];
+		}
+		page->smcWord[index] = now;
+	}
+	++jit->invalidations;
+	if (debug.smcLog) {
+		static int logged;
+		if (logged++ < 30) {
+			fprintf(stderr, "write %08X: %08X -> %08X\n", address, old, now);
+		}
+	}
+	uint32_t current = dc->jitRunning ? canonical(kind, currentInstruction(dc)) : ~0u;
+	if (removeBlocks(dc, kind, offset, offset + 4, current) && dc->jitRunning) {
+		yield(dc);
+	}
+}
+
+// Called for every write to a RAM word the code map marks: the exact CPU's, a DMA's, or compiled
+// code's through the memory routines' slow path.
+void jitCodeWritten(struct DC* dc, uint32_t address, int size) {
+	if (!dc->jit) {
+		return;
+	}
+	int kind = codeKindOf(dc, address);
+	if (kind != CODE_RAM) {
+		jitInvalidate(dc, address & ~3u, size < 4 ? 4 : (uint32_t) size);
+		return;
+	}
+	for (uint32_t word = address & ~3u; word < address + (uint32_t) size; word += 4) {
+		wordWritten(dc, kind, word);
+	}
+}
+
+// Called from compiled stores, after the store, when the code map flags the word.
+void jitHelperCodeWrite(struct DC* dc, uint32_t address) {
+	dc->siteValid = true;
+	syncSite(dc);
+	wordWritten(dc, codeKindOf(dc, address), address);
+	dc->siteValid = false;
+}
+
+// Enters a block in the hash table, and in the small direct-mapped table the dispatcher tries
+// first.
+static void registerBlock(struct Jit* jit, struct Block* block) {
+	uint32_t key = blockKey(block->pc, block->user);
+	uint32_t h = hashBlock(key);
+	block->hashNext = jit->hash[h];
+	jit->hash[h] = block;
+	struct LookupEntry* entry = &jit->lookup[lookupHash(key)];
+	entry->key = key;
+	entry->entry = block->entry;
+	addPages(jit, block);
+}
+
+// Whether the game keeps changing a word into other instructions as it runs.
+static bool reshaped(struct Jit* jit, int kind, uint32_t address) {
+	uint32_t offset = canonical(kind, address);
+	struct SmcPage* page = smcPage(jit, kind, offset, false);
+	return page && page->smcShapes[smcIndex(offset)] >= SPLIT_THRESHOLD;
+}
+
+// Rewritten code gets blocks of its own that are thrown away when it changes, as arqGBA's rewritten
+// Thumb code does.
+static bool alone(struct Jit* jit, int kind, uint32_t address) {
+	return reshaped(jit, kind, address);
+}
+
+// A block whose code was copied away and back again doesn't need recompiling.
+static struct Block* revive(struct DC* dc, uint32_t key) {
+	struct Jit* jit = dc->jit;
+	struct Block** prev = &jit->dormant[hashBlock(key)];
+	for (; *prev; prev = &(*prev)->dormantNext) {
+		struct Block* block = *prev;
+		if (blockKey(block->pc, block->user) != key) {
+			continue;
+		}
+		// A head's check left in a block that is no longer one would leave at its start forever.
+		if (block->idleHead != jitIsIdleHead(jit, key)) {
+			continue;
+		}
+		const uint8_t* code = codePointer(dc, block->pc);
+		if (!code || memcmp(code, block->bytes, block->bodyStop - block->start)) {
+			continue;
+		}
+		*prev = block->dormantNext;
+		block->valid = true;
+		countLive(jit, block, true);
+		noteWords(jit, block);
+		registerBlock(jit, block);
+		++jit->revived;
+		return block;
+	}
+	return NULL;
+}
+
+// The block ends where a mirror or the memory would wrap, so its range stays contiguous.
+static uint32_t mirrorMask(int kind) {
+	return codeKindSpan[kind] - 1;
+}
+
+// Decodes an instruction for compiling: what it is, its operands, and what the recompiler does with
+// it.
+void jitDecode(struct DC* dc, struct Inst* in, uint32_t address, uint16_t opcode, bool user, bool slot) {
+	(void) dc;
+	unsigned id = dcJitOpId(opcode);
+	memset(in, 0, sizeof(*in));
+	in->address = address;
+	in->opcode = opcode;
+	in->id = (uint8_t) id;
+	in->flags = (uint8_t) dcJitOpFlags(id);
+	in->clocks = (uint8_t) dcJitOpClocks(id);
+	in->n = (opcode >> 8) & 15;
+	in->m = (opcode >> 4) & 15;
+	in->slot = slot;
+	in->user = user;
+	in->delayed = in->flags & SH4_F_DELAYED;
+	int32_t simm = (int8_t) opcode;
+	int32_t uimm = opcode & 0xFF;
+	int32_t disp4 = opcode & 15;
+	in->kind = I_EXEC;
+	switch (id) {
+	case SH4_OP_MOVI:
+	case SH4_OP_ADDI:
+	case SH4_OP_CMPIM:
+		in->imm = simm;
+		in->kind = I_ALU;
+		break;
+	case SH4_OP_ANDI:
+	case SH4_OP_ORI:
+	case SH4_OP_XORI:
+	case SH4_OP_TSTI:
+		in->imm = uimm;
+		in->kind = I_ALU;
+		break;
+	case SH4_OP_MOVA:
+		in->target = ((address + 4) & ~3u) + (uint32_t) uimm * 4;
+		in->kind = I_ALU;
+		break;
+	case SH4_OP_MOV:
+	case SH4_OP_MOVT:
+	case SH4_OP_SWAPB:
+	case SH4_OP_SWAPW:
+	case SH4_OP_XTRCT:
+	case SH4_OP_ADD:
+	case SH4_OP_ADDC:
+	case SH4_OP_ADDV:
+	case SH4_OP_CMPEQ:
+	case SH4_OP_CMPHS:
+	case SH4_OP_CMPGE:
+	case SH4_OP_CMPHI:
+	case SH4_OP_CMPGT:
+	case SH4_OP_CMPPZ:
+	case SH4_OP_CMPPL:
+	case SH4_OP_CMPSTR:
+	case SH4_OP_DIV0S:
+	case SH4_OP_DIV0U:
+	case SH4_OP_DMULS:
+	case SH4_OP_DMULU:
+	case SH4_OP_DT:
+	case SH4_OP_EXTSB:
+	case SH4_OP_EXTSW:
+	case SH4_OP_EXTUB:
+	case SH4_OP_EXTUW:
+	case SH4_OP_MULL:
+	case SH4_OP_MULSW:
+	case SH4_OP_MULUW:
+	case SH4_OP_NEG:
+	case SH4_OP_NEGC:
+	case SH4_OP_SUB:
+	case SH4_OP_SUBC:
+	case SH4_OP_SUBV:
+	case SH4_OP_AND:
+	case SH4_OP_NOT:
+	case SH4_OP_OR:
+	case SH4_OP_TST:
+	case SH4_OP_XOR:
+	case SH4_OP_ROTL:
+	case SH4_OP_ROTR:
+	case SH4_OP_ROTCL:
+	case SH4_OP_ROTCR:
+	case SH4_OP_SHAD:
+	case SH4_OP_SHAL:
+	case SH4_OP_SHAR:
+	case SH4_OP_SHLD:
+	case SH4_OP_SHLL:
+	case SH4_OP_SHLR:
+	case SH4_OP_SHLL2:
+	case SH4_OP_SHLR2:
+	case SH4_OP_SHLL8:
+	case SH4_OP_SHLR8:
+	case SH4_OP_SHLL16:
+	case SH4_OP_SHLR16:
+	case SH4_OP_CLRMAC:
+	case SH4_OP_CLRS:
+	case SH4_OP_CLRT:
+	case SH4_OP_SETS:
+	case SH4_OP_SETT:
+	case SH4_OP_LDCGBR:
+	case SH4_OP_LDSMACH:
+	case SH4_OP_LDSMACL:
+	case SH4_OP_LDSPR:
+	case SH4_OP_NOP:
+	case SH4_OP_OCBI:
+	case SH4_OP_OCBP:
+	case SH4_OP_OCBWB:
+	case SH4_OP_STCGBR:
+	case SH4_OP_STSMACH:
+	case SH4_OP_STSMACL:
+	case SH4_OP_STSPR:
+	case SH4_OP_STCSR:
+		in->kind = I_ALU;
+		break;
+	case SH4_OP_MOVWPC:
+		in->target = address + 4 + (uint32_t) uimm * 2;
+		in->size = 2;
+		in->load = true;
+		in->kind = I_MEM;
+		break;
+	case SH4_OP_MOVLPC:
+		in->target = ((address + 4) & ~3u) + (uint32_t) uimm * 4;
+		in->size = 4;
+		in->load = true;
+		in->kind = I_MEM;
+		break;
+	case SH4_OP_MOVBS:
+	case SH4_OP_MOVBM:
+	case SH4_OP_MOVBS0:
+		in->size = 1;
+		in->kind = I_MEM;
+		break;
+	case SH4_OP_MOVWS:
+	case SH4_OP_MOVWM:
+	case SH4_OP_MOVWS0:
+		in->size = 2;
+		in->kind = I_MEM;
+		break;
+	case SH4_OP_MOVLS:
+	case SH4_OP_MOVLM:
+	case SH4_OP_MOVLS0:
+	case SH4_OP_MOVCAL:
+	case SH4_OP_STCMGBR:
+	case SH4_OP_STSMMACH:
+	case SH4_OP_STSMMACL:
+	case SH4_OP_STSMPR:
+		in->size = 4;
+		in->kind = I_MEM;
+		break;
+	case SH4_OP_MOVBL:
+	case SH4_OP_MOVBP:
+	case SH4_OP_MOVBL0:
+		in->size = 1;
+		in->load = true;
+		in->kind = I_MEM;
+		break;
+	case SH4_OP_MOVWL:
+	case SH4_OP_MOVWP:
+	case SH4_OP_MOVWL0:
+		in->size = 2;
+		in->load = true;
+		in->kind = I_MEM;
+		break;
+	case SH4_OP_MOVLL:
+	case SH4_OP_MOVLP:
+	case SH4_OP_MOVLL0:
+	case SH4_OP_LDCMGBR:
+	case SH4_OP_LDSMMACH:
+	case SH4_OP_LDSMMACL:
+	case SH4_OP_LDSMPR:
+		in->size = 4;
+		in->load = true;
+		in->kind = I_MEM;
+		break;
+	case SH4_OP_MOVBS4:
+		in->imm = disp4;
+		in->size = 1;
+		in->kind = I_MEM;
+		break;
+	case SH4_OP_MOVWS4:
+		in->imm = disp4 * 2;
+		in->size = 2;
+		in->kind = I_MEM;
+		break;
+	case SH4_OP_MOVLS4:
+		in->imm = disp4 * 4;
+		in->size = 4;
+		in->kind = I_MEM;
+		break;
+	case SH4_OP_MOVBL4:
+		in->imm = disp4;
+		in->size = 1;
+		in->load = true;
+		in->kind = I_MEM;
+		break;
+	case SH4_OP_MOVWL4:
+		in->imm = disp4 * 2;
+		in->size = 2;
+		in->load = true;
+		in->kind = I_MEM;
+		break;
+	case SH4_OP_MOVLL4:
+		in->imm = disp4 * 4;
+		in->size = 4;
+		in->load = true;
+		in->kind = I_MEM;
+		break;
+	case SH4_OP_MOVBSG:
+	case SH4_OP_MOVWSG:
+	case SH4_OP_MOVLSG:
+	case SH4_OP_MOVBLG:
+	case SH4_OP_MOVWLG:
+	case SH4_OP_MOVLLG: {
+		static const uint8_t sizes[3] = { 1, 2, 4 };
+		unsigned which = (id - SH4_OP_MOVBSG) % 3;
+		in->size = sizes[which];
+		in->imm = uimm * in->size;
+		in->load = id >= SH4_OP_MOVBLG;
+		in->kind = I_MEM;
+		break;
+	}
+	case SH4_OP_BF:
+	case SH4_OP_BT:
+	case SH4_OP_BFS:
+	case SH4_OP_BTS:
+		in->target = address + 4 + (uint32_t) simm * 2;
+		in->kind = I_BRANCH;
+		break;
+	case SH4_OP_BRA:
+	case SH4_OP_BSR:
+		in->target = address + 4 + ((uint32_t) ((int32_t) ((uint32_t) opcode << 20) >> 20) << 1);
+		in->kind = I_BRANCH;
+		break;
+	case SH4_OP_BRAF:
+	case SH4_OP_BSRF:
+	case SH4_OP_JMP:
+	case SH4_OP_JSR:
+	case SH4_OP_RTS:
+		in->kind = I_BRANCH;
+		break;
+	case SH4_OP_LDCSR:
+	case SH4_OP_LDCMSR:
+		in->kind = I_SYSTEM;
+		break;
+	case SH4_OP_ILLEGAL:
+	case SH4_OP_RTE:
+	case SH4_OP_TRAPA:
+	case SH4_OP_SLEEP:
+		in->kind = I_STEP;
+		break;
+	default:
+		break;
+	}
+	// What is illegal here is the exact CPU's to raise: a privileged instruction in user mode, and
+	// in a delay slot a branch or anything that reads the PC.
+	if ((user && (in->flags & SH4_F_PRIV)) || (slot && (in->flags & (SH4_F_DELAYED | SH4_F_JUMP | SH4_F_PCREL)))) {
+		in->kind = I_STEP;
+	}
+	if (debug.stepMask & (1 << in->kind)) {
+		in->kind = I_STEP;
+	}
+}
+
+// parent: for a block's careful copy, the block itself, whose instructions it compiles the same
+// way.
+static void idleSpan(struct Jit* jit, const struct Block* block, const struct Inst* last);
+
+// A block's last unit: a branch, or what is left to the exact CPU or writes SR.
+static bool endsBlock(const struct Inst* in) {
+	return in->kind == I_BRANCH || in->kind == I_STEP || in->kind == I_SYSTEM;
+}
+
+// Whether a delayed branch's slot is compiled with it: what is compiled inline or run by
+// jitHelperExecute. Anything else leaves the pair to the exact CPU.
+static bool slotCompiled(const struct Inst* slot) {
+	return slot->kind == I_ALU || slot->kind == I_MEM || slot->kind == I_EXEC;
+}
+
+static struct Block* compileBlock(struct DC* dc, uint32_t pc, bool user, const struct Block* parent) {
+	bool careful = parent != NULL;
+	uint32_t limit = careful ? parent->end : 0;
+	struct Jit* jit = dc->jit;
+	struct Inst insts[MAX_BLOCK_INSTS];
+	int kind = codeKindOf(dc, pc);
+	uint32_t mask = mirrorMask(kind);
+	int count = 0;
+	uint32_t address = pc;
+	// A delayed branch's slot follows it in the block, so there is always room for one more.
+	while (count < MAX_BLOCK_INSTS - 1) {
+		struct Inst* in = &insts[count];
+		jitDecode(dc, in, address, dcJitFetch(dc, address), user, false);
+		++count;
+		address += 2;
+		if (in->kind == I_BRANCH && in->delayed) {
+			struct Inst* slot = &insts[count];
+			bool here = codeKindOf(dc, address) == kind && !((address ^ pc) & ~mask);
+			if (here) {
+				jitDecode(dc, slot, address, dcJitFetch(dc, address), user, true);
+			}
+			if (!here || !slotCompiled(slot)) {
+				in->kind = I_STEP;
+			} else {
+				++count;
+				address += 2;
+			}
+		}
+		if (endsBlock(in)) {
+			break;
+		}
+		if (codeKindOf(dc, address) != kind || ((address ^ pc) & ~mask) || address == limit) {
+			break;
+		}
+		if (!careful && (address & 3) == 0 && (alone(jit, kind, address) || alone(jit, kind, address - 4))) {
+			break;
+		}
+	}
+	uint32_t end = pc + (uint32_t) count * 2;
+
+	struct Block* block = calloc(1, sizeof(*block));
+	if (!block) {
+		return NULL;
+	}
+	block->pc = pc;
+	block->end = end;
+	block->user = user;
+	block->careful = careful;
+	block->count = count;
+	block->codeKind = kind;
+	block->start = canonical(kind, pc);
+	block->bodyStop = block->start + (uint32_t) count * 2;
+	block->stop = block->bodyStop;
+	noteWords(jit, block);
+	block->valid = true;
+	block->idleHead = jitIsIdleHead(jit, blockKey(pc, user));
+	if (careful) {
+		block->entries = calloc((size_t) count, sizeof(*block->entries));
+	}
+
+	// A full code memory reclaims a slot to make room, but not the one the block this copies is in.
+	jit->pinned = parent;
+	bool const compiled = backendCompile(jit, block, insts, count);
+	jit->pinned = NULL;
+	if (!compiled) {
+		free(block->sites);
+		free(block->out);
+		free(block->entries);
+		free(block);
+		return NULL;
+	}
+	int last = count - 1;
+	if (last > 0 && insts[last].slot) {
+		--last;
+	}
+	idleSpan(jit, block, &insts[last]);
+	addRanges(jit, block);
+	countLive(jit, block, true);
+	block->allNext = jit->allBlocks;
+	block->allPrev = NULL;
+	if (jit->allBlocks) {
+		jit->allBlocks->allPrev = block;
+	}
+	jit->allBlocks = block;
+	if (careful) {
+		// A careful copy is reached only from its block's checks, but is thrown away with the code
+		// like any block.
+		addPages(jit, block);
+	} else {
+		block->cached = true;
+		if (kind == CODE_RAM) {
+			block->bytes = malloc(block->bodyStop - block->start);
+			if (block->bytes) {
+				memcpy(block->bytes, codePointer(dc, pc), block->bodyStop - block->start);
+			}
+		}
+		registerBlock(jit, block);
+	}
+	++jit->compiled;
+	if (debug.dumpDir) {
+		char path[512];
+		snprintf(path, sizeof(path), "%s/%08X%s%s.bin", debug.dumpDir, pc, user ? "u" : "p", careful ? "c" : "");
+		FILE* f = fopen(path, "wb");
+		if (f) {
+			const uint8_t* stop = block->cold && backendColdSide(jit, block->entry) ? jit->coldNext : jit->codeNext;
+			fwrite(block->entry, 1, (size_t) (stop - block->entry), f);
+			fclose(f);
+		}
+	}
+	return block;
+}
+
+// With ARQDC_PERFMAP set, writes each piece of compiled code's address and name to a perf map
+// file, so a profile shows guest blocks by address.
+void jitNameCode(const void* start, const void* end, const char* name) {
+	FILE* const map = debug.perfMap;
+	if (map && end > start) {
+		fprintf(map, "%lx %lx %s\n", (unsigned long) (uintptr_t) start, (unsigned long) ((const uint8_t*) end - (const uint8_t*) start), name);
+		fflush(map);
+	}
+}
+
+// A block's two pieces: its body and its cold part.
+void jitNameBlock(const struct Block* block, const void* bodyEnd, const void* cold, const void* end) {
+	char name[32];
+	snprintf(name, sizeof(name), "b%08X%s%s", block->pc, block->user ? "u" : "p", block->careful ? "c" : "");
+	jitNameCode(block->entry, bodyEnd, name);
+	strcat(name, ".cold");
+	jitNameCode(cold, end, name);
+}
+
+enum {
+	// Times a block's start is stepped through before it's compiled (arqGBA's figure).
+	COMPILE_AFTER = 2,
+	// The same once the frame has used up its time for compiling, on hosts that budget it (arqGBA's
+	// 3DS build; none of arqDC's yet).
+	COMPILE_AFTER_BUSY = 4,
+};
+
+// Whether compiling has used up its time in this frame.
+static bool compileBusy(void) {
+	return false;
+}
+
+// Times a block's start is stepped through before it's compiled, as things are.
+static int compileAfter(void) {
+	return compileBusy() ? COMPILE_AFTER_BUSY : COMPILE_AFTER;
+}
+
+// Returns the block for a PC: an existing one, one brought back unchanged from before a rewrite, or
+// a new one.
+static struct Block* getBlock(struct DC* dc, uint32_t pc, bool user) {
+	struct Jit* jit = dc->jit;
+	uint32_t key = blockKey(pc, user);
+	struct Block* block = findBlock(jit, key);
+	if (block) {
+		return block;
+	}
+	block = revive(dc, key);
+	if (block) {
+		return block;
+	}
+	// Code met for the first times is stepped through, and compiled when it comes round again: much
+	// of what a game runs as it loads runs once, and compiling costs as much as stepping through a
+	// block a hundred times. The exact CPU then steps to the end of the block without looking each
+	// instruction up.
+	uint8_t* seen = &jit->seenCount[lookupHash(key)];
+	if (*seen < compileAfter()) {
+		++*seen;
+		++jit->deferred;
+		jit->coldPc = pc;
+		jit->coldUser = user;
+		jit->coldLeft = MAX_BLOCK_INSTS;
+		return NULL;
+	}
+	block = compileBlock(dc, pc, user, NULL);
+	if (!block) {
+		++jit->flushReasons[1];
+		jitFlush(dc);
+		block = compileBlock(dc, pc, user, NULL);
+	}
+	return block;
+}
+
+enum {
+	// Events that fall inside a block, within CAREFUL_FRAMES frames, before it gets a careful copy,
+	// and the share of the code memory careful copies may take between flushes (arqGBA's figures).
+	CAREFUL_AFTER = 8,
+	CAREFUL_FRAMES = 60,
+	CAREFUL_SHARE = 3,
+};
+
+// Whether careful copies have taken their share of the code memory since it was last emptied.
+static bool carefulFull(const struct Jit* jit) {
+	return jit->carefulBytes - jit->carefulAtFlush > jit->codeSize / CAREFUL_SHARE;
+}
+
+// Returns a block's careful copy, compiled the first time one of its checks fires, or NULL if
+// there's no room before the next flush.
+static struct Block* twinOf(struct DC* dc, struct Block* block) {
+	if (block->twin && !block->twin->valid) {
+		block->twin->parent = NULL;
+		block->twin = NULL;
+	}
+	if (!block->twin) {
+		block->twin = compileBlock(dc, block->pc, block->user, block);
+		if (block->twin) {
+			block->twin->parent = block;
+		}
+	}
+	return block->twin;
+}
+
+// Patches a block's exit to jump straight to its target, now that the target exists.
+static void linkExit(struct Jit* jit, struct Link* link, struct Block* target) {
+	(void) jit;
+	if (!link->from->valid || link->to || !target->valid) {
+		return;
+	}
+	if (link->careful && (link->index >= target->count || !target->entries[link->index])) {
+		return;
+	}
+	link->to = target;
+	link->nextIncoming = target->incoming;
+	target->incoming = link;
+	backendPatchJump(link->site, link->careful ? target->entries[link->index] : target->entry);
+}
+
+// Whether there is memory at a PC to compile from: the boot ROM or RAM, at an address the CPU can
+// fetch from in its mode.
+static bool compilable(struct DC* dc, uint32_t pc, bool user) {
+	if ((pc & 1) || (user && pc >= 0x80000000)) {
+		return false;
+	}
+	return codeKindOf(dc, pc) != CODE_NONE;
+}
+
+// Compiled code assumes nothing waits at the instruction boundary it starts at: no interrupt to
+// take, no reset, the CPU awake.
+static bool compiledMayRun(struct DC* dc, uint32_t pc, bool user) {
+	return !dc->cpu.sleeping && !dc->resetPending && !dcJitInterruptDue(dc) && compilable(dc, pc, user);
+}
+
+// One instruction on the exact CPU, with the events around it. An interrupt it takes comes back to
+// where it was taken: compiled code is not compiled from there when the CPU gets back (jitRunLoop).
+static void step(struct DC* dc) {
+	struct SH4* S = &dc->cpu;
+	uint32_t spc = S->regs.spc;
+	bool blocked = S->regs.sr & SH4_SR_BL;
+	dcJitStep(dc);
+	if (!blocked && (S->regs.sr & SH4_SR_BL) && S->regs.spc != spc && S->regs.pc - S->regs.vbr - 0x600 < 0x100) {
+		dc->jit->irqReturn = S->regs.spc;
+	}
+}
+
+// Idle loops.
+
+// What a waiting loop may read: RAM and the boot ROM, whose contents only the CPU and DMA change.
+static bool idleReadable(struct DC* dc, uint32_t address, int size) {
+	(void) size;
+	return codeKindOf(dc, address) != CODE_NONE;
+}
+
+static uint32_t idlePeek(struct DC* dc, uint32_t address, int size) {
+	int kind = codeKindOf(dc, address);
+	const uint8_t* p = (kind == CODE_RAM ? dc->ram : dc->bios) + canonical(kind, address);
+	switch (size) {
+	case 4: {
+		uint32_t v;
+		memcpy(&v, p, 4);
+		return v;
+	}
+	case 2: {
+		uint16_t v;
+		memcpy(&v, p, 2);
+		return v;
+	}
+	default:
+		return *p;
+	}
+}
+
+static bool idleOverlaps(const struct IdleRead* a, uint32_t address, int size) {
+	return address < a->address + (uint32_t) a->size && a->address < address + (uint32_t) size;
+}
+
+// Each time round's reads and writes, in order; the two times round must match.
+static void idleLog(struct DC* dc, uint32_t address, int size, uint32_t value, bool write) {
+	struct Jit* jit = dc->jit;
+	int lap = jit->idleLap - 1;
+	if (lap < 0) {
+		return;
+	}
+	if (jit->idleAccesses[lap] == IDLE_ACCESSES) {
+		jit->idleBad = true;
+		return;
+	}
+	jit->idleAccess[lap][jit->idleAccesses[lap]++] = (struct IdleAccess) { address & (uint32_t) -size, value, size, write };
+}
+
+void jitIdleRead(struct DC* dc, uint32_t address, int size, uint32_t value) {
+	if (!idleReadable(dc, address, size)) {
+		dc->jit->idleBad = true;
+		return;
+	}
+	// The boot ROM doesn't change.
+	if (codeKindOf(dc, address) == CODE_RAM) {
+		idleLog(dc, address, size, value, false);
+	}
+}
+
+// Writes go to RAM.
+void jitIdleWrite(struct DC* dc, uint32_t address, uint32_t value, int size) {
+	if (codeKindOf(dc, address) != CODE_RAM) {
+		dc->jit->idleBad = true;
+		return;
+	}
+	if (size < 4) {
+		value &= (1u << (size * 8)) - 1;
+	}
+	idleLog(dc, address, size, value, true);
+}
+
+void jitIdleOther(struct DC* dc) {
+	if (dc->jit) {
+		dc->jit->idleBad = true;
+	}
+}
+
+// From the second time round: what it reads without having written it first, to check on arrival,
+// and what each address it writes is left holding, to write when skipping.
+static bool idleSummarize(struct Jit* jit, struct IdleLoop* loop) {
+	const struct IdleAccess* log = jit->idleAccess[1];
+	int count = jit->idleAccesses[1];
+	loop->reads = 0;
+	loop->writes = 0;
+	for (int i = 0; i < count; ++i) {
+		struct IdleRead access = { log[i].address, log[i].value, log[i].size };
+		if (log[i].write) {
+			int w = 0;
+			while (w < loop->writes && !(loop->write[w].address == access.address && loop->write[w].size == access.size)) {
+				++w;
+			}
+			for (int o = 0; o < loop->writes; ++o) {
+				// A narrower or wider write over another would need the two merged, which isn't
+				// handled.
+				if (o != w && idleOverlaps(&loop->write[o], access.address, access.size)) {
+					return false;
+				}
+			}
+			if (w == loop->writes) {
+				if (loop->writes == IDLE_READS) {
+					return false;
+				}
+				++loop->writes;
+			}
+			loop->write[w] = access;
+			continue;
+		}
+		bool own = false;
+		for (int w = 0; w < loop->writes && !own; ++w) {
+			own = idleOverlaps(&loop->write[w], access.address, access.size);
+		}
+		if (own) {
+			continue;
+		}
+		if (loop->reads == IDLE_READS) {
+			return false;
+		}
+		loop->read[loop->reads++] = access;
+	}
+	return true;
+}
+
+// What a time round depends on: the registers.
+static void idleCapture(struct DC* dc, struct IdleState* s) {
+	memcpy(&s->regs, &dc->cpu.regs, sizeof(s->regs));
+}
+
+static uint32_t idleHash(const struct IdleState* s) {
+	uint32_t words[sizeof(*s) / 4];
+	memcpy(words, s, sizeof(words));
+	uint32_t h = 2166136261u;
+	for (size_t i = 0; i < sizeof(*s) / 4; ++i) {
+		h = (h ^ words[i]) * 16777619u;
+	}
+	return h;
+}
+
+// Skips the times round that end before the next event: their writes are made and their cycles
+// counted.
+static void idleSkip(struct DC* dc, const struct IdleLoop* loop) {
+	struct SH4* S = &dc->cpu;
+	int64_t room = (int64_t) (S->nextEvent - S->cycles);
+	if (room <= loop->period) {
+		return;
+	}
+	for (int i = 0; i < loop->writes; ++i) {
+		const struct IdleRead* w = &loop->write[i];
+		dcJitWrite(dc, w->address, w->size, w->value);
+	}
+	int64_t add = (room - 1) / loop->period * loop->period;
+	S->cycles += (uint64_t) add;
+}
+
+// Goes round from here twice with the exact CPU; it's a loop if the two times round match.
+static void idleProbe(struct DC* dc, const struct IdleState* start) {
+	struct Jit* jit = dc->jit;
+	struct SH4* S = &dc->cpu;
+	uint32_t runs = dc->eventRuns;
+	uint64_t from = S->cycles;
+	int32_t period = 0;
+	bool user = userMode(dc);
+	struct IdleState now;
+	jit->idleLap = 1;
+	jit->idleAccesses[0] = 0;
+	jit->idleAccesses[1] = 0;
+	jit->idleBad = false;
+	dc->idleProbing = true;
+	bool found = false;
+	int indirect = 0;
+	for (int i = 0; i < IDLE_PROBE_STEPS && !jit->idleBad; ++i) {
+		if (jit->idleLap == 2) {
+			unsigned id = dcJitOpId(dcJitFetch(dc, S->regs.pc));
+			indirect += id == SH4_OP_JMP || id == SH4_OP_JSR || id == SH4_OP_RTS || id == SH4_OP_BRAF || id == SH4_OP_BSRF;
+		}
+		step(dc);
+		if (dc->eventRuns != runs || S->sleeping || dc->resetPending || ((S->regs.sr ^ start->regs.sr) & (SH4_SR_MD | SH4_SR_RB | SH4_SR_BL))) {
+			break;
+		}
+		if (!compilable(dc, S->regs.pc, user)) {
+			break;
+		}
+		if (S->regs.pc != start->regs.pc) {
+			continue;
+		}
+		idleCapture(dc, &now);
+		if (memcmp(&now, start, sizeof(now))) {
+			continue;
+		}
+		if (jit->idleLap == 1) {
+			period = (int32_t) (S->cycles - from);
+			from = S->cycles;
+			jit->idleLap = 2;
+			continue;
+		}
+		// A loop with no indirect branch costs compiled code little to go round, less than leaving
+		// for the run loop after each event would.
+		found = !jit->idleBad && indirect && (int32_t) (S->cycles - from) == period && jit->idleAccesses[0] == jit->idleAccesses[1];
+		for (int a = 0; a < jit->idleAccesses[0] && found; ++a) {
+			const struct IdleAccess* x = &jit->idleAccess[0][a];
+			const struct IdleAccess* y = &jit->idleAccess[1][a];
+			found = x->address == y->address && x->value == y->value && x->size == y->size && x->write == y->write;
+		}
+		break;
+	}
+	dc->idleProbing = false;
+	jit->idleLap = 0;
+	uint32_t hash = idleHash(start);
+	unsigned slot = hash & 255;
+	if (!found || period <= 0) {
+		if (jit->idleSeen[slot].fails < 6) {
+			++jit->idleSeen[slot].fails;
+		}
+		jit->idleSeen[slot].wait = (uint8_t) ((1 << jit->idleSeen[slot].fails) - 1);
+		return;
+	}
+	struct IdleLoop* loop = &jit->idleLoops[jit->idleNext];
+	if (!idleSummarize(jit, loop)) {
+		loop->valid = false;
+		return;
+	}
+	jit->idleSeen[slot].fails = 0;
+	jit->idleNext = (jit->idleNext + 1) % IDLE_LOOPS;
+	loop->valid = true;
+	loop->start = *start;
+	loop->period = period;
+}
+
+bool jitIsIdleHead(const struct Jit* jit, uint32_t key) {
+	for (int i = 0; i < IDLE_HEADS; ++i) {
+		if (jit->idleHeads[i].key == key) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// When recompiled, a block takes on or drops the start of an idle loop's head.
+static void idleRecompile(struct Jit* jit, uint32_t key) {
+	struct Block* block = findBlock(jit, key);
+	if (block) {
+		removeBlock(jit, block);
+	}
+}
+
+// Counts a probe or a skip at a head; one that keeps probing without ever skipping stops being a
+// head.
+static void idleHeadCount(struct Jit* jit, uint32_t pc, bool probe) {
+	uint32_t key = blockKey(pc, userMode(jit->dc));
+	for (int i = 0; i < IDLE_HEADS; ++i) {
+		if (jit->idleHeads[i].key != key) {
+			continue;
+		}
+		if (!probe) {
+			++jit->idleHeads[i].skips;
+		} else if (++jit->idleHeads[i].probes >= IDLE_GIVE_UP && !jit->idleHeads[i].skips) {
+			jit->idleHeads[i].key = 0;
+			jit->idleRejected[jit->idleRejectedNext] = key;
+			jit->idleRejectedNext = (jit->idleRejectedNext + 1) % IDLE_HEADS;
+			idleRecompile(jit, key);
+		}
+		return;
+	}
+}
+
+// A block ending in a branch back to an earlier block: a loop that may be idle. arqGBA takes a
+// plain B in cartridge code; here a BRA, in RAM or the boot ROM.
+static void idleSpan(struct Jit* jit, const struct Block* block, const struct Inst* last) {
+	if (last->kind != I_BRANCH || last->id != SH4_OP_BRA || last->target >= block->pc || last->address - last->target > IDLE_SPAN_BYTES) {
+		return;
+	}
+	uint32_t head = blockKey(last->target, block->user);
+	for (int i = 0; i < IDLE_SPANS; ++i) {
+		if (jit->idleSpans[i].head == head) {
+			return;
+		}
+	}
+	jit->idleSpans[jit->idleSpanNext].head = head;
+	jit->idleSpans[jit->idleSpanNext].end = blockKey(last->address, block->user);
+	jit->idleSpans[jit->idleSpanNext].hits = 0;
+	jit->idleSpans[jit->idleSpanNext].frame = 0;
+	jit->idleSpanNext = (jit->idleSpanNext + 1) % IDLE_SPANS;
+	++jit->idleSpanGen;
+}
+
+// Called when events ran in compiled code at block. If that happens often enough in a frame within
+// a loop's span, its head becomes an idle head, replacing the one that has skipped least.
+static void idleNote(struct Jit* jit, const struct Block* constBlock) {
+	struct Block* block = (struct Block*) constBlock;
+	if (block->idleSpanGen != jit->idleSpanGen) {
+		block->idleSpanGen = jit->idleSpanGen;
+		block->idleSpan = 0;
+		uint32_t key = blockKey(block->pc, block->user);
+		for (int i = 0; i < IDLE_SPANS; ++i) {
+			uint32_t head = jit->idleSpans[i].head;
+			if (head && key >= head && key <= jit->idleSpans[i].end && (key & 1) == (head & 1)) {
+				block->idleSpan = (uint8_t) (i + 1);
+				break;
+			}
+		}
+	}
+	if (!block->idleSpan) {
+		return;
+	}
+	__typeof__(jit->idleSpans[0])* span = &jit->idleSpans[block->idleSpan - 1];
+	if (span->frame != jit->frame) {
+		span->frame = jit->frame;
+		span->hits = 0;
+	}
+	if (++span->hits != IDLE_NOMINATE || jitIsIdleHead(jit, span->head)) {
+		return;
+	}
+	for (int i = 0; i < IDLE_HEADS; ++i) {
+		if (jit->idleRejected[i] == span->head) {
+			return;
+		}
+	}
+	int slot = 0;
+	for (int i = 1; i < IDLE_HEADS; ++i) {
+		if (jit->idleHeads[i].skips < jit->idleHeads[slot].skips) {
+			slot = i;
+		}
+	}
+	uint32_t old = jit->idleHeads[slot].key;
+	jit->idleHeads[slot].key = span->head;
+	jit->idleHeads[slot].probes = 0;
+	jit->idleHeads[slot].skips = 0;
+	if (old) {
+		idleRecompile(jit, old);
+	}
+	idleRecompile(jit, span->head);
+}
+
+// Called at a PC compiled code is about to run from. At a known idle loop's start, skips ahead; at
+// an unknown place, probes, unless probes there keep failing. Returns whether the CPU moved on.
+static bool idleCheck(struct DC* dc) {
+	struct Jit* jit = dc->jit;
+	struct SH4* S = &dc->cpu;
+	if (codeKindOf(dc, S->regs.pc) == CODE_NONE || S->nextEvent - S->cycles < 256) {
+		return false;
+	}
+	struct IdleState now;
+	bool captured = false;
+	for (int i = 0; i < IDLE_LOOPS; ++i) {
+		const struct IdleLoop* loop = &jit->idleLoops[i];
+		if (!loop->valid || loop->start.regs.pc != S->regs.pc) {
+			continue;
+		}
+		if (!captured) {
+			idleCapture(dc, &now);
+			captured = true;
+		}
+		if (memcmp(&now, &loop->start, sizeof(now))) {
+			continue;
+		}
+		bool same = true;
+		for (int r = 0; r < loop->reads && same; ++r) {
+			same = idlePeek(dc, loop->read[r].address, loop->read[r].size) == loop->read[r].value;
+		}
+		if (same) {
+			idleSkip(dc, loop);
+			idleHeadCount(jit, S->regs.pc, false);
+			return false;
+		}
+	}
+	if (!captured) {
+		idleCapture(dc, &now);
+	}
+	uint32_t hash = idleHash(&now);
+	unsigned slot = hash & 255;
+	if (jit->idleSeen[slot].hash != hash) {
+		jit->idleSeen[slot].hash = hash;
+		jit->idleSeen[slot].wait = 0;
+		jit->idleSeen[slot].fails = 0;
+		return false;
+	}
+	if (jit->idleSeen[slot].wait) {
+		--jit->idleSeen[slot].wait;
+		return false;
+	}
+	idleHeadCount(jit, S->regs.pc, true);
+	idleProbe(dc, &now);
+	return true;
+}
+
+// Runs compiled code where nothing can happen inside its instructions, and the exact CPU around
+// events, interrupts and anything else compiled code leaves to it.
+void jitRunLoop(struct DC* dc) {
+	struct Jit* jit = dc->jit;
+	struct SH4* S = &dc->cpu;
+	jit->frame = (uint32_t) dc->frames;
+	jit->fields = dc->holly.fields;
+	// A careful copy to continue in straight away, entered where its block's check fired.
+	void* resume = NULL;
+	uint32_t resumeKey = ~0u;
+	while (!frameOver(dc)) {
+		void* resumeHere = resume;
+		resume = NULL;
+		if (jit->stepping && S->cycles >= jit->stepUntil) {
+			jit->stepping = false;
+			jit->midResume = true;
+		}
+		if (jit->flushRequested) {
+			resumeHere = NULL;
+			jit->flushRequested = false;
+			++jit->flushReasons[0];
+			jitFlush(dc);
+		}
+		if (S->sleeping) {
+			dcJitStep(dc);
+			continue;
+		}
+		uint32_t pc = S->regs.pc;
+		bool user = userMode(dc);
+		uint32_t key = blockKey(pc, user);
+		// An idle head left for this keeps going until events run again, whether looked at or not.
+		bool head = jitIsIdleHead(jit, key);
+		if (head) {
+			dc->idleHeadRuns = dc->eventRuns;
+		}
+		// The rest of a block met for the first time (getBlock), while it runs on in a straight line.
+		if (jit->coldLeft && pc == jit->coldPc && user == jit->coldUser) {
+			--jit->coldLeft;
+			++jit->stepped;
+			step(dc);
+			jit->coldPc = S->regs.pc == pc + 2 || S->regs.pc == pc + 4 ? S->regs.pc : ~0u;
+			continue;
+		}
+		jit->coldLeft = 0;
+		if (jit->steps || jit->stepping || !compiledMayRun(dc, pc, user)) {
+			if (jit->steps) {
+				--jit->steps;
+			}
+			++jit->stepped;
+			step(dc);
+			continue;
+		}
+		if (head) {
+			bool stepped = idleCheck(dc);
+			dc->idleHeadRuns = dc->eventRuns;
+			if (stepped) {
+				continue;
+			}
+		}
+		struct LookupEntry* cached = &jit->lookup[lookupHash(key)];
+		void* entry = resumeHere && resumeKey == key ? resumeHere : cached->key == key ? cached->entry : NULL;
+		// Back from an interrupt or an event at whatever instruction it came in: compiled code
+		// that covers it carries on to its end on the exact CPU, rather than a block compiled from
+		// there.
+		bool const mid = jit->midResume || pc == jit->irqReturn;
+		jit->midResume = false;
+		if (pc == jit->irqReturn) {
+			jit->irqReturn = ~0u;
+		}
+		if (!entry && mid && !findBlock(jit, key)) {
+			const struct Block* within = blockWithin(jit, pc, user);
+			// The block's careful copy, if it has one, goes on from any of its instructions but a
+			// delay slot.
+			const struct Block* twin = within ? within->twin : NULL;
+			unsigned const index = within ? (pc - within->pc) / 2 : 0;
+			if (twin && twin->valid && index < (unsigned) twin->count && twin->entries[index]) {
+				entry = twin->entries[index];
+			} else if (within) {
+				jit->coldUser = user;
+				jit->coldLeft = (int) ((within->end - pc) / 2);
+				++jit->stepped;
+				++jit->midSteps;
+				step(dc);
+				jit->coldPc = S->regs.pc == pc + 2 || S->regs.pc == pc + 4 ? S->regs.pc : ~0u;
+				continue;
+			}
+		}
+		if (!entry) {
+			struct Block* block = getBlock(dc, pc, user);
+			if (!block) {
+				++jit->stepped;
+				step(dc);
+				if (jit->coldLeft) {
+					--jit->coldLeft;
+					jit->coldPc = S->regs.pc == pc + 2 || S->regs.pc == pc + 4 ? S->regs.pc : ~0u;
+				}
+				continue;
+			}
+			entry = block->entry;
+		}
+		// A waiting loop is skipped only after a time round entirely in compiled code.
+		dc->idleMark = 0;
+		dc->jitRunning = true;
+		int reason = jit->enter(dc, entry);
+		dc->jitRunning = false;
+		dc->siteValid = false;
+		++jit->exits[reason];
+		// A check stops before the event it saw; the exact CPU runs until that event has happened.
+		uint64_t seen = S->nextEvent;
+		uint32_t next = dc->exitPc & ~1u;
+		if (reason != EXIT_EXACT) {
+			S->regs.pc = next;
+		}
+		dc->jitFault = false;
+		// What the machine does after the last instruction compiled code ran, as dcRun() does it.
+		dcJitEvents(dc);
+		user = userMode(dc);
+		switch (reason) {
+		case EXIT_CHECK:
+			jit->stepUntil = seen;
+			jit->stepping = true;
+			jit->steps = 1;
+			break;
+		case EXIT_STEP:
+			// An access the exact CPU takes an exception for: it runs the instruction (and its branch,
+			// for a delay slot) again. So does what compiled code leaves to it at the end of a block.
+			jit->steps = 1;
+			break;
+		case EXIT_LOOKUP: {
+			// Another block took its slot, so it takes the slot back.
+			struct Block* target = findBlock(jit, blockKey(next, user));
+			if (target) {
+				struct LookupEntry* lookup = &jit->lookup[lookupHash(blockKey(next, user))];
+				lookup->key = blockKey(next, user);
+				lookup->entry = target->entry;
+			}
+			break;
+		}
+		case EXIT_LINK: {
+			struct Link* link = dc->exitLink;
+			if (link->careful) {
+				// An event falls inside the instructions after the check, so continue in the
+				// careful copy, once events have fallen in the block often enough for one (or
+				// there is room for it); the exact CPU steps to the event otherwise.
+				struct Block* twin = NULL;
+				bool const earned = link->from->twin || (link->from->checkFires >= CAREFUL_AFTER && !compileBusy() && !carefulFull(jit));
+				if (!earned) {
+					struct Block* from = link->from;
+					if (jit->frame - from->firesFrom > CAREFUL_FRAMES) {
+						from->checkFires = 0;
+						from->firesFrom = jit->frame;
+					}
+					if (from->checkFires < CAREFUL_AFTER) {
+						++from->checkFires;
+					}
+					++jit->carefulPutOff;
+				}
+				if (earned && !jit->flushRequested && link->from->valid) {
+					// Compiling may flush, or reclaim the code link is in.
+					uint64_t epoch = jit->codeEpoch;
+					twin = twinOf(dc, link->from);
+					if (twin && epoch == jit->codeEpoch && link->index < twin->count && twin->entries[link->index]) {
+						linkExit(jit, link, twin);
+						if (compiledMayRun(dc, next, user)) {
+							resume = twin->entries[link->index];
+							resumeKey = blockKey(next, user);
+						}
+						break;
+					}
+				}
+				jit->stepUntil = seen;
+				jit->stepping = true;
+				jit->steps = 1;
+				break;
+			}
+			// A block not met yet is left to the run loop, which steps through it the first time.
+			if (!jit->flushRequested && compilable(dc, next, user) &&
+			    (findBlock(jit, blockKey(next, user)) || jit->seenCount[lookupHash(blockKey(next, user))] >= compileAfter())) {
+				uint64_t epoch = jit->codeEpoch;
+				struct Block* target = getBlock(dc, next, user);
+				if (target && epoch == jit->codeEpoch && blockKey(next, user) == link->targetKey) {
+					linkExit(jit, link, target);
+				}
+			}
+			break;
+		}
+		}
+	}
+}
+
+// Instructions compiled code leaves to the exact CPU: those its decoder marks (exceptions, RTE,
+// SLEEP, what is illegal where it is).
+bool jitStepOnly(const struct Inst* in) {
+	return in->kind == I_STEP;
+}
+
+// Whether an instruction writes SR, which compiled code leaves to the exact CPU.
+bool jitSystem(const struct Inst* in) {
+	return in->kind == I_SYSTEM;
+}
+
+// A delayed branch that sets PR puts it back when its slot takes an exception, as the exact CPU
+// does: the exception returns to the branch, which sets it again.
+static void slotFailed(struct DC* dc, uint32_t branch) {
+	unsigned id = dcJitOpId(dcJitFetch(dc, branch));
+	if (id == SH4_OP_BSR || id == SH4_OP_BSRF || id == SH4_OP_JSR) {
+		dc->cpu.regs.pr = dc->jitPr;
+	}
+}
+
+// Runs an instruction compiled code leaves to sh4Execute(), which counts its clocks. Returns ~0 to
+// go on, or the block key the CPU goes on at after an exception.
+uint32_t jitHelperExecute(struct DC* dc, uint32_t opcode, uint32_t address) {
+	struct SH4* S = &dc->cpu;
+	bool slot = address & 1;
+	uint32_t pc = address & ~1u;
+	if (!dcJitExecute(dc, pc, (uint16_t) opcode, slot)) {
+		if (slot) {
+			slotFailed(dc, pc - 2);
+		}
+		return blockKey(S->regs.pc, userMode(dc));
+	}
+	// What it did may need the exact CPU next: an interrupt raised, a reset, code changed.
+	if (dcJitInterruptDue(dc) || dc->resetPending || dc->jit->flushRequested) {
+		yield(dc);
+	}
+	return ~0u;
+}
+
+// Runs an instruction that writes SR on the exact CPU, which counts its clocks. Returns the block
+// key to go on at (the mode may have changed), or JIT_EXACT for the exact CPU to take over at the
+// next instruction: for an interrupt SR now lets in, or a reset.
+uint32_t jitHelperSystem(struct DC* dc, uint32_t opcode, uint32_t address) {
+	struct SH4* S = &dc->cpu;
+	bool ok = dcJitExecute(dc, address, (uint16_t) opcode, false);
+	if (ok && (dcJitInterruptDue(dc) || dc->resetPending || dc->jit->flushRequested)) {
+		return JIT_EXACT;
+	}
+	return blockKey(S->regs.pc, userMode(dc));
+}
+
+// Whether compiled code can go on at pc after the exact CPU ran.
+static bool continuable(struct DC* dc, uint32_t pc, bool user) {
+	return compiledMayRun(dc, pc, user);
+}
+
+// Whether compiled code can go on at an instruction boundary in block.
+static bool boundaryOk(struct DC* dc, const struct Block* block) {
+	struct SH4* S = &dc->cpu;
+	return block->valid && !dc->jit->flushRequested && !frameOver(dc) && !dc->resetPending && !S->sleeping && !dcJitInterruptDue(dc);
+}
+
+// Whether an interrupt to take is all that stops compiled code going on at a boundary in block. The
+// exact CPU then takes it there (jitHelperStepOne), as the run loop would after compiled code left,
+// and compiled code carries on in the handler.
+static bool onlyInterrupt(struct DC* dc, const struct Block* block) {
+	struct SH4* S = &dc->cpu;
+	return dcJitInterruptDue(dc) && block->valid && !dc->jit->flushRequested && !frameOver(dc) && !dc->resetPending && !S->sleeping;
+}
+
+// A careful copy's check at an instruction boundary in block, which fires when events are due there:
+// they run, as the exact CPU runs them between instructions (the machine's after the last, the CPU's
+// modules' before the next). Then compiled code goes on, or the exact CPU takes an interrupt and
+// compiled code goes on after it, or compiled code leaves.
+int jitHelperCareful(struct DC* dc, const struct Block* block) {
+	if (frameOver(dc)) {
+		return CAREFUL_LEAVE;
+	}
+	if (dcJitBoundary(dc)) {
+		idleNote(dc->jit, block);
+	}
+	if (boundaryOk(dc, block)) {
+		return CAREFUL_RUN;
+	}
+	return onlyInterrupt(dc, block) ? CAREFUL_STEP : CAREFUL_LEAVE;
+}
+
+// Called when compiled code leaves an instruction to the exact CPU, or a careful copy's check finds
+// an interrupt to take before the instruction at pc. The exact CPU runs it, and any after it compiled
+// code can't, then returns the block key to go on at, or ~0 to leave the state to the run loop.
+uint32_t jitHelperStepOne(struct DC* dc, uint32_t pc) {
+	struct Jit* jit = dc->jit;
+	struct SH4* S = &dc->cpu;
+	S->regs.pc = pc;
+	dc->jitRunning = false;
+	dc->siteValid = false;
+	dc->idleMark = 0;
+	for (int i = 0; i < 8; ++i) {
+		// The run loop returns at the end of a frame, and handles a flush and a sleeping CPU.
+		if (S->sleeping || jit->flushRequested || frameOver(dc) || dc->resetPending) {
+			return ~0u;
+		}
+		++jit->carefulSteps;
+		step(dc);
+		uint32_t next = S->regs.pc;
+		bool user = userMode(dc);
+		if (!S->sleeping && !jit->flushRequested && !frameOver(dc) && continuable(dc, next, user)) {
+			dc->jitRunning = true;
+			return blockKey(next, user);
+		}
+	}
+	return ~0u;
+}
+
+static void printStats(const struct Jit* jit) {
+	fprintf(stderr, "jit: %llu compiled (%llu careful), %llu revived, %llu flushes (%llu requested, %llu full), %llu slots reclaimed\n",
+	        (unsigned long long) jit->compiled, (unsigned long long) jit->carefulCompiles, (unsigned long long) jit->revived,
+	        (unsigned long long) jit->flushes, (unsigned long long) jit->flushReasons[0], (unsigned long long) jit->flushReasons[1],
+	        (unsigned long long) jit->reclaims);
+	fprintf(stderr, "jit code: %llu KiB laid out, %llu KiB at most in use, %llu KiB bodies, %llu KiB cold, %llu KiB careful\n",
+	        (unsigned long long) (jitCodeUsed(jit->dc, NULL) >> 10), (unsigned long long) (jit->peakLiveBytes >> 10),
+	        (unsigned long long) (jit->hotBytes >> 10), (unsigned long long) (jit->coldBytes >> 10), (unsigned long long) (jit->carefulBytes >> 10));
+	fprintf(stderr, "jit: %llu code writes, %llu invalidating, %llu faults; exits %llu check %llu lookup %llu link %llu step %llu exact\n",
+	        (unsigned long long) jit->codeWrites, (unsigned long long) jit->invalidations, (unsigned long long) jit->faults,
+	        (unsigned long long) jit->exits[EXIT_CHECK], (unsigned long long) jit->exits[EXIT_LOOKUP], (unsigned long long) jit->exits[EXIT_LINK],
+	        (unsigned long long) jit->exits[EXIT_STEP], (unsigned long long) jit->exits[EXIT_EXACT]);
+	fprintf(stderr, "jit: %llu instructions stepped (%llu mid-block), %llu by careful checks, %llu block starts put off, %llu careful copies put off\n",
+	        (unsigned long long) jit->stepped, (unsigned long long) jit->midSteps, (unsigned long long) jit->carefulSteps,
+	        (unsigned long long) jit->deferred, (unsigned long long) jit->carefulPutOff);
+}
+
+// An eighth of the RAM the system reports, in whole MiB, from CODE_SIZE_MIN to CODE_SIZE (arqGBA's
+// rule). Nothing is in memory until a game fills it.
+static size_t codeSizeFor(void) {
+	long const pages = sysconf(_SC_PHYS_PAGES);
+	long const pageSize = sysconf(_SC_PAGESIZE);
+	if (pages <= 0 || pageSize <= 0) {
+		return CODE_SIZE_MIN;
+	}
+	uint64_t const eighth = (uint64_t) pages * (uint64_t) pageSize / 8 & ~(uint64_t) ((1 << 20) - 1);
+	return eighth < CODE_SIZE_MIN ? CODE_SIZE_MIN : eighth > CODE_SIZE ? CODE_SIZE : (size_t) eighth;
+}
+
+// Maps the code memory, writable and executable, and has the backend emit its shared routines.
+bool jitInit(struct DC* dc) {
+	readDebugSettings();
+	struct Jit* jit = calloc(1, sizeof(*jit));
+	if (!jit) {
+		return false;
+	}
+	jit->dc = dc;
+	dc->jit = jit;
+	jit->irqReturn = ~0u;
+	jit->codeSize = codeSizeFor();
+	if (debug.codeMb >= 4 && (size_t) debug.codeMb << 20 < jit->codeSize) {
+		jit->codeSize = (size_t) debug.codeMb << 20;
+	}
+	jit->code = mmap(NULL, jit->codeSize, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (jit->code == MAP_FAILED) {
+		free(jit);
+		dc->jit = NULL;
+		return false;
+	}
+	jit->codeEnd = jit->code + jit->codeSize;
+	jit->markCap = (int) (jit->codeSize >> 20) * MARKS_PER_MIB;
+	jit->marks = calloc((size_t) jit->markCap, sizeof(*jit->marks));
+	jit->lookup = calloc(LOOKUP_SIZE, sizeof(*jit->lookup));
+	if (!jit->marks || !jit->lookup) {
+		jitDeinit(dc);
+		return false;
+	}
+	for (int i = 0; i < LOOKUP_SIZE; ++i) {
+		jit->lookup[i].key = ~0u;
+	}
+	dc->lookup = jit->lookup;
+	for (int kind = 0; kind < CODE_KINDS; ++kind) {
+		if (codeKindSpan[kind]) {
+			jit->pageCount[kind] = codeKindSpan[kind] >> PAGE_SHIFT;
+			jit->pages[kind] = calloc(jit->pageCount[kind], sizeof(struct PageNode*));
+			if (!jit->pages[kind]) {
+				jitDeinit(dc);
+				return false;
+			}
+		}
+	}
+	jit->codeNext = jit->code;
+	if (!backendInit(jit)) {
+		jitDeinit(dc);
+		return false;
+	}
+	jit->codeStart = jit->codeNext;
+	jit->slotCount = (int) ((size_t) (jit->codeEnd - jit->codeStart) / JIT_SLOT);
+	jit->slots = calloc((size_t) (jit->slotCount ? jit->slotCount : 1), sizeof(*jit->slots));
+	if (!jit->slots) {
+		jitDeinit(dc);
+		return false;
+	}
+	// The miss path exists now
+	for (int i = 0; i < LOOKUP_SIZE; ++i) {
+		emptyLookup(jit, &jit->lookup[i]);
+	}
+	memset(dc->ramCode, 0, sizeof(dc->ramCode));
+	backendReset(jit);
+	return true;
+}
+
+// Frees everything jitInit and compiling allocated.
+void jitDeinit(struct DC* dc) {
+	struct Jit* jit = dc->jit;
+	if (!jit) {
+		return;
+	}
+	if (getenv("ARQDC_STATS")) {
+		printStats(jit);
+	}
+	freeAll(jit);
+	for (int kind = 0; kind < CODE_KINDS; ++kind) {
+		free(jit->pages[kind]);
+	}
+	for (int i = 0; i < SMC_PAGES; ++i) {
+		free(jit->smc[i]);
+	}
+	free(jit->lookup);
+	free(jit->marks);
+	for (int i = 0; i < jit->slotCount; ++i) {
+		free(jit->slots[i].hot);
+		free(jit->slots[i].cold);
+	}
+	free(jit->slots);
+	free(jit->evicted);
+	free(jit->evictPages);
+	if (jit->code && jit->code != MAP_FAILED) {
+		munmap(jit->code, jit->codeSize);
+	}
+	free(jit);
+	dc->jit = NULL;
+	dc->lookup = NULL;
+	memset(dc->ramCode, 0, sizeof(dc->ramCode));
+}

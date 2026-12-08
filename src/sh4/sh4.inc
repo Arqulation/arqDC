@@ -21,6 +21,8 @@
 //   SH4_PORT_A(S), SH4_SERIAL_OUT(S, byte)       port A's pins and the SCIF's output (see sh4mod.inc)
 //   SH4_SQ_BURST(S, address, data)              a store queue's 32 bytes sent out by PREF (default: 8 writes)
 //   SH4_ON_EXCEPTION(S, code)                   called as a general exception is taken (for debuggers and tests)
+//   SH4_ON_OTHER(S)                             called for a data access that doesn't reach the bus: P4 and
+//                                               the operand cache's RAM (for the recompiler's idle loops)
 //   SH4_FLAT                                    the bus sees every address as the program gives it: no
 //                                               P4, no masking to 29 bits, no alignment or user-mode checks
 //                                               (for the instruction tests, which model memory that way)
@@ -44,6 +46,9 @@
 #endif
 #ifndef SH4_ON_EXCEPTION
 #define SH4_ON_EXCEPTION(S, code) ((void) 0)
+#endif
+#ifndef SH4_ON_OTHER
+#define SH4_ON_OTHER(S) ((void) 0)
 #endif
 
 // ---- The instructions' table
@@ -215,6 +220,11 @@ static inline bool sh4Interrupt(struct SH4* S, uint32_t intevt, unsigned level) 
 
 #ifdef SH4_FLAT
 
+static inline bool sh4DataFaults(const struct SH4* S, uint32_t a, unsigned size) {
+	(void) S, (void) a, (void) size;
+	return false;
+}
+
 static inline bool sh4DataOk(struct SH4* S, uint32_t a, unsigned size, bool write) {
 	(void) S, (void) a, (void) size, (void) write;
 	return true;
@@ -234,9 +244,13 @@ static inline bool sh4DataOk(struct SH4* S, uint32_t a, unsigned size, bool writ
 
 // A data access's address checked (3.3 and 5.6): aligned to its size, and in user mode below
 // H'80000000 or in the store queues' area while MMUCR.SQMD allows it. Otherwise an address error.
-static inline bool sh4DataOk(struct SH4* S, uint32_t a, unsigned size, bool write) {
+static inline bool sh4DataFaults(const struct SH4* S, uint32_t a, unsigned size) {
 	bool user = !(S->regs.sr & SH4_SR_MD);
-	if ((a & (size - 1)) || (user && a >= 0x80000000 && !((a >> 26) == 0x38 && !(S->mmucr & 0x200)))) {
+	return (a & (size - 1)) || (user && a >= 0x80000000 && !((a >> 26) == 0x38 && !(S->mmucr & 0x200)));
+}
+
+static inline bool sh4DataOk(struct SH4* S, uint32_t a, unsigned size, bool write) {
+	if (sh4DataFaults(S, a, size)) {
 		S->tea = a;
 		sh4Exception(S, write ? SH4_EXC_ADDRESS_WRITE : SH4_EXC_ADDRESS_READ, S->at, SH4_VECTOR_GENERAL);
 		return false;
@@ -247,6 +261,7 @@ static inline bool sh4DataOk(struct SH4* S, uint32_t a, unsigned size, bool writ
 // P4 (H'E0000000 up): the store queues, and the control registers: the cache and TLB controller's here,
 // the other modules' in sh4mod.inc, and any other to the machine. The cache and TLB arrays read as 0.
 static uint32_t sh4P4Read(struct SH4* S, uint32_t a, unsigned size) {
+	SH4_ON_OTHER(S);
 	if (a < 0xFF000000) {
 		return 0;
 	}
@@ -274,6 +289,7 @@ static uint32_t sh4P4Read(struct SH4* S, uint32_t a, unsigned size) {
 }
 
 static void sh4P4Write(struct SH4* S, uint32_t a, unsigned size, uint32_t v) {
+	SH4_ON_OTHER(S);
 	if (a < 0xE4000000) {
 		S->sq[(a >> 5) & 1][(a >> 2) & 7] = v;
 		return;
@@ -314,6 +330,7 @@ static inline uint8_t* sh4OcRamAt(struct SH4* S, uint32_t a) {
 }
 
 static inline uint32_t sh4OcRamRead(struct SH4* S, uint32_t a, unsigned size) {
+	SH4_ON_OTHER(S);
 	const uint8_t* p = sh4OcRamAt(S, a);
 	switch (size) {
 	case 1: return p[0];
@@ -323,6 +340,7 @@ static inline uint32_t sh4OcRamRead(struct SH4* S, uint32_t a, unsigned size) {
 }
 
 static inline void sh4OcRamWrite(struct SH4* S, uint32_t a, unsigned size, uint32_t v) {
+	SH4_ON_OTHER(S);
 	uint8_t* p = sh4OcRamAt(S, a);
 	for (unsigned i = 0; i < size; ++i) {
 		p[i] = (uint8_t) (v >> 8 * i);

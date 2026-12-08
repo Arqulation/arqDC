@@ -26,6 +26,17 @@ target_include_directories(arq_dc PUBLIC src)
 # The AICA's ARM is Arqulators' ARM core
 target_link_libraries(arq_dc PUBLIC m arqulators-arm)
 target_compile_options(arq_dc PRIVATE -O3)
+# The SH-4 recompiler (src/jit), laid out as arqGBA's, with Arqulators' code generators. Hosts without a
+# backend run the interpreter alone.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+	target_sources(arq_dc PRIVATE src/jit/jit.c src/jit/x64/backend.c)
+	target_link_libraries(arq_dc PRIVATE arqulators-emit)
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+	target_sources(arq_dc PRIVATE src/jit/jit.c src/jit/a64/backend.c)
+	target_link_libraries(arq_dc PRIVATE arqulators-emit)
+else()
+	target_sources(arq_dc PRIVATE src/jit/nojit.c)
+endif()
 
 # Disc images (src/disc): GD-ROM and CD images, with Arqulators' disc library (CHDs with libchdr, zips
 # read in place, CD images)

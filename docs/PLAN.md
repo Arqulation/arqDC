@@ -55,15 +55,17 @@ beside it that holds the other CRCs.
 - **The SH-2 is a relative, not a share.** arqSAT's (Mednafen) and arqGEN's (ares) SH-2s and the SH-4
   overlap in most integer instructions, but differ in banks, the FPU, the MMU and the pipeline, and no
   other emulator has an SH-4. It stays in arqDC; what is shared is how its recompiler is written.
-- **Recompiler**, for Balanced and Fast: a decoder into a small list of operations, a pass that keeps
-  registers and flags in host registers across a block, and one backend written in `emit/a64emit.h` and run on
-  x86-64 through `emit/x64a64.h`, as arqGEN's 32X recompiler is. Neither generator has floating point
-  yet: scalar single and double operations, conversions and the few vector ones FIPR and FTRV need are
-  added to both, without fused multiply-adds, so results are the same bit for bit on both hosts. Memory
-  goes through a page table with direct pointers to RAM first; mapping the whole address space and
-  sending faults to the slow path only if the A55 profile says the table costs enough.
-  Waits on a register or a flag are found and skipped, as arqGEN's recompiler does. Every block is
-  checked against the interpreter, and AArch64 against x86-64.
+- **Recompiler** (`src/jit`), laid out as arqGBA's is, with the same names and mechanisms: blocks keyed
+  by address and mode, the lookup table, links patched in place, careful copies for the instructions an
+  event falls in, the code map and self-modifying code by 64 KB pages, the code memory in stretches with
+  hot and cold parts, and waiting loops skipped. One backend for each host, `x64/backend.c` and
+  `a64/backend.c`, on Arqulators' `emit/`. The integer instructions, the loads and stores and the
+  branches with their delay slots are compiled; the FPU's, the MMU's and the cache's instructions, and
+  those that write SR, run on the interpreter's own code from compiled code, so their results are the
+  interpreter's bit for bit on both hosts. Memory: RAM and the boot ROM inline, the store queues for
+  32-bit stores, the rest through the bus. Every change is checked against the interpreter
+  (`dcrun --jit --hashes`), on x86-64 and on AArch64. What arqGBA has that the Dreamcast doesn't need
+  is in the README.
 - **Checks**: the SingleStepTests SH-4 set (MIT, made from Reicast's interpreter, so it catches
   regressions, not hardware truth; about 130 MB, kept outside the repository), tests of our own from the
   manual (`tests/README.md`), and a lockstep runner for interpreter against recompiler. Where the manual

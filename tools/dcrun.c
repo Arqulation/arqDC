@@ -4,7 +4,7 @@
 
 // dcrun --bios folder [--disc image] [--frames n] [--trace n] [--shot file.ppm] [--packets]
 //       [--press button@frame ...] [--clock now|seconds] [--device port=kind ...] [--socket A1=kind ...]
-//       [--vmu A1=file ...] [--lcd] [--flash file] [--wav file.wav] [--aica-writes n]
+//       [--vmu A1=file ...] [--lcd] [--flash file] [--wav file.wav] [--aica-writes n] [--jit] [--hashes n]
 // Runs the Dreamcast headless from its boot ROM (dc_boot.bin, and dc_flash.bin if it is there, in the
 // folder given), with a disc in the drive if one is given (src/disc/gdimage.h's kinds), and says where
 // the CPU got to: its registers, and the addresses it read or wrote that no part of the machine
@@ -24,6 +24,8 @@
 // BIOS's folder), and written to it at the end if the console changed the flash.
 // --lcd shows port A's first VMU's screen at the end, as it is stored (a game's reads turned half round:
 // the VMU sits upside down in a controller).
+// --jit runs the SH-4 recompiler (src/jit) where it can; --hashes shows, every n frames, the clocks, the
+// PC and a hash of main RAM and video RAM, to set a run with the recompiler beside one without.
 
 #include <math.h>
 #include <stdio.h>
@@ -33,6 +35,15 @@
 
 #include "dc.h"
 #include "disc/gdimage.h"
+
+// FNV-1a, for --hashes
+static uint64_t hash(const uint8_t* data, size_t size) {
+	uint64_t h = 0xCBF29CE484222325ull;
+	for (size_t i = 0; i < size; ++i) {
+		h = (h ^ data[i]) * 0x100000001B3ull;
+	}
+	return h;
+}
 
 // A file in a folder (NULL: name is the path)
 static uint8_t* readFile(const char* folder, const char* name, size_t* size) {
@@ -255,6 +266,8 @@ int main(int argc, char** argv) {
 	const char* wavPath = NULL;
 	long frames = 60, trace = 0;
 	bool lcd = false;
+	bool jit = false;
+	long hashes = 0;
 	// --device, --socket and --vmu, done once the machine is made
 	const char* later[64][2];
 	unsigned laterCount = 0;
@@ -276,6 +289,10 @@ int main(int argc, char** argv) {
 			packets = true;
 		} else if (!strcmp(argv[i], "--lcd")) {
 			lcd = true;
+		} else if (!strcmp(argv[i], "--jit")) {
+			jit = true;
+		} else if (!strcmp(argv[i], "--hashes") && i + 1 < argc) {
+			hashes = strtol(argv[++i], NULL, 0);
 		} else if (!strcmp(argv[i], "--flash") && i + 1 < argc) {
 			flashPath = argv[++i];
 		} else if (!strcmp(argv[i], "--wav") && i + 1 < argc) {
@@ -299,7 +316,7 @@ int main(int argc, char** argv) {
 	}
 	if (!bios) {
 		fprintf(stderr, "usage: dcrun --bios folder [--disc image] [--frames n] [--trace n] [--shot file.ppm] [--packets] [--press button@frame ...] [--clock now|seconds]\n"
-			"             [--device A=controller|arcade|twin|racing|pedals|fishing|gun|mouse|keyboard|none ...] [--socket A1=vmu|pack|empty ...] [--vmu A1=file ...] [--lcd] [--flash file] [--wav file.wav] [--aica-writes n]\n");
+			"             [--device A=controller|arcade|twin|racing|pedals|fishing|gun|mouse|keyboard|none ...] [--socket A1=vmu|pack|empty ...] [--vmu A1=file ...] [--lcd] [--flash file] [--wav file.wav] [--aica-writes n] [--jit] [--hashes n]\n");
 		return 2;
 	}
 	struct DC* dc = dcCreate();
@@ -346,6 +363,9 @@ int main(int argc, char** argv) {
 		}
 	}
 	dcReset(dc);
+	if (jit && !dcSetRecompiler(dc, true)) {
+		fprintf(stderr, "dcrun: the recompiler can't run on this host; the interpreter runs everything\n");
+	}
 	if (clock) {
 		dcSetClock(dc, strcmp(clock, "now") ? (uint32_t) strtoul(clock, NULL, 0) : dcLocalTime(time(NULL)));
 	}
@@ -391,6 +411,11 @@ int main(int argc, char** argv) {
 		soundSamples += n;
 		if (wav) {
 			fwrite(sound, 4, n, wav);
+		}
+		if (hashes > 0 && (f + 1) % hashes == 0) {
+			printf("frame %ld: %llu clocks, PC %08X, RAM %016llX, video RAM %016llX\n", f + 1, (unsigned long long) dc->cpu.cycles,
+				(unsigned) dc->cpu.regs.pc, (unsigned long long) hash(dc->ram, DC_RAM_SIZE),
+				(unsigned long long) hash(dc->holly.vram, HOLLY_VRAM_SIZE));
 		}
 	}
 	if (wav) {

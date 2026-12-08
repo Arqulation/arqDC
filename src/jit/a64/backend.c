@@ -1,0 +1,1588 @@
+/* Copyright (c) 2026 Magnominus
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+#include "../jit-internal.h"
+#include "a64/emit.h"
+
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+// The AArch64 backend, laid out as arqGBA's is (its src/cpu/a64/backend.c), and compiling what the
+// x86-64 one here compiles, the same way.
+//
+// Register use in generated code:
+//   x19  the machine (struct DC)      w20  cycles counted from the next event (cpu.cycles - cpu.nextEvent)
+//   w21  T, 0 or 1 (or in the host flags, under hostCc, while hostFlags)
+//   w22-w29  R0-R7 of the bank in use     w9-w15  R8-R14     w8  R15
+//   w0-w7, w16, w17  scratch; memory routines take the address in w0 and a store value in w1, return
+//   a load in w0, and clobber only scratch registers
+// The fields compiled code uses sit near the start of struct DC (dc.h), where one load or store
+// reaches them; the memories are found by their offsets.
+
+#define OFF(field) ((uint32_t) offsetof(struct DC, field))
+#define REG(n) (OFF(cpu.regs.r) + 4 * (n))
+
+enum {
+	R_DC = 19,
+	R_CYC = 20,
+	R_T = 21,
+	LR = 30,
+};
+
+static const int8_t hostReg[16] = { 22, 23, 24, 25, 26, 27, 28, 29, 9, 10, 11, 12, 13, 14, 15, 8 };
+
+// Tells the host about code that was written or changed; otherwise it may run what was there
+// before.
+static void flushCode(void* start, void* end) {
+	__builtin___clear_cache((char*) start, (char*) end);
+}
+
+// Points the branch at site somewhere else. This is how blocks are linked and unlinked.
+void backendPatchJump(uint8_t* site, const void* target) {
+	patchBranch(site, target);
+	flushCode(site, site + 4);
+}
+
+// Calls a C function anywhere in the address space.
+static void callAbs(struct Emitter* e, const void* fn) {
+	aMovImm64(e, 16, (uint64_t) (uintptr_t) fn);
+	aBlr(e, 16);
+}
+
+// Loads a field of struct DC, whatever its offset; a far one goes through x17.
+static void loadField(struct Emitter* e, int rt, uint32_t offset, int size) {
+	if (size == 4 && offset < 16384 && !(offset & 3)) {
+		aLdr(e, rt, R_DC, offset);
+	} else if (size == 2 && offset < 8192 && !(offset & 1)) {
+		aLdrh(e, rt, R_DC, offset);
+	} else if (size == 1 && offset < 4096) {
+		aLdrb(e, rt, R_DC, offset);
+	} else if (size == 8 && offset < 32768 && !(offset & 7)) {
+		aLdrX(e, rt, R_DC, offset);
+	} else {
+		aMovImm(e, 17, offset);
+		aLdst(e, size == 8 ? L_LDRX : size == 4 ? L_LDR : size == 2 ? L_LDRH : L_LDRB, rt, R_DC, 17, L_LSL);
+	}
+}
+
+// Stores to a field of struct DC, with whichever addressing the offset allows.
+static void storeField(struct Emitter* e, int rt, uint32_t offset, int size) {
+	if (size == 4 && offset < 16384 && !(offset & 3)) {
+		aStr(e, rt, R_DC, offset);
+	} else if (size == 2 && offset < 8192 && !(offset & 1)) {
+		aStrh(e, rt, R_DC, offset);
+	} else if (size == 1 && offset < 4096) {
+		aStrb(e, rt, R_DC, offset);
+	} else if (size == 8 && offset < 32768 && !(offset & 7)) {
+		aStrX(e, rt, R_DC, offset);
+	} else {
+		aMovImm(e, 17, offset);
+		aLdst(e, size == 8 ? L_STRX : size == 4 ? L_STR : size == 2 ? L_STRH : L_STRB, rt, R_DC, 17, L_LSL);
+	}
+}
+
+// Stores a constant to a field, using w16 as scratch.
+static void storeFieldImm(struct Emitter* e, uint32_t offset, uint32_t value, int size) {
+	if (!value) {
+		storeField(e, ZR, offset, size);
+		return;
+	}
+	aMovImm(e, 16, value);
+	storeField(e, 16, offset, size);
+}
+
+// xd = the address of a field of struct DC: where one of the memories starts.
+static void fieldAddress(struct Emitter* e, int rd, uint32_t offset) {
+	if (offset < (1u << 24)) {
+		aAddImmX(e, rd, R_DC, offset);
+	} else {
+		aMovImm(e, rd, offset);
+		aDp(e, A_ADD | W64, rd, R_DC, rd, S_LSL, 0);
+	}
+}
+
+// Shared routines.
+
+// The cycle counter into the CPU state: cycles = nextEvent + w20, in 64 bits. Uses x16 and x17.
+static void storeCycles(struct Emitter* e) {
+	aSxtw(e, 16, R_CYC);
+	loadField(e, 17, OFF(cpu.nextEvent), 8);
+	aDp(e, A_ADD | W64, 16, 16, 17, S_LSL, 0);
+	storeField(e, 16, OFF(cpu.cycles), 8);
+}
+
+// And back: w20 = cycles - nextEvent, which is within a frame or two of 0. Uses x16 and x17.
+static void loadCycles(struct Emitter* e) {
+	loadField(e, 16, OFF(cpu.cycles), 8);
+	loadField(e, 17, OFF(cpu.nextEvent), 8);
+	aDp(e, A_SUB | W64, 16, 16, 17, S_LSL, 0);
+	aMov(e, R_CYC, 16);
+}
+
+// The routine that stores the guest registers held in host registers, the cycle counter and T to
+// the CPU state. Preserves x0-x7.
+static void emitSpill(struct Emitter* e) {
+	for (int r = 0; r < 16; r += 2) {
+		aStpW(e, hostReg[r], hostReg[r + 1], R_DC, REG(r));
+	}
+	storeCycles(e);
+	loadField(e, 16, OFF(cpu.regs.sr), 4);
+	aBfi(e, 16, R_T, 0, 1);
+	storeField(e, 16, OFF(cpu.regs.sr), 4);
+	aRet(e);
+}
+
+// Preserves x0-x7.
+static void emitReload(struct Emitter* e) {
+	for (int r = 0; r < 16; r += 2) {
+		aLdpW(e, hostReg[r], hostReg[r + 1], R_DC, REG(r));
+	}
+	loadCycles(e);
+	loadField(e, R_T, OFF(cpu.regs.sr), 4);
+	aAndBits(e, R_T, R_T, 0, 1);
+	aRet(e);
+}
+
+// The routine C calls to run compiled code: saves the host's registers, loads the guest's, and
+// jumps to the given block.
+static void emitEnter(struct Jit* jit, struct Emitter* e) {
+	aPush(e, 19, 20, 96);
+	aStp(e, 21, 22, 16);
+	aStp(e, 23, 24, 32);
+	aStp(e, 25, 26, 48);
+	aStp(e, 27, 28, 64);
+	aStp(e, 29, LR, 80);
+	aMovX(e, R_DC, 0);
+	aMovX(e, 2, SP);
+	storeField(e, 2, OFF(hostStack), 8);
+	aMovX(e, 0, 1);
+	aBl(e, jit->reloadRoutine);
+	aBr(e, 0);
+}
+
+// The way back out: stores the guest registers, restores the host's, and returns the reason.
+static void emitExit(struct Jit* jit, struct Emitter* e) {
+	loadField(e, 2, OFF(hostStack), 8);
+	aMovX(e, SP, 2);
+	aBl(e, jit->spillRoutine);
+	loadField(e, 0, OFF(exitReason), 4);
+	aLdp(e, 21, 22, 16);
+	aLdp(e, 23, 24, 32);
+	aLdp(e, 25, 26, 48);
+	aLdp(e, 27, 28, 64);
+	aLdp(e, 29, LR, 80);
+	aPop(e, 19, 20, 96);
+	aRet(e);
+}
+
+// The shared tail of the exit stubs of unlinked branches; x0 holds the link.
+static void emitExitLink(struct Jit* jit, struct Emitter* e) {
+	aLdr(e, 1, 0, offsetof(struct Link, targetKey));
+	storeField(e, 1, OFF(exitPc), 4);
+	storeField(e, 0, OFF(exitLink), 8);
+	storeFieldImm(e, OFF(exitReason), EXIT_LINK, 4);
+	aB(e, jit->exitRoutine);
+}
+
+// Looks up the block for a key in w0 and jumps to it, or leaves for the run loop to find or compile
+// it.
+static void emitDispatchKey(struct Jit* jit, struct Emitter* e) {
+	aLsrImm(e, 2, 0, 13);
+	aDp(e, A_EOR, 2, 2, 0, S_LSL, 0);
+	aAndBits(e, 2, 2, 0, LOOKUP_BITS);
+	loadField(e, 1, OFF(lookup), 8);
+	aDp(e, A_ADD | W64, 1, 1, 2, S_LSL, 4);
+	aLdr(e, 3, 1, 0);
+	aDp(e, A_SUBS, ZR, 3, 0, S_LSL, 0);
+	uint8_t* miss = aBcond(e, C_NE, NULL);
+	aLdrX(e, 3, 1, 8);
+	aBr(e, 3);
+	patchHere(e, miss);
+	jit->lookupMiss = e->p;
+	storeField(e, 0, OFF(exitPc), 4);
+	storeFieldImm(e, OFF(exitReason), EXIT_LOOKUP, 4);
+	aB(e, jit->exitRoutine);
+}
+
+// An indirect branch's target address in w0: in privileged mode its key is the address; in user
+// mode, the address with bit 0 set. An odd address, or one above H'7FFFFFFF in user mode, is the exact
+// CPU's to raise an address error for, with the PC as it stands.
+static void emitDispatchPc(struct Jit* jit, struct Emitter* e, bool user, uint8_t* exact) {
+	aTbnz(e, 0, 0, exact);
+	if (user) {
+		aTbnz(e, 0, 31, exact);
+		aLogicImm(e, A_ORR_IMM, 0, 0, 1);
+	}
+	aB(e, jit->dispatchKey);
+}
+
+// Leaves with the PC in w0, for the exact CPU.
+static uint8_t* emitExactPc(struct Jit* jit, struct Emitter* e) {
+	uint8_t* start = e->p;
+	storeField(e, 0, OFF(cpu.regs.pc), 4);
+	storeFieldImm(e, OFF(exitReason), EXIT_EXACT, 4);
+	aB(e, jit->exitRoutine);
+	return start;
+}
+
+// Calls fn(dc, w1) from inside a routine, preserving x0-x15 and the return address.
+static void emitPreserveCall(struct Emitter* e, const void* fn) {
+	aPush(e, 0, 1, 160);
+	aStp(e, 2, 3, 16);
+	aStp(e, 4, 5, 32);
+	aStp(e, 6, 7, 48);
+	aStp(e, 8, 9, 64);
+	aStp(e, 10, 11, 80);
+	aStp(e, 12, 13, 96);
+	aStp(e, 14, 15, 112);
+	aStp(e, 17, LR, 128);
+	storeCycles(e);
+	aMovX(e, 0, R_DC);
+	callAbs(e, fn);
+	loadCycles(e);
+	aLdp(e, 2, 3, 16);
+	aLdp(e, 4, 5, 32);
+	aLdp(e, 6, 7, 48);
+	aLdp(e, 8, 9, 64);
+	aLdp(e, 10, 11, 80);
+	aLdp(e, 12, 13, 96);
+	aLdp(e, 14, 15, 112);
+	aLdp(e, 17, LR, 128);
+	aPop(e, 0, 1, 160);
+}
+
+// Memory access routines. An SH-4 access costs nothing past its instruction's clocks, which compiled
+// code counts before it, so the inline paths only find the memory: RAM, the boot ROM for loads, and
+// the store queues for 32-bit stores. Everything else, and every access the exact CPU would take an
+// exception for, goes through jitSlowAccess.
+
+// Goes through the bus, registers and all; w0 = address, w1 = a value to store. An access that
+// faults leaves compiled code before its instruction (jitSlowAccess).
+static void emitSlowPath(struct Jit* jit, struct Emitter* e, int kind) {
+	// The return address identifies the guest instruction.
+	storeField(e, LR, OFF(siteReturn), 8);
+	storeCycles(e);
+	aPush(e, 8, 9, 80);
+	aStp(e, 10, 11, 16);
+	aStp(e, 12, 13, 32);
+	aStp(e, 14, 15, 48);
+	aStrX(e, LR, SP, 64);
+	aMov(e, 3, 1);
+	aMov(e, 2, 0);
+	aMovImm(e, 1, (uint32_t) kind);
+	aMovX(e, 0, R_DC);
+	callAbs(e, jitSlowAccess);
+	if (kind == MEM_LOADS8) {
+		aSxtb(e, 0, 0);
+	} else if (kind == MEM_LOADS16) {
+		aSxth(e, 0, 0);
+	}
+	aLdp(e, 10, 11, 16);
+	aLdp(e, 12, 13, 32);
+	aLdp(e, 14, 15, 48);
+	aLdrX(e, LR, SP, 64);
+	aPop(e, 8, 9, 80);
+	loadCycles(e);
+	loadField(e, 16, OFF(jitFault), 1);
+	uint8_t* fine = aCbz(e, 16, NULL);
+	storeFieldImm(e, OFF(exitReason), EXIT_STEP, 4);
+	aB(e, jit->exitRoutine);
+	patchHere(e, fine);
+	aRet(e);
+}
+
+// Loads data into w0 from [x3 + w2], sign-extended as the kind says.
+static void emitLoadData(struct Emitter* e, int kind) {
+	aLdst(e, kind == MEM_LOAD32 ? L_LDR : kind == MEM_LOADS16 ? L_LDRSH : L_LDRSB, 0, 3, 2, L_UXTW);
+}
+
+// Jumps to toSlow unless w0 is an aligned address in RAM (area 3, in P0-P3). Uses w2.
+static void emitRamGuard(struct Emitter* e, int size, uint8_t** toSlow, int* slowCount) {
+	aLsrImm(e, 2, 0, 29);
+	aDpImm(e, A_SUBS_IMM, ZR, 2, 7);
+	toSlow[(*slowCount)++] = aBcond(e, C_EQ, NULL);
+	aUbfx(e, 2, 0, 26, 3);
+	aDpImm(e, A_SUBS_IMM, ZR, 2, 3);
+	toSlow[(*slowCount)++] = aBcond(e, C_NE, NULL);
+	if (size > 1) {
+		aLogicImm(e, A_ANDS_IMM, ZR, 0, (uint32_t) (size - 1));
+		toSlow[(*slowCount)++] = aBcond(e, C_NE, NULL);
+	}
+}
+
+static uint8_t* emitMemRoutine(struct Jit* jit, struct Emitter* e, int kind, bool user) {
+	uint8_t* start = e->p;
+	if (user) {
+		// User mode: the exact CPU's checks for every access.
+		emitSlowPath(jit, e, kind);
+		return start;
+	}
+	bool store = kind >= MEM_STORE32;
+	int size = accessSize(kind);
+	uint8_t* toSlow[8];
+	int slowCount = 0;
+	if (size > 1) {
+		aLogicImm(e, A_ANDS_IMM, ZR, 0, (uint32_t) (size - 1));
+		toSlow[slowCount++] = aBcond(e, C_NE, NULL);
+	}
+	uint8_t* toQueue = NULL;
+	if (kind == MEM_STORE32) {
+		// The store queues, H'E0000000-H'E3FFFFFF
+		aLsrImm(e, 2, 0, 26);
+		aDpImm(e, A_SUBS_IMM, ZR, 2, 0x38);
+		toQueue = aBcond(e, C_EQ, NULL);
+	}
+	aLsrImm(e, 2, 0, 29);
+	aDpImm(e, A_SUBS_IMM, ZR, 2, 7);
+	toSlow[slowCount++] = aBcond(e, C_EQ, NULL);
+	aUbfx(e, 2, 0, 26, 3);
+	aDpImm(e, A_SUBS_IMM, ZR, 2, 3);
+	uint8_t* toRam = aBcond(e, C_EQ, NULL);
+	if (!store) {
+		// The boot ROM: physical addresses below H'00200000
+		aLogicImm(e, A_ANDS_IMM, ZR, 0, 0x1FE00000);
+		toSlow[slowCount++] = aBcond(e, C_NE, NULL);
+		aLogicImm(e, A_AND_IMM, 2, 0, DC_BIOS_SIZE - 1);
+		fieldAddress(e, 3, OFF(bios));
+		emitLoadData(e, kind);
+		aRet(e);
+	} else {
+		toSlow[slowCount++] = aB(e, NULL);
+	}
+	patchHere(e, toRam);
+	aLogicImm(e, A_AND_IMM, 2, 0, DC_RAM_SIZE - 1);
+	fieldAddress(e, 3, OFF(ram));
+	if (store) {
+		aLdst(e, size == 4 ? L_STR : size == 2 ? L_STRH : L_STRB, 1, 3, 2, L_UXTW);
+		aLsrImm(e, 2, 2, 2);
+		fieldAddress(e, 3, OFF(ramCode));
+		aLdst(e, L_LDRB, 4, 3, 2, L_UXTW);
+		uint8_t* clean = aCbz(e, 4, NULL);
+		storeField(e, LR, OFF(siteReturn), 8);
+		aMov(e, 1, 0);
+		emitPreserveCall(e, jitHelperCodeWrite);
+		patchHere(e, clean);
+	} else {
+		emitLoadData(e, kind);
+	}
+	aRet(e);
+	if (toQueue) {
+		patchHere(e, toQueue);
+		aAndBits(e, 2, 0, 2, 4);
+		fieldAddress(e, 3, OFF(cpu.sq));
+		aLdst(e, L_STR, 1, 3, 2, L_UXTW);
+		aRet(e);
+	}
+	for (int i = 0; i < slowCount; ++i) {
+		patchHere(e, toSlow[i]);
+	}
+	emitSlowPath(jit, e, kind);
+	return start;
+}
+
+// Emits everything shared: the entry and exit, the dispatchers, and the memory routines. They are
+// emitted once and sit before the first block.
+bool backendInit(struct Jit* jit) {
+	struct Emitter e = { .start = jit->codeNext, .p = jit->codeNext, .end = jit->codeEnd };
+	jit->spillRoutine = e.p;
+	emitSpill(&e);
+	jit->reloadRoutine = e.p;
+	emitReload(&e);
+	jit->enter = (int (*)(struct DC*, void*)) (void*) e.p;
+	emitEnter(jit, &e);
+	jit->exitRoutine = e.p;
+	emitExit(jit, &e);
+	jit->exitLinkRoutine = e.p;
+	emitExitLink(jit, &e);
+	jit->dispatchKey = e.p;
+	emitDispatchKey(jit, &e);
+	uint8_t* exact = emitExactPc(jit, &e);
+	jit->dispatchPrivileged = e.p;
+	emitDispatchPc(jit, &e, false, exact);
+	jit->dispatchUser = e.p;
+	emitDispatchPc(jit, &e, true, exact);
+	for (int kind = 0; kind < 6; ++kind) {
+		jit->memRoutines[kind] = emitMemRoutine(jit, &e, kind, false);
+	}
+	for (int kind = 0; kind < 6; ++kind) {
+		jit->userMemRoutines[kind] = emitMemRoutine(jit, &e, kind, true);
+	}
+	if (e.p > e.end) {
+		return false;
+	}
+	// For ARQDC_PERFMAP.
+	static const char* const kinds[6] = { "load32", "loadS16", "loadS8", "store32", "store16", "store8" };
+	jitNameCode(jit->spillRoutine, jit->reloadRoutine, "spill");
+	jitNameCode(jit->reloadRoutine, (void*) jit->enter, "reload");
+	jitNameCode((void*) jit->enter, jit->exitRoutine, "enter");
+	jitNameCode(jit->exitRoutine, jit->exitLinkRoutine, "exit");
+	jitNameCode(jit->exitLinkRoutine, jit->dispatchKey, "exitLink");
+	jitNameCode(jit->dispatchKey, jit->dispatchPrivileged, "dispatch");
+	jitNameCode(jit->dispatchPrivileged, jit->memRoutines[0], "dispatchPc");
+	for (int kind = 0; kind < 6; ++kind) {
+		char name[32];
+		snprintf(name, sizeof(name), "mem.%s", kinds[kind]);
+		jitNameCode(jit->memRoutines[kind], kind < 5 ? jit->memRoutines[kind + 1] : jit->userMemRoutines[0], name);
+		snprintf(name, sizeof(name), "userMem.%s", kinds[kind]);
+		jitNameCode(jit->userMemRoutines[kind], kind < 5 ? jit->userMemRoutines[kind + 1] : e.p, name);
+	}
+	flushCode(jit->codeNext, e.p);
+	jit->codeNext = e.p;
+	return true;
+}
+
+// Block compiler.
+
+struct Stub {
+	uint8_t* site;
+	uint32_t pc;
+	int pending;
+	// The instruction it comes before.
+	int index;
+	// In a careful copy: where its code continues after the check.
+	uint8_t* resume;
+};
+
+struct Compiler {
+	struct Jit* jit;
+	struct DC* dc;
+	struct Block* block;
+	struct Emitter e;
+	struct Inst* insts;
+	int count;
+	// The block's last unit: its branch, when a delay slot follows it.
+	int lastUnit;
+	bool careful;
+	// Where a waiting loop's way back out of the block goes, or 0, and the loads it makes through
+	// registers it doesn't change, which must be from RAM or the boot ROM for the loop to be skipped.
+	uint32_t idleExit;
+	struct {
+		uint8_t base;
+		int32_t offset;
+	} idleLoads[4];
+	int idleLoadCount;
+
+	// Where T is: in w21, or in the host flags as condition hostCc.
+	bool hostFlags;
+	int hostCc;
+
+	uint8_t liveAfter[MAX_BLOCK_INSTS];
+	bool checkpoint[MAX_BLOCK_INSTS + 1];
+	int cur;
+	// Cycles counted but not yet added to w20.
+	int pending;
+	struct Stub stubs[MAX_BLOCK_INSTS + 2];
+	int stubCount;
+	// A conditional branch needs two.
+	struct Link links[2 * MAX_BLOCK_INSTS + 8];
+	uint8_t* linkSites[2 * MAX_BLOCK_INSTS + 8];
+	int linkCount;
+	// Accesses through R15 whose inline path missed: they go through the memory routine in the cold
+	// code.
+	struct SlowAccess {
+		const struct Inst* in;
+		int kind;
+		uint8_t* sites[4];
+		int siteCount;
+		uint8_t* resume;
+	} slow[MAX_BLOCK_INSTS];
+	int slowCount;
+};
+
+#include "../jit-compile.h"
+#include "../jit-layout.h"
+
+// T.
+
+// Moves T from the host's flags to w21.
+static void captureFlags(struct Compiler* c) {
+	aCset(&c->e, R_T, c->hostCc);
+}
+
+// Called before emitting anything that changes the host flags, or that reads or writes w21.
+static void clobberFlags(struct Compiler* c) {
+	if (c->hostFlags) {
+		captureFlags(c);
+		c->hostFlags = false;
+	}
+}
+
+// After an instruction that leaves T in the host flags as cc, when something reads it.
+static void setT(struct Compiler* c, int index, int cc) {
+	if (c->liveAfter[index] & F_T) {
+		c->hostFlags = true;
+		c->hostCc = cc;
+	}
+}
+
+// Whether something reads the T an instruction writes, for those that write w21 themselves.
+static bool tLive(const struct Compiler* c, int index) {
+	return c->liveAfter[index] & F_T;
+}
+
+// Jumps when T is set (or clear). Leaves T in w21.
+static uint8_t* emitTJump(struct Compiler* c, bool set) {
+	struct Emitter* e = &c->e;
+	if (c->hostFlags) {
+		captureFlags(c);
+		c->hostFlags = false;
+		return aBcond(e, set ? c->hostCc : c->hostCc ^ 1, NULL);
+	}
+	return set ? aCbnz(e, R_T, NULL) : aCbz(e, R_T, NULL);
+}
+
+// Adds the cycles counted so far to the cycle counter, leaving the flags alone.
+static void flushPending(struct Compiler* c) {
+	if (c->pending) {
+		aAddImm(&c->e, R_CYC, R_CYC, c->pending, 17);
+	}
+	resetPending(c);
+}
+
+// Leaves for the exact CPU unless the instructions up to the next check end before the next event.
+static void emitCheck(struct Compiler* c, int index, int ahead) {
+	struct Emitter* e = &c->e;
+	clobberFlags(c);
+	if (!pendingScalar(c)) {
+		flushPending(c);
+	}
+	int total = c->pending + ahead;
+	if (total < 0x1000) {
+		aDpImm(e, A_ADDS_IMM, ZR, R_CYC, (unsigned) total);
+	} else {
+		aAddImm(e, 16, R_CYC, total, 17);
+		aDpImm(e, A_SUBS_IMM, ZR, 16, 0);
+	}
+	struct Stub* stub = &c->stubs[c->stubCount++];
+	stub->site = aBcond(e, C_GE, NULL);
+	stub->pc = c->insts[index].address;
+	stub->pending = c->pending;
+	stub->index = index;
+	stub->resume = e->p;
+}
+
+// Calls a runtime helper with the guest state in memory: after spill(), with its arguments in w1 and
+// w2. Its result stays in w0.
+static void callHelper(struct Compiler* c, const void* fn) {
+	struct Emitter* e = &c->e;
+	aMovX(e, 0, R_DC);
+	callAbs(e, fn);
+	aBl(e, c->jit->reloadRoutine);
+}
+
+// Before calling C: brings T and cycles up to date and stores the guest registers.
+static void spill(struct Compiler* c) {
+	clobberFlags(c);
+	flushPending(c);
+	aBl(&c->e, c->jit->spillRoutine);
+}
+
+// Jumps to the block at a guest address. It is emitted as a jump to a stub that looks the block up,
+// and is patched to go straight there once the block exists.
+static void emitLinkTo(struct Compiler* c, uint32_t pc) {
+	struct Link* link = &c->links[c->linkCount];
+	c->linkSites[c->linkCount++] = aB(&c->e, NULL);
+	link->targetKey = blockKey(pc, c->block->user);
+	link->from = c->block;
+}
+
+// On a waiting loop's way back to its start.
+static void emitIdleMark(struct Compiler* c, uint32_t to) {
+	if (c->idleExit && c->cur == c->lastUnit && to == c->idleExit) {
+		storeFieldImm(&c->e, OFF(idleMark), blockKey(c->insts[0].address, c->block->user), 4);
+	}
+}
+
+// AND, OR, XOR or TST with a constant: as an immediate where AArch64 can encode it, else through
+// w16.
+static void logicImm(struct Compiler* c, uint32_t immOp, uint32_t regOp, int rd, int rn, uint32_t value) {
+	if (!aLogicImm(&c->e, immOp, rd, rn, value)) {
+		aMovImm(&c->e, 16, value);
+		aDp(&c->e, regOp, rd, rn, 16, S_LSL, 0);
+	}
+}
+
+// Compiles an instruction on registers. T is worked out only if something later reads it, and the
+// host's own flags are used where they come out the same.
+static void emitAlu(struct Compiler* c, const struct Inst* in, int index) {
+	struct Emitter* e = &c->e;
+	int n = in->n;
+	int m = in->m;
+	int rn = hostReg[n];
+	int rm = hostReg[m];
+	int r0 = hostReg[0];
+	// Those that leave the host flags and T alone.
+	switch (in->id) {
+	case SH4_OP_MOV:
+		if (n != m) {
+			aMov(e, rn, rm);
+		}
+		return;
+	case SH4_OP_MOVI:
+		aMovImm(e, rn, (uint32_t) in->imm);
+		return;
+	case SH4_OP_MOVA:
+		aMovImm(e, r0, in->target);
+		return;
+	case SH4_OP_EXTSB:
+		aSxtb(e, rn, rm);
+		return;
+	case SH4_OP_EXTSW:
+		aSxth(e, rn, rm);
+		return;
+	case SH4_OP_EXTUB:
+		aAndBits(e, rn, rm, 0, 8);
+		return;
+	case SH4_OP_EXTUW:
+		aUxth(e, rn, rm);
+		return;
+	case SH4_OP_NOP:
+	case SH4_OP_OCBI:
+	case SH4_OP_OCBP:
+	case SH4_OP_OCBWB:
+		return;
+	case SH4_OP_LDCGBR:
+	case SH4_OP_LDSMACH:
+	case SH4_OP_LDSMACL:
+	case SH4_OP_LDSPR: {
+		uint32_t field = in->id == SH4_OP_LDCGBR ? OFF(cpu.regs.gbr) : in->id == SH4_OP_LDSMACH ? OFF(cpu.regs.mach) : in->id == SH4_OP_LDSMACL ? OFF(cpu.regs.macl) : OFF(cpu.regs.pr);
+		storeField(e, rn, field, 4);
+		return;
+	}
+	case SH4_OP_STCGBR:
+	case SH4_OP_STSMACH:
+	case SH4_OP_STSMACL:
+	case SH4_OP_STSPR: {
+		uint32_t field = in->id == SH4_OP_STCGBR ? OFF(cpu.regs.gbr) : in->id == SH4_OP_STSMACH ? OFF(cpu.regs.mach) : in->id == SH4_OP_STSMACL ? OFF(cpu.regs.macl) : OFF(cpu.regs.pr);
+		loadField(e, rn, field, 4);
+		return;
+	}
+	case SH4_OP_CLRMAC:
+		storeField(e, ZR, OFF(cpu.regs.mach), 4);
+		storeField(e, ZR, OFF(cpu.regs.macl), 4);
+		return;
+	case SH4_OP_CLRS:
+	case SH4_OP_SETS:
+		loadField(e, 16, OFF(cpu.regs.sr), 4);
+		if (in->id == SH4_OP_CLRS) {
+			aLogicImm(e, A_AND_IMM, 16, 16, ~(uint32_t) SH4_SR_S);
+		} else {
+			aLogicImm(e, A_ORR_IMM, 16, 16, SH4_SR_S);
+		}
+		storeField(e, 16, OFF(cpu.regs.sr), 4);
+		return;
+	case SH4_OP_ADD:
+		aDp(e, A_ADD, rn, rn, rm, S_LSL, 0);
+		return;
+	case SH4_OP_ADDI:
+		aAddImm(e, rn, rn, in->imm, 16);
+		return;
+	case SH4_OP_SUB:
+		aDp(e, A_SUB, rn, rn, rm, S_LSL, 0);
+		return;
+	case SH4_OP_AND:
+		aDp(e, A_AND, rn, rn, rm, S_LSL, 0);
+		return;
+	case SH4_OP_OR:
+		aDp(e, A_ORR, rn, rn, rm, S_LSL, 0);
+		return;
+	case SH4_OP_XOR:
+		aDp(e, A_EOR, rn, rn, rm, S_LSL, 0);
+		return;
+	case SH4_OP_ANDI:
+		logicImm(c, A_AND_IMM, A_AND, r0, r0, (uint32_t) in->imm);
+		return;
+	case SH4_OP_ORI:
+		logicImm(c, A_ORR_IMM, A_ORR, r0, r0, (uint32_t) in->imm);
+		return;
+	case SH4_OP_XORI:
+		logicImm(c, A_EOR_IMM, A_EOR, r0, r0, (uint32_t) in->imm);
+		return;
+	case SH4_OP_NOT:
+		aMvn(e, rn, rm);
+		return;
+	case SH4_OP_NEG:
+		aDp(e, A_SUB, rn, ZR, rm, S_LSL, 0);
+		return;
+	case SH4_OP_MULL:
+		aMadd(e, 16, rn, rm, ZR);
+		storeField(e, 16, OFF(cpu.regs.macl), 4);
+		return;
+	case SH4_OP_MULSW:
+	case SH4_OP_MULUW:
+		if (in->id == SH4_OP_MULSW) {
+			aSxth(e, 16, rn);
+			aSxth(e, 17, rm);
+		} else {
+			aUxth(e, 16, rn);
+			aUxth(e, 17, rm);
+		}
+		aMadd(e, 16, 16, 17, ZR);
+		storeField(e, 16, OFF(cpu.regs.macl), 4);
+		return;
+	case SH4_OP_DMULS:
+	case SH4_OP_DMULU:
+		if (in->id == SH4_OP_DMULS) {
+			aSmull(e, 16, rn, rm);
+		} else {
+			aUmull(e, 16, rn, rm);
+		}
+		storeField(e, 16, OFF(cpu.regs.macl), 4);
+		aLsrImmX(e, 16, 16, 32);
+		storeField(e, 16, OFF(cpu.regs.mach), 4);
+		return;
+	case SH4_OP_SWAPB:
+		// The low half's bytes swapped, the high half kept.
+		aRev16(e, 16, rm);
+		if (n != m) {
+			aMov(e, rn, rm);
+		}
+		aBfxil(e, rn, 16, 0, 16);
+		return;
+	case SH4_OP_SWAPW:
+		aRorImm(e, rn, rm, 16);
+		return;
+	case SH4_OP_XTRCT:
+		aLsrImm(e, 16, rn, 16);
+		aDp(e, A_ORR, rn, 16, rm, S_LSL, 16);
+		return;
+	case SH4_OP_SHLL2:
+	case SH4_OP_SHLL8:
+	case SH4_OP_SHLL16:
+		aLslImm(e, rn, rn, in->id == SH4_OP_SHLL2 ? 2 : in->id == SH4_OP_SHLL8 ? 8 : 16);
+		return;
+	case SH4_OP_SHLR2:
+	case SH4_OP_SHLR8:
+	case SH4_OP_SHLR16:
+		aLsrImm(e, rn, rn, in->id == SH4_OP_SHLR2 ? 2 : in->id == SH4_OP_SHLR8 ? 8 : 16);
+		return;
+	default:
+		break;
+	}
+	clobberFlags(c);
+	switch (in->id) {
+	case SH4_OP_MOVT:
+		aMov(e, rn, R_T);
+		return;
+	case SH4_OP_CLRT:
+		aMov(e, R_T, ZR);
+		return;
+	case SH4_OP_SETT:
+		aMovImm(e, R_T, 1);
+		return;
+	case SH4_OP_STCSR:
+		loadField(e, 16, OFF(cpu.regs.sr), 4);
+		aBfi(e, 16, R_T, 0, 1);
+		aMov(e, rn, 16);
+		return;
+	case SH4_OP_ADDC:
+		// C = T, then the carry out is T.
+		aDpImm(e, A_SUBS_IMM, ZR, R_T, 1);
+		aDp(e, A_ADCS, rn, rn, rm, S_LSL, 0);
+		setT(c, index, C_HS);
+		return;
+	case SH4_OP_SUBC:
+	case SH4_OP_NEGC:
+		// C = !T, then the borrow is T.
+		aDp(e, A_SUBS, ZR, ZR, R_T, S_LSL, 0);
+		aDp(e, A_SBCS, rn, in->id == SH4_OP_SUBC ? rn : ZR, rm, S_LSL, 0);
+		setT(c, index, C_LO);
+		return;
+	case SH4_OP_ADDV:
+		aDp(e, A_ADDS, rn, rn, rm, S_LSL, 0);
+		setT(c, index, C_VS);
+		return;
+	case SH4_OP_SUBV:
+		aDp(e, A_SUBS, rn, rn, rm, S_LSL, 0);
+		setT(c, index, C_VS);
+		return;
+	case SH4_OP_CMPEQ:
+	case SH4_OP_CMPHS:
+	case SH4_OP_CMPGE:
+	case SH4_OP_CMPHI:
+	case SH4_OP_CMPGT: {
+		static const int cc[] = { C_EQ, C_HS, C_GE, C_HI, C_GT };
+		int which = in->id == SH4_OP_CMPEQ ? 0 : in->id == SH4_OP_CMPHS ? 1 : in->id == SH4_OP_CMPGE ? 2 : in->id == SH4_OP_CMPHI ? 3 : 4;
+		aDp(e, A_SUBS, ZR, rn, rm, S_LSL, 0);
+		setT(c, index, cc[which]);
+		return;
+	}
+	case SH4_OP_CMPPZ:
+		aDpImm(e, A_SUBS_IMM, ZR, rn, 0);
+		setT(c, index, C_GE);
+		return;
+	case SH4_OP_CMPPL:
+		aDpImm(e, A_SUBS_IMM, ZR, rn, 0);
+		setT(c, index, C_GT);
+		return;
+	case SH4_OP_CMPIM:
+		if (in->imm >= 0) {
+			aDpImm(e, A_SUBS_IMM, ZR, r0, (unsigned) in->imm);
+		} else {
+			aDpImm(e, A_ADDS_IMM, ZR, r0, (unsigned) -in->imm);
+		}
+		setT(c, index, C_EQ);
+		return;
+	case SH4_OP_TST:
+		aDp(e, A_ANDS, ZR, rn, rm, S_LSL, 0);
+		setT(c, index, C_EQ);
+		return;
+	case SH4_OP_TSTI:
+		logicImm(c, A_ANDS_IMM, A_ANDS, ZR, r0, (uint32_t) in->imm);
+		setT(c, index, C_EQ);
+		return;
+	case SH4_OP_CMPSTR:
+		// A byte of Rn ^ Rm that is 0: (x - H'01010101) & ~x & H'80808080 is not 0 exactly then.
+		aDp(e, A_EOR, 16, rn, rm, S_LSL, 0);
+		aMovImm(e, 17, 0x01010101);
+		aDp(e, A_SUB, 17, 16, 17, S_LSL, 0);
+		aDp(e, A_BIC, 16, 17, 16, S_LSL, 0);
+		aLogicImm(e, A_ANDS_IMM, ZR, 16, 0x80808080u);
+		setT(c, index, C_NE);
+		return;
+	case SH4_OP_DT:
+		aDpImm(e, A_SUBS_IMM, rn, rn, 1);
+		setT(c, index, C_EQ);
+		return;
+	case SH4_OP_DIV0S:
+		// Q from Rn's top bit, M from Rm's, T = Q ^ M.
+		aLsrImm(e, 16, rn, 31);
+		aLsrImm(e, 17, rm, 31);
+		aDp(e, A_EOR, R_T, 16, 17, S_LSL, 0);
+		loadField(e, 0, OFF(cpu.regs.sr), 4);
+		aBfi(e, 0, 16, 8, 1);
+		aBfi(e, 0, 17, 9, 1);
+		storeField(e, 0, OFF(cpu.regs.sr), 4);
+		return;
+	case SH4_OP_DIV0U:
+		loadField(e, 16, OFF(cpu.regs.sr), 4);
+		aLogicImm(e, A_AND_IMM, 16, 16, ~(uint32_t) (SH4_SR_Q | SH4_SR_M));
+		storeField(e, 16, OFF(cpu.regs.sr), 4);
+		aMov(e, R_T, ZR);
+		return;
+	case SH4_OP_SHAL:
+	case SH4_OP_SHLL:
+		if (tLive(c, index)) {
+			aLsrImm(e, R_T, rn, 31);
+		}
+		aLslImm(e, rn, rn, 1);
+		return;
+	case SH4_OP_SHAR:
+	case SH4_OP_SHLR:
+		if (tLive(c, index)) {
+			aAndBits(e, R_T, rn, 0, 1);
+		}
+		if (in->id == SH4_OP_SHAR) {
+			aAsrImm(e, rn, rn, 1);
+		} else {
+			aLsrImm(e, rn, rn, 1);
+		}
+		return;
+	case SH4_OP_ROTL:
+		if (tLive(c, index)) {
+			aLsrImm(e, R_T, rn, 31);
+		}
+		aRorImm(e, rn, rn, 31);
+		return;
+	case SH4_OP_ROTR:
+		if (tLive(c, index)) {
+			aAndBits(e, R_T, rn, 0, 1);
+		}
+		aRorImm(e, rn, rn, 1);
+		return;
+	case SH4_OP_ROTCL:
+		aLsrImm(e, 16, rn, 31);
+		aDp(e, A_ORR, rn, R_T, rn, S_LSL, 1);
+		aMov(e, R_T, 16);
+		return;
+	case SH4_OP_ROTCR:
+		aAndBits(e, 16, rn, 0, 1);
+		aLsrImm(e, rn, rn, 1);
+		aDp(e, A_ORR, rn, rn, R_T, S_LSL, 31);
+		aMov(e, R_T, 16);
+		return;
+	case SH4_OP_SHAD:
+	case SH4_OP_SHLD: {
+		// Left by Rm's low 5 bits when Rm >= 0; right by 32 - those bits otherwise, all the way when
+		// they are 0.
+		bool arithmetic = in->id == SH4_OP_SHAD;
+		aMov(e, 16, rm);
+		uint8_t* right = aTbnz(e, 16, 31, NULL);
+		aDp(e, A_LSLV, rn, rn, 16, S_LSL, 0);
+		uint8_t* done = aB(e, NULL);
+		patchHere(e, right);
+		aDp(e, A_SUB, 16, ZR, 16, S_LSL, 0);
+		aAndBits(e, 16, 16, 0, 5);
+		uint8_t* all = aCbz(e, 16, NULL);
+		aDp(e, arithmetic ? A_ASRV : A_LSRV, rn, rn, 16, S_LSL, 0);
+		uint8_t* done2 = aB(e, NULL);
+		patchHere(e, all);
+		if (arithmetic) {
+			aAsrImm(e, rn, rn, 31);
+		} else {
+			aMov(e, rn, ZR);
+		}
+		patchHere(e, done);
+		patchHere(e, done2);
+		return;
+	}
+	default:
+		return;
+	}
+}
+
+// The field a load or store through a control or system register moves.
+static uint32_t systemField(unsigned id) {
+	switch (id) {
+	case SH4_OP_STCMGBR:
+	case SH4_OP_LDCMGBR:
+		return OFF(cpu.regs.gbr);
+	case SH4_OP_STSMMACH:
+	case SH4_OP_LDSMMACH:
+		return OFF(cpu.regs.mach);
+	case SH4_OP_STSMMACL:
+	case SH4_OP_LDSMMACL:
+		return OFF(cpu.regs.macl);
+	default:
+		return OFF(cpu.regs.pr);
+	}
+}
+
+// Compiles a load or store: works out the address, calls the shared routine (or takes the inline
+// path for the stack), and then writes the result and the base back, so an access that faults
+// leaves the registers as they were.
+static void emitMem(struct Compiler* c, const struct Inst* in) {
+	struct Emitter* e = &c->e;
+	int n = in->n;
+	int m = in->m;
+	int rn = hostReg[n];
+	int rm = hostReg[m];
+	int r0 = hostReg[0];
+	int kind = memKind(in);
+	uint32_t at = in->slot ? in->address - 2 : in->address;
+	clobberFlags(c);
+	// The instruction's clocks come first, so a register sees the time it is read or written at.
+	flushPending(c);
+	if (in->id == SH4_OP_MOVWPC || in->id == SH4_OP_MOVLPC) {
+		int32_t offset;
+		if (jitPlainRead(c->dc, in->target, in->size, &offset)) {
+			if (in->size == 4) {
+				loadField(e, rn, (uint32_t) offset, 4);
+			} else {
+				loadField(e, 16, (uint32_t) offset, 2);
+				aSxth(e, rn, 16);
+			}
+		} else {
+			aMovImm(e, 0, in->target);
+			aBl(e, memRoutine(c, kind));
+			jitRecordSite(c->block, (uint32_t) (e->p - c->block->entry), in->address, at);
+			aMov(e, rn, 0);
+		}
+		return;
+	}
+	// The address into w0, a store's value into w1; base: the register the address comes from.
+	int base = -1;
+	switch (in->id) {
+	case SH4_OP_MOVBS:
+	case SH4_OP_MOVWS:
+	case SH4_OP_MOVLS:
+		base = n;
+		aMov(e, 0, rn);
+		aMov(e, 1, rm);
+		break;
+	case SH4_OP_MOVCAL:
+		base = n;
+		aMov(e, 0, rn);
+		aMov(e, 1, r0);
+		break;
+	case SH4_OP_MOVBL:
+	case SH4_OP_MOVWL:
+	case SH4_OP_MOVLL:
+	case SH4_OP_MOVBP:
+	case SH4_OP_MOVWP:
+	case SH4_OP_MOVLP:
+		base = m;
+		aMov(e, 0, rm);
+		break;
+	case SH4_OP_MOVBM:
+	case SH4_OP_MOVWM:
+	case SH4_OP_MOVLM:
+		base = n;
+		aDpImm(e, A_SUB_IMM, 0, rn, (unsigned) in->size);
+		aMov(e, 1, rm);
+		break;
+	case SH4_OP_STCMGBR:
+	case SH4_OP_STSMMACH:
+	case SH4_OP_STSMMACL:
+	case SH4_OP_STSMPR:
+		base = n;
+		aDpImm(e, A_SUB_IMM, 0, rn, 4);
+		loadField(e, 1, systemField(in->id), 4);
+		break;
+	case SH4_OP_LDCMGBR:
+	case SH4_OP_LDSMMACH:
+	case SH4_OP_LDSMMACL:
+	case SH4_OP_LDSMPR:
+		base = n;
+		aMov(e, 0, rn);
+		break;
+	case SH4_OP_MOVBS4:
+	case SH4_OP_MOVWS4:
+		base = m;
+		aAddImm(e, 0, rm, in->imm, 16);
+		aMov(e, 1, r0);
+		break;
+	case SH4_OP_MOVLS4:
+		base = n;
+		aAddImm(e, 0, rn, in->imm, 16);
+		aMov(e, 1, rm);
+		break;
+	case SH4_OP_MOVBL4:
+	case SH4_OP_MOVWL4:
+	case SH4_OP_MOVLL4:
+		base = m;
+		aAddImm(e, 0, rm, in->imm, 16);
+		break;
+	case SH4_OP_MOVBS0:
+	case SH4_OP_MOVWS0:
+	case SH4_OP_MOVLS0:
+		aDp(e, A_ADD, 0, rn, r0, S_LSL, 0);
+		aMov(e, 1, rm);
+		break;
+	case SH4_OP_MOVBL0:
+	case SH4_OP_MOVWL0:
+	case SH4_OP_MOVLL0:
+		aDp(e, A_ADD, 0, rm, r0, S_LSL, 0);
+		break;
+	case SH4_OP_MOVBSG:
+	case SH4_OP_MOVWSG:
+	case SH4_OP_MOVLSG:
+		loadField(e, 0, OFF(cpu.regs.gbr), 4);
+		aAddImm(e, 0, 0, in->imm, 16);
+		aMov(e, 1, r0);
+		break;
+	default:
+		// MOVBLG, MOVWLG, MOVLLG
+		loadField(e, 0, OFF(cpu.regs.gbr), 4);
+		aAddImm(e, 0, 0, in->imm, 16);
+		break;
+	}
+	if (base == 15 && in->size == 4 && !c->block->user) {
+		// Through the stack pointer, which points into RAM: inline when it lands there aligned and,
+		// for a store, misses compiled code; otherwise through the memory routine out of line.
+		struct SlowAccess* slow = &c->slow[c->slowCount++];
+		slow->in = in;
+		slow->kind = kind;
+		slow->siteCount = 0;
+		emitRamGuard(e, 4, slow->sites, &slow->siteCount);
+		aLogicImm(e, A_AND_IMM, 2, 0, DC_RAM_SIZE - 4);
+		if (!in->load) {
+			aLsrImm(e, 3, 2, 2);
+			fieldAddress(e, 4, OFF(ramCode));
+			aLdst(e, L_LDRB, 4, 4, 3, L_UXTW);
+			slow->sites[slow->siteCount++] = aCbnz(e, 4, NULL);
+			fieldAddress(e, 3, OFF(ram));
+			aLdst(e, L_STR, 1, 3, 2, L_UXTW);
+		} else {
+			fieldAddress(e, 3, OFF(ram));
+			aLdst(e, L_LDR, 0, 3, 2, L_UXTW);
+		}
+		slow->resume = e->p;
+	} else {
+		aBl(e, memRoutine(c, kind));
+		jitRecordSite(c->block, (uint32_t) (e->p - c->block->entry), in->address, at);
+	}
+	// What the instruction writes back, after the access.
+	switch (in->id) {
+	case SH4_OP_MOVBL:
+	case SH4_OP_MOVWL:
+	case SH4_OP_MOVLL:
+	case SH4_OP_MOVLL4:
+	case SH4_OP_MOVBL0:
+	case SH4_OP_MOVWL0:
+	case SH4_OP_MOVLL0:
+		aMov(e, rn, 0);
+		break;
+	case SH4_OP_MOVBL4:
+	case SH4_OP_MOVWL4:
+	case SH4_OP_MOVBLG:
+	case SH4_OP_MOVWLG:
+	case SH4_OP_MOVLLG:
+		aMov(e, r0, 0);
+		break;
+	case SH4_OP_MOVBP:
+	case SH4_OP_MOVWP:
+	case SH4_OP_MOVLP:
+		if (n != m) {
+			aDpImm(e, A_ADD_IMM, rm, rm, (unsigned) in->size);
+		}
+		aMov(e, rn, 0);
+		break;
+	case SH4_OP_MOVBM:
+	case SH4_OP_MOVWM:
+	case SH4_OP_MOVLM:
+	case SH4_OP_STCMGBR:
+	case SH4_OP_STSMMACH:
+	case SH4_OP_STSMMACL:
+	case SH4_OP_STSMPR:
+		aDpImm(e, A_SUB_IMM, rn, rn, (unsigned) in->size);
+		break;
+	case SH4_OP_LDCMGBR:
+	case SH4_OP_LDSMMACH:
+	case SH4_OP_LDSMMACL:
+	case SH4_OP_LDSMPR:
+		storeField(e, 0, systemField(in->id), 4);
+		aDpImm(e, A_ADD_IMM, rn, rn, 4);
+		break;
+	default:
+		break;
+	}
+}
+
+// An instruction compiled code leaves to sh4Execute(), with compiled code on either side; an
+// exception it takes goes on in the handler.
+static void emitExecute(struct Compiler* c, const struct Inst* in) {
+	struct Emitter* e = &c->e;
+	spill(c);
+	aMovImm(e, 1, in->opcode);
+	aMovImm(e, 2, in->address | in->slot);
+	callHelper(c, jitHelperExecute);
+	aDpImm(e, A_ADDS_IMM, ZR, 0, 1);
+	uint8_t* on = aBcond(e, C_EQ, NULL);
+	aB(e, c->jit->dispatchKey);
+	patchHere(e, on);
+}
+
+// An instruction left to the exact CPU: it runs it, and any after it that compiled code can't, and
+// compiled code goes on where it got to.
+static void emitStepExit(struct Compiler* c, const struct Inst* in) {
+	struct Emitter* e = &c->e;
+	spill(c);
+	aMovImm(e, 1, in->address);
+	callHelper(c, jitHelperStepOne);
+	aDpImm(e, A_ADDS_IMM, ZR, 0, 1);
+	uint8_t* leave = aBcond(e, C_EQ, NULL);
+	aB(e, c->jit->dispatchKey);
+	patchHere(e, leave);
+	storeFieldImm(e, OFF(exitReason), EXIT_EXACT, 4);
+	aB(e, c->jit->exitRoutine);
+}
+
+// An instruction that writes SR, run by the exact CPU. Compiled code continues after it, in the mode
+// it leaves, unless the exact CPU has to take over.
+static void emitSystem(struct Compiler* c, const struct Inst* in) {
+	struct Emitter* e = &c->e;
+	spill(c);
+	aMovImm(e, 1, in->opcode);
+	aMovImm(e, 2, in->address);
+	callHelper(c, jitHelperSystem);
+	aMovImm(e, 16, JIT_EXACT);
+	aDp(e, A_SUBS, ZR, 0, 16, S_LSL, 0);
+	uint8_t* exact = aBcond(e, C_EQ, NULL);
+	aB(e, c->jit->dispatchKey);
+	patchHere(e, exact);
+	storeFieldImm(e, OFF(exitReason), EXIT_EXACT, 4);
+	aB(e, c->jit->exitRoutine);
+}
+
+// A delayed branch's slot, which the exact CPU runs as part of its branch: compiled inline, or run by
+// sh4Execute(), which counts its clocks.
+static void emitSlot(struct Compiler* c, int index) {
+	const struct Inst* slot = &c->insts[index];
+	if (slot->kind == I_EXEC) {
+		emitExecute(c, slot);
+		return;
+	}
+	pendAdd(c, slot->clocks);
+	if (slot->kind == I_MEM) {
+		emitMem(c, slot);
+	} else {
+		emitAlu(c, slot, index);
+	}
+}
+
+// Whether a slot may change T, which its BT/S or BF/S read before it.
+static bool slotWritesT(const struct Inst* slot) {
+	return slot->kind == I_EXEC || flagWrites(slot);
+}
+
+// Saves PR and sets it to the return address, for BSR, BSRF and JSR before their slot.
+static void emitSetPr(struct Compiler* c, const struct Inst* in) {
+	struct Emitter* e = &c->e;
+	loadField(e, 16, OFF(cpu.regs.pr), 4);
+	storeField(e, 16, OFF(jitPr), 4);
+	storeFieldImm(e, OFF(cpu.regs.pr), in->address + 4, 4);
+}
+
+// The branches: a known target is a linked jump, a register's goes through the lookup. A delayed
+// branch reads what it needs first, then runs its slot, then goes; BSR, BSRF and JSR set PR before
+// the slot, keeping what it was for an exception there to put back.
+static void emitBranch(struct Compiler* c, const struct Inst* in, int index) {
+	struct Emitter* e = &c->e;
+	bool user = c->block->user;
+	uint32_t next = in->address + (in->delayed ? 4 : 2);
+	switch (in->id) {
+	case SH4_OP_BT:
+	case SH4_OP_BF: {
+		flushPending(c);
+		uint8_t* taken = emitTJump(c, in->id == SH4_OP_BT);
+		emitIdleMark(c, next);
+		emitLinkTo(c, next);
+		patchHere(e, taken);
+		// A branch taken costs a cycle more.
+		aDpImm(e, A_ADD_IMM, R_CYC, R_CYC, 1);
+		emitIdleMark(c, in->target);
+		emitLinkTo(c, in->target);
+		return;
+	}
+	case SH4_OP_BTS:
+	case SH4_OP_BFS: {
+		const struct Inst* slot = &c->insts[index + 1];
+		bool kept = slotWritesT(slot);
+		clobberFlags(c);
+		if (kept) {
+			storeField(e, R_T, OFF(jitT), 4);
+		}
+		emitSlot(c, index + 1);
+		clobberFlags(c);
+		flushPending(c);
+		uint8_t* taken;
+		bool ifT = in->id == SH4_OP_BTS;
+		if (kept) {
+			loadField(e, 16, OFF(jitT), 4);
+			taken = ifT ? aCbnz(e, 16, NULL) : aCbz(e, 16, NULL);
+		} else {
+			taken = emitTJump(c, ifT);
+		}
+		emitIdleMark(c, next);
+		emitLinkTo(c, next);
+		patchHere(e, taken);
+		emitIdleMark(c, in->target);
+		emitLinkTo(c, in->target);
+		return;
+	}
+	case SH4_OP_BRA:
+	case SH4_OP_BSR:
+		if (in->id == SH4_OP_BSR) {
+			emitSetPr(c, in);
+		}
+		emitSlot(c, index + 1);
+		clobberFlags(c);
+		flushPending(c);
+		emitIdleMark(c, in->target);
+		emitLinkTo(c, in->target);
+		return;
+	default: {
+		// BRAF, BSRF, JMP, JSR, RTS
+		switch (in->id) {
+		case SH4_OP_BRAF:
+		case SH4_OP_BSRF:
+			aAddImm(e, 16, hostReg[in->n], (int32_t) (in->address + 4), 17);
+			break;
+		case SH4_OP_RTS:
+			loadField(e, 16, OFF(cpu.regs.pr), 4);
+			break;
+		default:
+			aMov(e, 16, hostReg[in->n]);
+			break;
+		}
+		storeField(e, 16, OFF(jitTarget), 4);
+		if (in->id == SH4_OP_BSRF || in->id == SH4_OP_JSR) {
+			emitSetPr(c, in);
+		}
+		emitSlot(c, index + 1);
+		clobberFlags(c);
+		flushPending(c);
+		loadField(e, 0, OFF(jitTarget), 4);
+		aB(e, user ? c->jit->dispatchUser : c->jit->dispatchPrivileged);
+		return;
+	}
+	}
+}
+
+// Emits one instruction's code, by kind, with its clocks counted before it as the exact CPU counts
+// them; those the exact CPU runs count their own.
+static void emitOne(struct Compiler* c, const struct Inst* in, int index) {
+	switch (in->kind) {
+	case I_STEP:
+		emitStepExit(c, in);
+		return;
+	case I_SYSTEM:
+		emitSystem(c, in);
+		return;
+	case I_EXEC:
+		emitExecute(c, in);
+		return;
+	default:
+		break;
+	}
+	pendAdd(c, in->clocks);
+	switch (in->kind) {
+	case I_ALU:
+		emitAlu(c, in, index);
+		break;
+	case I_MEM:
+		emitMem(c, in);
+		break;
+	case I_BRANCH:
+		emitBranch(c, in, index);
+		break;
+	default:
+		break;
+	}
+}
+
+// Emits one instruction with what surrounds it: the entry point a careful copy needs before it, the
+// check, and the cycle counting after it. A delay slot goes with its branch.
+static void emitInst(struct Compiler* c, int index) {
+	const struct Inst* in = &c->insts[index];
+	if (in->slot) {
+		return;
+	}
+	c->cur = index;
+	if (c->careful) {
+		// Enters here between instructions, with T in w21 and nothing pending.
+		c->block->entries[index] = c->e.p;
+		emitCheck(c, index, ownCost(c, index));
+	} else if (c->checkpoint[index]) {
+		emitCheck(c, index, ahead(c, index));
+	}
+	emitOne(c, in, index);
+	if (c->careful) {
+		clobberFlags(c);
+		flushPending(c);
+	}
+}
+
+// At a waiting loop's start: when the last time round came back the same way, with no event run, the
+// times round that end before the next event are skipped at once.
+static void emitIdleSkip(struct Compiler* c) {
+	struct Emitter* e = &c->e;
+	uint8_t* again[16];
+	int count = 0;
+	loadField(e, 0, OFF(idleMark), 4);
+	aMovImm(e, 1, blockKey(c->insts[0].address, c->block->user));
+	aDp(e, A_SUBS, ZR, 0, 1, S_LSL, 0);
+	again[count++] = aBcond(e, C_NE, NULL);
+	loadField(e, 0, OFF(eventRuns), 4);
+	loadField(e, 1, OFF(idleRuns), 4);
+	aDp(e, A_SUBS, ZR, 0, 1, S_LSL, 0);
+	again[count++] = aBcond(e, C_NE, NULL);
+	loadField(e, 0, OFF(cpu.nextEvent), 8);
+	loadField(e, 1, OFF(idleNext), 8);
+	aDp(e, A_SUBS | W64, ZR, 0, 1, S_LSL, 0);
+	again[count++] = aBcond(e, C_NE, NULL);
+	// The loads through registers: from RAM or the boot ROM, which nothing but stores and DMA
+	// changes.
+	for (int i = 0; i < c->idleLoadCount; ++i) {
+		int base = c->idleLoads[i].base;
+		if (base == 16) {
+			loadField(e, 2, OFF(cpu.regs.gbr), 4);
+		} else {
+			aMov(e, 2, hostReg[base]);
+		}
+		aAddImm(e, 2, 2, c->idleLoads[i].offset, 3);
+		aLsrImm(e, 3, 2, 29);
+		aDpImm(e, A_SUBS_IMM, ZR, 3, 7);
+		again[count++] = aBcond(e, C_EQ, NULL);
+		aUbfx(e, 3, 2, 26, 3);
+		aDpImm(e, A_SUBS_IMM, ZR, 3, 3);
+		uint8_t* ram = aBcond(e, C_EQ, NULL);
+		aLogicImm(e, A_ANDS_IMM, ZR, 2, 0x1FE00000);
+		again[count++] = aBcond(e, C_NE, NULL);
+		patchHere(e, ram);
+	}
+	// w2 = one time round, w0 = the cycles before the next event minus one.
+	loadField(e, 1, OFF(idleCycles), 4);
+	aDp(e, A_SUBS, 2, R_CYC, 1, S_LSL, 0);
+	again[count++] = aBcond(e, C_LE, NULL);
+	aMvn(e, 0, R_CYC);
+	again[count++] = aTbnz(e, 0, 31, NULL);
+	aUdiv(e, 3, 0, 2);
+	aMadd(e, 3, 3, 2, ZR);
+	aDp(e, A_ADD, R_CYC, R_CYC, 3, S_LSL, 0);
+	for (int i = 0; i < count; ++i) {
+		patchHere(e, again[i]);
+	}
+	storeField(e, ZR, OFF(idleMark), 4);
+	storeField(e, R_CYC, OFF(idleCycles), 4);
+	loadField(e, 0, OFF(eventRuns), 4);
+	storeField(e, 0, OFF(idleRuns), 4);
+	loadField(e, 0, OFF(cpu.nextEvent), 8);
+	storeField(e, 0, OFF(idleNext), 8);
+}
+
+// An idle loop's head (jitIsIdleHead): once events have run since the run loop last looked at it,
+// it leaves for the run loop to look again.
+static void emitIdleHead(struct Compiler* c) {
+	struct Emitter* e = &c->e;
+	loadField(e, 0, OFF(eventRuns), 4);
+	loadField(e, 1, OFF(idleHeadRuns), 4);
+	aDp(e, A_SUBS, ZR, 0, 1, S_LSL, 0);
+	uint8_t* same = aBcond(e, C_EQ, NULL);
+	storeFieldImm(e, OFF(exitPc), blockKey(c->insts[0].address, c->block->user), 4);
+	storeFieldImm(e, OFF(exitReason), EXIT_LOOKUP, 4);
+	aB(e, c->jit->exitRoutine);
+	patchHere(e, same);
+}
+
+// Compiles a block into the stretch being filled: the analysis, then each instruction, then the cold
+// code the instructions left for the end (slow paths, exits and stubs). A careful copy goes whole
+// with the cold code. Fails if the block doesn't fit, writing nothing past either part.
+static bool compileInStretch(struct Jit* jit, struct Block* block, struct Inst* insts, int count) {
+	struct Compiler c = {
+		.jit = jit,
+		.dc = jit->dc,
+		.block = block,
+		.insts = insts,
+		.count = count,
+	};
+	if (block->careful) {
+		c.e = (struct Emitter) { .start = jit->coldNext, .p = jit->coldNext, .end = jit->coldEnd };
+	} else {
+		c.e = (struct Emitter) { .start = jit->codeNext, .p = jit->codeNext, .end = jit->hotEnd };
+	}
+	c.careful = block->careful;
+	c.lastUnit = count > 1 && insts[count - 1].slot ? count - 2 : count - 1;
+	resetPending(&c);
+	analyze(&c);
+	c.idleExit = idleExit(&c);
+
+	block->entry = c.e.p;
+	if (jitIsIdleHead(jit, blockKey(block->pc, block->user))) {
+		emitIdleHead(&c);
+	}
+	if (c.idleExit) {
+		emitIdleSkip(&c);
+	}
+	for (int i = 0; i < count; ++i) {
+		emitInst(&c, i);
+	}
+	const struct Inst* last = &insts[c.lastUnit];
+	if (!isTerminator(last)) {
+		clobberFlags(&c);
+		flushPending(&c);
+		emitLinkTo(&c, block->end);
+	}
+
+	// Cold code: memory accesses that missed the inline path, cycle-check exits, and unlinked
+	// branches.
+	struct Emitter* e = &c.e;
+	uint8_t* bodyEnd = e->p;
+	if (e->p > e->end) {
+		abandon(&c);
+		return false;
+	}
+	if (!c.careful) {
+		e->p = jit->coldNext;
+		e->end = jit->coldEnd;
+	}
+	uint8_t* cold = e->p;
+	block->cold = c.careful ? block->entry : cold;
+	resetPending(&c);
+	c.hostFlags = false;
+	for (int i = 0; i < c.slowCount; ++i) {
+		struct SlowAccess* slow = &c.slow[i];
+		const struct Inst* in = slow->in;
+		for (int s = 0; s < slow->siteCount; ++s) {
+			patchHere(e, slow->sites[s]);
+		}
+		aBl(e, memRoutine(&c, slow->kind));
+		jitRecordSite(block, (uint32_t) (e->p - block->entry), in->address, in->slot ? in->address - 2 : in->address);
+		aB(e, slow->resume);
+	}
+	for (int i = 0; i < c.stubCount; ++i) {
+		struct Stub* stub = &c.stubs[i];
+		patchHere(e, stub->site);
+		if (stub->pending) {
+			aAddImm(e, R_CYC, R_CYC, stub->pending, 17);
+		}
+		if (!block->careful) {
+			// Continues in the careful copy from the same instruction, once there is one.
+			struct Link* link = &c.links[c.linkCount];
+			c.linkSites[c.linkCount++] = aB(e, NULL);
+			link->targetKey = blockKey(stub->pc, block->user);
+			link->careful = true;
+			link->index = stub->index;
+			link->from = block;
+			continue;
+		}
+		// The events due at this boundary run here; then compiled code goes on, or the exact CPU
+		// takes an interrupt, or compiled code leaves.
+		aBl(e, jit->spillRoutine);
+		aMovX(e, 0, R_DC);
+		aMovImm64(e, 1, (uint64_t) (uintptr_t) block);
+		callAbs(e, jitHelperCareful);
+		aBl(e, jit->reloadRoutine);
+		aDpImm(e, A_SUBS_IMM, ZR, 0, CAREFUL_RUN);
+		aBcond(e, C_EQ, stub->resume);
+		aDpImm(e, A_SUBS_IMM, ZR, 0, CAREFUL_LEAVE);
+		uint8_t* leaveHere = aBcond(e, C_EQ, NULL);
+		// The exact CPU runs the instruction with the interrupt before it; compiled code continues
+		// after it, here if the copy is still there.
+		aBl(e, jit->spillRoutine);
+		aMovX(e, 0, R_DC);
+		aMovImm(e, 1, stub->pc);
+		callAbs(e, jitHelperStepOne);
+		aBl(e, jit->reloadRoutine);
+		aDpImm(e, A_ADDS_IMM, ZR, 0, 1);
+		uint8_t* leave = aBcond(e, C_EQ, NULL);
+		int following = stub->index + 1;
+		if (following < count && !insts[following].slot && !isTerminator(&insts[stub->index])) {
+			aMovImm(e, 1, blockKey(insts[following].address, block->user));
+			aDp(e, A_SUBS, ZR, 0, 1, S_LSL, 0);
+			uint8_t* elsewhere = aBcond(e, C_NE, NULL);
+			aMovImm64(e, 1, (uint64_t) (uintptr_t) &block->valid);
+			aLdrb(e, 1, 1, 0);
+			uint8_t* gone = aCbz(e, 1, NULL);
+			aB(e, block->entries[following]);
+			patchHere(e, elsewhere);
+			patchHere(e, gone);
+		}
+		aB(e, jit->dispatchKey);
+		patchHere(e, leave);
+		storeFieldImm(e, OFF(exitReason), EXIT_EXACT, 4);
+		aB(e, jit->exitRoutine);
+		// Leaves between instructions, for the run loop.
+		patchHere(e, leaveHere);
+		storeFieldImm(e, OFF(exitPc), blockKey(stub->pc, block->user), 4);
+		storeFieldImm(e, OFF(exitReason), EXIT_LOOKUP, 4);
+		aB(e, jit->exitRoutine);
+	}
+	block->outCount = c.linkCount;
+	block->out = malloc((size_t) (c.linkCount ? c.linkCount : 1) * sizeof(*block->out));
+	if (!block->out) {
+		abandon(&c);
+		return false;
+	}
+	memcpy(block->out, c.links, (size_t) c.linkCount * sizeof(*block->out));
+	for (int i = 0; i < block->outCount; ++i) {
+		struct Link* link = &block->out[i];
+		link->site = c.linkSites[i];
+		link->stub = e->p;
+		// ldr x0, =link
+		emit32(e, 0x58000000 | (2 << 5));
+		aB(e, jit->exitLinkRoutine);
+		uint64_t pointer = (uintptr_t) link;
+		emit32(e, (uint32_t) pointer);
+		emit32(e, (uint32_t) (pointer >> 32));
+	}
+	if (e->p > e->end) {
+		abandon(&c);
+		return false;
+	}
+	for (int i = 0; i < block->outCount; ++i) {
+		patchBranch(block->out[i].site, block->out[i].stub);
+	}
+	if (c.careful) {
+		flushCode(c.e.start, e->p);
+	} else {
+		flushCode(c.e.start, bodyEnd);
+		flushCode(cold, e->p);
+		jit->codeNext = bodyEnd;
+	}
+	jitNameBlock(block, bodyEnd, cold, e->p);
+	jit->coldNext = e->p;
+	return true;
+}
