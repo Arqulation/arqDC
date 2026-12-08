@@ -150,15 +150,16 @@ static inline uint32_t sh4FiprRound(int64_t sum, int emax, bool towardZero, bool
 }
 
 
-// The common case quickly: every operand a normal number or a zero (with dn, a denormalized number is
-// one), so no product is special and each product register is at least 2^26. The products and the
-// bounds on their sum are worked out without branching on the operands; when the bounds round alike
-// that is the result, as in sh4FiprDot(). Returns false, with nothing done, for the full model.
+// The common case: every operand a normal number or a zero (with dn, a denormalized number is one), so
+// no product is special and each product register is at least 2^26. The products and the bounds on
+// their sum are worked out without branching on the operands; when the bounds round alike that is the
+// result, as in sh4FiprDot(), and otherwise the array's products are summed as there. Returns false,
+// with nothing done, for the full model.
 static inline bool sh4FiprDotQuick(const uint32_t* a, int as, const uint32_t* b, int bs, bool towardZero, bool dn,
 		uint32_t* result, unsigned* cause) {
 	int exps[4], emax = 0;
 	int64_t q[4];
-	uint32_t low[4], high[4], negative[4], any = 0;
+	uint32_t low[4], high[4], negative[4], valids[4], recs[4], muls[4];
 	for (int i = 0; i < 4; ++i) {
 		uint32_t x = a[i * as], y = b[i * bs];
 		uint32_t ex = (x >> 23) & 0xFF, ey = (y >> 23) & 0xFF;
@@ -166,7 +167,10 @@ static inline bool sh4FiprDotQuick(const uint32_t* a, int as, const uint32_t* b,
 			return false;
 		}
 		uint32_t valid = (ex != 0) & (ey != 0) & (ex + ey > 75);
-		int64_t e = (int64_t) ((y & 0x7FFFFF) | 0x800000) * ((x & 0x7FFFFF) | 0x800000) + (1 << 19);
+		recs[i] = (y & 0x7FFFFF) | 0x800000;
+		muls[i] = (x & 0x7FFFFF) | 0x800000;
+		valids[i] = valid;
+		int64_t e = (int64_t) recs[i] * muls[i] + (1 << 19);
 		uint32_t r = (uint32_t) e & 0xFFFFF;
 		q[i] = valid ? e >> 20 : 0;
 		low[i] = valid & (r < 655360);
@@ -174,10 +178,6 @@ static inline bool sh4FiprDotQuick(const uint32_t* a, int as, const uint32_t* b,
 		exps[i] = valid ? (int) (ex + ey) : 0;
 		negative[i] = (x ^ y) >> 31;
 		emax = exps[i] > emax ? exps[i] : emax;
-		any |= valid;
-	}
-	if (!any) {
-		return false;
 	}
 	int64_t lo = 0, hi = 0;
 	for (int i = 0; i < 4; ++i) {
@@ -188,7 +188,7 @@ static inline bool sh4FiprDotQuick(const uint32_t* a, int as, const uint32_t* b,
 		hi += negative[i] ? -l : h;
 	}
 	if (lo <= 0 && hi >= 0) {
-		return false;
+		goto exact;
 	}
 	// The end nearer zero first; selected with masks, the sum's sign being as likely either way
 	int64_t negativeSum = -(int64_t) (hi < 0), near = (lo & ~negativeSum) | (hi & negativeSum),
@@ -199,11 +199,23 @@ static inline bool sh4FiprDotQuick(const uint32_t* a, int as, const uint32_t* b,
 		uint64_t ma = (uint64_t) ((near ^ negativeSum) - negativeSum), mb = (uint64_t) ((far ^ negativeSum) - negativeSum);
 		uint32_t rb = sh4FiprRound(far, emax, towardZero, dn, &causeB);
 		if (ra != rb || causeA != causeB || sh4FiprTop(ma) != sh4FiprTop(mb)) {
-			return false;
+			goto exact;
 		}
 	}
 	*result = ra;
 	*cause = causeA;
+	return true;
+exact:;
+	// the array's product registers, aligned by truncation and added (none left out is 0)
+	int64_t sum = 0;
+	for (int i = 0; i < 4; ++i) {
+		int d = emax - exps[i];
+		d = d > 40 ? 40 : d;
+		int64_t p = valids[i] ? (sh4FiprMul(recs[i], muls[i]) + (1 << 19)) >> 20 : 0;
+		p >>= d;
+		sum += negative[i] ? -p : p;
+	}
+	*result = sh4FiprRound(sum, emax, towardZero, dn, cause);
 	return true;
 }
 
