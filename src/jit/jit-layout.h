@@ -173,6 +173,7 @@ bool backendColdSide(const struct Jit* jit, const uint8_t* p) {
 // Forgets what a compile whose code didn't fit left behind.
 static void abandon(struct Compiler* c) {
 	c->block->siteCount = 0;
+	c->block->fastCount = 0;
 	free(c->block->out);
 	c->block->out = NULL;
 	c->block->outCount = 0;

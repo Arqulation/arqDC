@@ -1,6 +1,7 @@
 /* Copyright (c) 2026 Magnominus
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
+#define _GNU_SOURCE  // REG_RIP
 #include "jit-internal.h"
 
 #include <stdio.h>
@@ -8,6 +9,12 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/mman.h>
+
+#if defined(__linux__) && (defined(__aarch64__) || defined(__x86_64__))
+#include <signal.h>
+#include <ucontext.h>
+#define JIT_FASTMEM 1
+#endif
 
 // Settings from the environment for finding faults, read as the first machine starts: ARQDC_SMCLOG
 // logs writes to compiled code, ARQDC_DUMP=<directory> writes each block's host code there for
@@ -321,6 +328,7 @@ static void freeAll(struct Jit* jit) {
 	while (block) {
 		struct Block* next = block->allNext;
 		free(block->sites);
+		free(block->fastSites);
 		free(block->bytes);
 		free(block->out);
 		free(block->entries);
@@ -341,6 +349,14 @@ void jitRecordSite(struct Block* block, uint32_t offset, uint32_t pc, uint32_t a
 		block->sites = realloc(block->sites, block->siteCap * sizeof(*block->sites));
 	}
 	block->sites[block->siteCount++] = (struct Site) { offset, pc, at };
+}
+
+void jitRecordFast(struct Block* block, const uint8_t* access, const uint8_t* slow) {
+	if (block->fastCount == block->fastCap) {
+		block->fastCap = block->fastCap ? block->fastCap * 2 : 8;
+		block->fastSites = realloc(block->fastSites, block->fastCap * sizeof(*block->fastSites));
+	}
+	block->fastSites[block->fastCount++] = (struct FastSite) { (int32_t) (access - block->entry), (int32_t) (slow - block->entry) };
 }
 
 // Puts a block in its slot's lists, in the order of its body and of its cold code: always the last
@@ -372,6 +388,31 @@ static void addRanges(struct Jit* jit, struct Block* block) {
 	}
 }
 
+// The block whose code (body or cold code) is the last to start at or below p in p's slot, or NULL
+// (in the shared routines, below the slots, there is none).
+static struct Block* blockHolding(struct Jit* jit, const uint8_t* p) {
+	if (p < jit->codeStart || (size_t) (p - jit->codeStart) / JIT_SLOT >= (size_t) jit->slotCount) {
+		return NULL;
+	}
+	struct CodeSlot* slot = &jit->slots[(size_t) (p - jit->codeStart) / JIT_SLOT];
+	bool coldSide = slot->coldCount && backendColdSide(jit, p);
+	struct Block** ranges = coldSide ? slot->cold : slot->hot;
+	size_t lo = 0;
+	size_t hi = coldSide ? slot->coldCount : slot->hotCount;
+	if (!hi) {
+		return NULL;
+	}
+	while (hi - lo > 1) {
+		size_t mid = (lo + hi) / 2;
+		if ((coldSide ? ranges[mid]->cold : ranges[mid]->entry) <= p) {
+			lo = mid;
+		} else {
+			hi = mid;
+		}
+	}
+	return ranges[lo];
+}
+
 // Sets the PC (and where an exception taken now returns to) to their values at the site the current
 // helper was called from.
 static void syncSite(struct DC* dc) {
@@ -387,27 +428,10 @@ static void syncSite(struct DC* dc) {
 		dc->cpu.at = cached->at;
 		return;
 	}
-	// (a return into the shared routines, below the slots, is no block's)
-	if (ret < jit->codeStart || (size_t) (ret - jit->codeStart) / JIT_SLOT >= (size_t) jit->slotCount) {
+	struct Block* block = blockHolding(jit, ret);
+	if (!block) {
 		return;
 	}
-	struct CodeSlot* slot = &jit->slots[(size_t) (ret - jit->codeStart) / JIT_SLOT];
-	bool coldSide = slot->coldCount && backendColdSide(jit, ret);
-	struct Block** ranges = coldSide ? slot->cold : slot->hot;
-	size_t lo = 0;
-	size_t hi = coldSide ? slot->coldCount : slot->hotCount;
-	if (!hi) {
-		return;
-	}
-	while (hi - lo > 1) {
-		size_t mid = (lo + hi) / 2;
-		if ((coldSide ? ranges[mid]->cold : ranges[mid]->entry) <= ret) {
-			lo = mid;
-		} else {
-			hi = mid;
-		}
-	}
-	struct Block* block = ranges[lo];
 	uint32_t offset = ret - block->entry;
 	// Sites are recorded in code order.
 	int first = 0;
@@ -688,6 +712,7 @@ static void evictSlot(struct Jit* jit, int victim) {
 			block->allNext->allPrev = block->allPrev;
 		}
 		free(block->sites);
+		free(block->fastSites);
 		free(block->bytes);
 		free(block->out);
 		free(block->entries);
@@ -1352,6 +1377,7 @@ static struct Block* compileBlock(struct DC* dc, uint32_t pc, bool user, const s
 	jit->pinned = NULL;
 	if (!compiled) {
 		free(block->sites);
+		free(block->fastSites);
 		free(block->out);
 		free(block->entries);
 		free(block);
@@ -2256,6 +2282,7 @@ static void printStats(const struct Jit* jit) {
 	        (unsigned long long) jit->codeWrites, (unsigned long long) jit->invalidations, (unsigned long long) jit->faults,
 	        (unsigned long long) jit->exits[EXIT_CHECK], (unsigned long long) jit->exits[EXIT_LOOKUP], (unsigned long long) jit->exits[EXIT_LINK],
 	        (unsigned long long) jit->exits[EXIT_STEP], (unsigned long long) jit->exits[EXIT_EXACT]);
+	fprintf(stderr, "jit: fast map %s, %llu accesses made slow by a fault\n", jit->fast ? "on" : "off", (unsigned long long) jit->fastFaults);
 	fprintf(stderr, "jit: %llu instructions stepped (%llu mid-block), %llu by careful checks, %llu block starts put off, %llu careful copies put off\n",
 	        (unsigned long long) jit->stepped, (unsigned long long) jit->midSteps, (unsigned long long) jit->carefulSteps,
 	        (unsigned long long) jit->deferred, (unsigned long long) jit->carefulPutOff);
@@ -2273,6 +2300,121 @@ static size_t codeSizeFor(void) {
 	return eighth < CODE_SIZE_MIN ? CODE_SIZE_MIN : eighth > CODE_SIZE ? CODE_SIZE : (size_t) eighth;
 }
 
+#if JIT_FASTMEM
+// The fast map: the guest's 4 GB at jit->fast, inaccessible but for RAM (area 3, each of its four
+// mirrors) and the boot ROM (area 0's first 2 MB, read only) at P0's four images and at P1, P2 and P3,
+// mapped from the machine's shared memory (dcCreate()). Privileged code compiled with the MMU off
+// (as all compiled code is) reaches memory there directly; an access it can't make faults, and the
+// handler makes it go through the memory routine from then on.
+static struct Jit* faultJit;
+static struct sigaction faultOld[2];
+static bool faultInstalled;
+
+static void fastFault(int sig, siginfo_t* info, void* context) {
+	ucontext_t* uc = context;
+	struct Jit* jit = faultJit;
+#if defined(__aarch64__)
+	uint8_t* pc = (uint8_t*) uc->uc_mcontext.pc;
+#else
+	uint8_t* pc = (uint8_t*) uc->uc_mcontext.gregs[REG_RIP];
+#endif
+	struct Block* block = jit ? blockHolding(jit, pc) : NULL;
+	if (block) {
+		int32_t const access = (int32_t) (pc - block->entry);
+		int first = 0;
+		int last = block->fastCount - 1;
+		while (first <= last) {
+			int mid = (first + last) / 2;
+			const struct FastSite* site = &block->fastSites[mid];
+			if (site->access < access) {
+				first = mid + 1;
+			} else if (site->access > access) {
+				last = mid - 1;
+			} else {
+				uint8_t* to = backendFastPatch(pc, block->entry + site->slow);
+				++jit->fastFaults;
+#if defined(__aarch64__)
+				uc->uc_mcontext.pc = (uintptr_t) to;
+#else
+				uc->uc_mcontext.gregs[REG_RIP] = (greg_t) (uintptr_t) to;
+#endif
+				return;
+			}
+		}
+	}
+	struct sigaction* old = &faultOld[sig == SIGBUS];
+	if ((old->sa_flags & SA_SIGINFO) && old->sa_sigaction) {
+		old->sa_sigaction(sig, info, context);
+	} else if (!(old->sa_flags & SA_SIGINFO) && old->sa_handler != SIG_DFL && old->sa_handler != SIG_IGN) {
+		old->sa_handler(sig);
+	} else {
+		signal(sig, SIG_DFL);
+	}
+}
+
+static void fastFree(struct Jit* jit) {
+	if (faultJit == jit) {
+		faultJit = NULL;
+		// Each handler goes back only while it is still ours: a frontend can replace either, and this
+		// code can be unloaded right after.
+		const int signals[2] = { SIGSEGV, SIGBUS };
+		for (int i = 0; faultInstalled && i < 2; ++i) {
+			struct sigaction now;
+			if (!sigaction(signals[i], NULL, &now) && (now.sa_flags & SA_SIGINFO) && now.sa_sigaction == fastFault) {
+				sigaction(signals[i], &faultOld[i], NULL);
+			}
+		}
+		faultInstalled = false;
+	}
+	if (jit->fast) {
+		munmap(jit->fast, (size_t) 1 << 32);
+		jit->fast = NULL;
+	}
+	jit->dc->jitFast = NULL;
+}
+
+static void fastCreate(struct DC* dc, struct Jit* jit) {
+	if (dc->memFd < 0 || faultJit) {
+		return;
+	}
+	uint8_t* map = mmap(NULL, (size_t) 1 << 32, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+	if (map == MAP_FAILED) {
+		return;
+	}
+	jit->fast = map;
+	off_t const ram = (off_t) (dc->memOffset + offsetof(struct DC, ram));
+	off_t const bios = (off_t) (dc->memOffset + offsetof(struct DC, bios));
+	bool ok = true;
+	for (uint32_t segment = 0; segment < 7 && ok; ++segment) {
+		uint8_t* const at = map + ((size_t) segment << 29);
+		for (uint32_t mirror = 0; mirror < 4 && ok; ++mirror) {
+			ok = mmap(at + 0x0C000000 + mirror * DC_RAM_SIZE, DC_RAM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, dc->memFd, ram) != MAP_FAILED;
+		}
+		ok = ok && mmap(at, DC_BIOS_SIZE, PROT_READ, MAP_SHARED | MAP_FIXED, dc->memFd, bios) != MAP_FAILED;
+	}
+	if (ok) {
+		struct sigaction sa;
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_sigaction = fastFault;
+		sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+		sigemptyset(&sa.sa_mask);
+		if (!sigaction(SIGSEGV, &sa, &faultOld[0])) {
+			faultInstalled = !sigaction(SIGBUS, &sa, &faultOld[1]);
+			if (!faultInstalled) {
+				sigaction(SIGSEGV, &faultOld[0], NULL);
+			}
+		}
+		ok = faultInstalled;
+	}
+	if (!ok) {
+		fastFree(jit);
+		return;
+	}
+	faultJit = jit;
+	dc->jitFast = map;
+}
+#endif
+
 // Maps the code memory, writable and executable, and has the backend emit its shared routines.
 bool jitInit(struct DC* dc) {
 	readDebugSettings();
@@ -2282,7 +2424,11 @@ bool jitInit(struct DC* dc) {
 	}
 	jit->dc = dc;
 	dc->jit = jit;
+	dc->jitCodeMap = dc->ramCode;
 	jit->irqReturn = ~0u;
+#if JIT_FASTMEM
+	fastCreate(dc, jit);
+#endif
 	jit->codeSize = codeSizeFor();
 	if (debug.codeMb >= 4 && (size_t) debug.codeMb << 20 < jit->codeSize) {
 		jit->codeSize = (size_t) debug.codeMb << 20;
@@ -2364,6 +2510,9 @@ void jitDeinit(struct DC* dc) {
 	if (jit->code && jit->code != MAP_FAILED) {
 		munmap(jit->code, jit->codeSize);
 	}
+#if JIT_FASTMEM
+	fastFree(jit);
+#endif
 	free(jit);
 	dc->jit = NULL;
 	dc->lookup = NULL;

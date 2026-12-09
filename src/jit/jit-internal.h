@@ -194,6 +194,11 @@ struct Block {
 	struct Site* sites;
 	int siteCount;
 	int siteCap;
+	// Its accesses through the fast map, in the order they were emitted: each one's instruction and
+	// its way through the memory routine, as bytes from entry
+	struct FastSite* fastSites;
+	int fastCount;
+	int fastCap;
 	// The hash chain, and the list of every block
 	struct Block* hashNext;
 	struct Block* allNext;
@@ -231,6 +236,13 @@ struct Site {
 	// delay slot its branch's.
 	uint32_t pc;
 	uint32_t at;
+};
+
+// An access through the fast map. One that faults (an address the map doesn't hold) has its code made
+// a jump to its way through the memory routine (backendFastPatch()), which it takes from then on.
+struct FastSite {
+	int32_t access;
+	int32_t slow;
 };
 
 // The last sites looked up, by return address.
@@ -476,6 +488,9 @@ struct Jit {
 	uint64_t carefulSteps;
 	uint64_t midSteps;
 	uint64_t faults;
+	// The fast map's 4 GB (dc->jitFast), and its accesses made slow by a fault
+	uint8_t* fast;
+	uint64_t fastFaults;
 };
 
 enum MemKind {
@@ -504,6 +519,7 @@ static inline int accessSize(int kind) {
 int codeKindOf(struct DC*, uint32_t address);
 
 void jitRecordSite(struct Block*, uint32_t offset, uint32_t pc, uint32_t at);
+void jitRecordFast(struct Block*, const uint8_t* access, const uint8_t* slow);
 // With ARQDC_PERFMAP set, names generated code for perf in /tmp/perf-<pid>.map.
 void jitNameCode(const void* start, const void* end, const char* name);
 void jitNameBlock(const struct Block*, const void* bodyEnd, const void* cold, const void* end);
@@ -521,6 +537,9 @@ void backendPatchJump(uint8_t* site, const void* target);
 void backendReset(struct Jit*);
 // Whether the address is in the part of the code memory kept for cold code.
 bool backendColdSide(const struct Jit*, const uint8_t* p);
+// Makes an access through the fast map that faulted go its slow way, and returns where the host
+// continues now.
+uint8_t* backendFastPatch(uint8_t* access, uint8_t* slow);
 // For jit-layout.h when the code memory is full: empties the slot whose compiled code is least in
 // use and returns it, or NULL when none can go (then the caller flushes). Only called while
 // compiling, when no compiled code is running.

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 #define _POSIX_C_SOURCE 200809L  // localtime_r
+#define _DEFAULT_SOURCE          // syscall
 
 #include "dc.h"
 #include "jit/jit.h"
@@ -435,8 +436,46 @@ static uint64_t dcMapleDma(struct DC* dc) {
 #define SH4_LEAN_FLOAT(S) (DC_OF(S)->leanFloat)
 #include "sh4/sh4.inc"
 
-struct DC* dcCreate(void) {
+#if defined(__linux__) && (defined(__aarch64__) || defined(__x86_64__))
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#define DC_SHARED 1
+#endif
+
+// The machine's struct, zeroed. On Linux it is in shared memory, placed so that RAM starts on a 64 KB
+// boundary of the file, for the recompiler to map RAM and the boot ROM into its fast map as well
+// (ARQDC_FASTMEM=0: on the heap, with no fast map).
+static struct DC* dcAlloc(void) {
+#if DC_SHARED
+	_Static_assert(offsetof(struct DC, ram) % _Alignof(struct DC) == 0, "RAM can start on a page");
+	enum { PAGE = 1 << 16 };
+	const char* fast = getenv("ARQDC_FASTMEM");
+	int fd = fast && !strcmp(fast, "0") ? -1 : (int) syscall(SYS_memfd_create, "arq_dc", 1u /* MFD_CLOEXEC */);
+	if (fd >= 0) {
+		size_t offset = (PAGE - offsetof(struct DC, ram) % PAGE) % PAGE;
+		size_t size = (offset + sizeof(struct DC) + PAGE - 1) & ~(size_t) (PAGE - 1);
+		void* map = ftruncate(fd, (off_t) size) ? MAP_FAILED : mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+		if (map != MAP_FAILED) {
+			struct DC* dc = (struct DC*) ((uint8_t*) map + offset);
+			dc->memFd = fd;
+			dc->memOffset = offset;
+			dc->memMap = map;
+			dc->memSize = size;
+			return dc;
+		}
+		close(fd);
+	}
+#endif
 	struct DC* dc = calloc(1, sizeof(*dc));
+	if (dc) {
+		dc->memFd = -1;
+	}
+	return dc;
+}
+
+struct DC* dcCreate(void) {
+	struct DC* dc = dcAlloc();
 	if (dc) {
 		dc->cable = DC_CABLE_COMPOSITE;
 		for (unsigned port = 0; port < MAPLE_PORTS; ++port) {
@@ -460,6 +499,14 @@ void dcDestroy(struct DC* dc) {
 		free(dc->scene.seen);
 		free(dc->scene.order);
 		free(dc->scene.spare);
+#if DC_SHARED
+		if (dc->memFd >= 0) {
+			int fd = dc->memFd;
+			munmap(dc->memMap, dc->memSize);
+			close(fd);
+			return;
+		}
+#endif
 	}
 	free(dc);
 }

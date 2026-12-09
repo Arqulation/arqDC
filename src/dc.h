@@ -58,6 +58,10 @@ struct DC {
 	// next to the CPU, where ARM64 code reaches them with one instruction; ramCode is at the end.
 	struct Jit* jit;
 	struct LookupEntry* lookup;
+	// The recompiler's fast map of the guest's 4 GB (jit.c), or NULL; and ramCode, for compiled stores
+	// to check
+	uint8_t* jitFast;
+	uint8_t* jitCodeMap;
 	void* hostStack;
 	uint32_t exitPc;
 	int32_t exitReason;
@@ -122,6 +126,13 @@ struct DC {
 	void* discUser;
 	// Told of each packet command the drive takes, for a runner to show
 	void (*packetTrace)(const struct DC* dc, const uint8_t* packet);
+	// Where the struct is when it lives in shared memory (dcCreate(), on Linux), so the recompiler can
+	// map RAM and the boot ROM into its fast map as well: the file (-1 when it's on the heap), the
+	// struct's offset in it, and the mapping.
+	int memFd;
+	size_t memOffset;
+	void* memMap;
+	size_t memSize;
 	// For each word of RAM, whether compiled code was made from it (jit-internal.h's CODE_MAP_*)
 	uint8_t ramCode[DC_RAM_SIZE / 4];
 };

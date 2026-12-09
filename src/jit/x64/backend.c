@@ -40,6 +40,18 @@ void backendPatchJump(uint8_t* site, const void* target) {
 	patchRel32(site, target);
 }
 
+// The fast map's access becomes a jump to its way through the memory routine: the jump goes over the
+// load of the map's address before it (FAST_BASE_BYTES), which is long enough.
+enum { FAST_BASE_BYTES = 7 };
+_Static_assert(OFF(jitFast) > 127, "the fast map's address loads with a 32-bit displacement");
+
+uint8_t* backendFastPatch(uint8_t* access, uint8_t* slow) {
+	uint8_t* at = access - FAST_BASE_BYTES;
+	at[0] = 0xE9;
+	patchRel32(at + 1, slow);
+	return slow;
+}
+
 // Shared routines.
 
 // The cycle counter into the CPU state: cycles = nextEvent + r14d, in 64 bits. Uses rax.
@@ -430,15 +442,17 @@ struct Compiler {
 	struct Link links[2 * MAX_BLOCK_INSTS + 8];
 	uint8_t* linkSites[2 * MAX_BLOCK_INSTS + 8];
 	int linkCount;
-	// Accesses through R15 whose inline path missed: they go through the memory routine in the cold
-	// code.
+	// Accesses whose inline path missed (through the fast map, or without one through R15): they go
+	// through the memory routine in the cold code. access: the fast map's instruction, or NULL. An FMOV
+	// has three (one register, or a pair), and a delay slot can be compiled twice.
 	struct SlowAccess {
 		const struct Inst* in;
 		int kind;
 		uint8_t* sites[3];
 		int siteCount;
 		uint8_t* resume;
-	} slow[MAX_BLOCK_INSTS];
+		uint8_t* access;
+	} slow[6 * MAX_BLOCK_INSTS];
 	int slowCount;
 };
 
@@ -947,6 +961,54 @@ static int32_t systemField(unsigned id) {
 	}
 }
 
+// An access through the fast map (dc->jitFast) in privileged code: ecx = the address, edx = a store's
+// value; a load's result in eax. A misaligned address, or a store to a word compiled code came from,
+// goes through the memory routine in the cold code; so does an address the map doesn't hold, whose
+// access faults and is made a jump there (backendFastPatch()). Uses rax.
+static void emitFastAccess(struct Compiler* c, const struct Inst* in, int kind) {
+	struct Emitter* e = &c->e;
+	int const size = accessSize(kind);
+	if (c->slowCount == (int) (sizeof(c->slow) / sizeof(c->slow[0]))) {
+		// (no room for its way out of line: through the routine)
+		xCall(e, memRoutine(c, kind));
+		jitRecordSite(c->block, (uint32_t) (e->p - c->block->entry), in->address, in->slot ? in->address - 2 : in->address);
+		return;
+	}
+	struct SlowAccess* slow = &c->slow[c->slowCount++];
+	slow->in = in;
+	slow->kind = kind;
+	slow->siteCount = 0;
+	if (size > 1) {
+		xTestI(e, 1, R(RCX), (uint32_t) (size - 1));
+		slow->sites[slow->siteCount++] = xJcc(e, CC_NE, NULL);
+	}
+	if (kind >= MEM_STORE32) {
+		xMovRR(e, 4, RAX, RCX);
+		xShiftI(e, X_SHR, 4, R(RAX), 2);
+		xAluI(e, X_AND, 4, R(RAX), DC_RAM_SIZE / 4 - 1);
+		xAluI(e, X_CMP, 1, MI(R15, RAX, 1, OFF(ramCode)), 0);
+		slow->sites[slow->siteCount++] = xJcc(e, CC_NE, NULL);
+	}
+	xLoad(e, 8, RAX, M(R15, OFF(jitFast)));
+	slow->access = e->p;
+	struct Opnd const at = MI(RAX, RCX, 1, 0);
+	switch (kind) {
+	case MEM_LOAD32:
+		xLoad(e, 4, RAX, at);
+		break;
+	case MEM_LOADS16:
+		xMovsx(e, RAX, 2, at);
+		break;
+	case MEM_LOADS8:
+		xMovsx(e, RAX, 1, at);
+		break;
+	default:
+		xStore(e, accessSize(kind), at, RDX);
+		break;
+	}
+	slow->resume = e->p;
+}
+
 // Compiles a load or store: works out the address, calls the shared routine (or takes the inline
 // path for the stack), and then writes the result and the base back, so an access that faults
 // leaves the registers as they were.
@@ -1069,13 +1131,16 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 		xLea(e, 4, RCX, M(RCX, in->imm));
 		break;
 	}
-	if (base == 15 && in->size == 4 && !c->block->user) {
+	if (c->jit->fast && !c->block->user) {
+		emitFastAccess(c, in, kind);
+	} else if (base == 15 && in->size == 4 && !c->block->user) {
 		// Through the stack pointer, which points into RAM: inline when it lands there aligned and,
 		// for a store, misses compiled code; otherwise through the memory routine out of line.
 		struct SlowAccess* slow = &c->slow[c->slowCount++];
 		slow->in = in;
 		slow->kind = kind;
 		slow->siteCount = 0;
+		slow->access = NULL;
 		emitRamGuard(e, 4, slow->sites, &slow->siteCount);
 		xMovRR(e, 4, RAX, RCX);
 		xAluI(e, X_AND, 4, R(RAX), DC_RAM_SIZE - 4);
@@ -1198,8 +1263,12 @@ static void fpuAccess(struct Compiler* c, const struct Inst* in, int32_t field, 
 	if (!in->load) {
 		xLoad(e, 4, RDX, M(R15, field));
 	}
-	xCall(e, memRoutine(c, in->load ? MEM_LOAD32 : MEM_STORE32));
-	jitRecordSite(c->block, (uint32_t) (e->p - c->block->entry), in->address, in->slot ? in->address - 2 : in->address);
+	if (c->jit->fast && !c->block->user) {
+		emitFastAccess(c, in, in->load ? MEM_LOAD32 : MEM_STORE32);
+	} else {
+		xCall(e, memRoutine(c, in->load ? MEM_LOAD32 : MEM_STORE32));
+		jitRecordSite(c->block, (uint32_t) (e->p - c->block->entry), in->address, in->slot ? in->address - 2 : in->address);
+	}
 	if (in->load) {
 		xStore(e, 4, M(R15, field), RAX);
 	}
@@ -1915,6 +1984,9 @@ static bool compileInStretch(struct Jit* jit, struct Block* block, struct Inst* 
 	for (int i = 0; i < c.slowCount; ++i) {
 		struct SlowAccess* slow = &c.slow[i];
 		const struct Inst* in = slow->in;
+		if (slow->access) {
+			jitRecordFast(block, slow->access, e->p);
+		}
 		for (int s = 0; s < slow->siteCount; ++s) {
 			patchHere(e, slow->sites[s]);
 		}
