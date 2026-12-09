@@ -594,7 +594,7 @@ void retro_get_system_info(struct retro_system_info* info) {
 	memset(info, 0, sizeof(*info));
 	info->library_name = "arqDC";
 	info->library_version = ARQ_DC_VERSION;
-	info->valid_extensions = "chd|gdi|cdi|zip|cue|m3u";
+	info->valid_extensions = "chd|gdi|cdi|zip|cue|iso|ccd|mds|ecm|m3u";
 	info->need_fullpath = true;
 	info->block_extract = true;  // a zipped .gdi is read where it is
 }
