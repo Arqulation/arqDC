@@ -358,13 +358,16 @@ static void batch(struct Gpu* G, uint8_t kind, uint8_t pass, uint8_t reference, 
 	B->count = n;
 }
 
-// A polygon's tiles as a scissor, in the target's pixels
-// Whether a polygon's corners are inside the tiles its object lists put it in, by a pixel at least, so
-// that those tiles' scissor leaves all of it: then the render's whole area does as well, and the
-// polygons on either side with the same state make one draw with it
-static bool insideTiles(const struct HollyScenePoly* P) {
-	float left = (float) (P->tiles[0] * 32 + 1), top = (float) (P->tiles[1] * 32 + 1);
-	float right = (float) ((P->tiles[2] + 1) * 32 - 1), bottom = (float) ((P->tiles[3] + 1) * 32 - 1);
+// Whether a polygon's tiles' scissor would leave all of the pixels it covers: then the render's whole
+// area does as well, and the polygons on either side with the same state make one draw with it. Its
+// corners move right and down by half a pixel at most (pvr.glsl's screen.zw), so a corner on its tiles'
+// left or top edge, or half a pixel inside their right or bottom edge, covers no pixel centre past
+// them; and a side of the tiles on the render's own edge leaves nothing out.
+static bool insideTiles(const struct HollyScenePoly* P, const struct HollyScene* S) {
+	float left = P->tiles[0] ? (float) (P->tiles[0] * 32) : -INFINITY, top = P->tiles[1] ? (float) (P->tiles[1] * 32) : -INFINITY;
+	float right = (float) ((P->tiles[2] + 1) * 32), bottom = (float) ((P->tiles[3] + 1) * 32);
+	right = right >= (float) S->width ? INFINITY : right - 0.5f;
+	bottom = bottom >= (float) S->height ? INFINITY : bottom - 0.5f;
 	for (unsigned c = 0; c < P->corners; ++c) {
 		if (!(P->x[c] >= left && P->x[c] <= right && P->y[c] >= top && P->y[c] <= bottom)) {
 			return false;
@@ -372,6 +375,8 @@ static bool insideTiles(const struct HollyScenePoly* P) {
 	}
 	return true;
 }
+
+// A polygon's tiles as a scissor, in the target's pixels
 
 static void tilesOf(const uint8_t* tiles, int scale, int scissor[4]) {
 	scissor[0] = tiles[0] * 32 * scale;
@@ -405,7 +410,8 @@ static const uint8_t destinationFactor[8] = { GFX_ZERO, GFX_ONE, GFX_SRC_COLOR, 
 
 // A polygon of the background, opaque, punch-through or translucent list, as drawn the first time (pass
 // 0) or again in area 1 (pass 1). stencil: the render has opaque modifier volumes.
-static void polygon(struct Gpu* G, struct DC* dc, const struct HollyScenePoly* P, unsigned pass, bool stencil, bool preSort, int scale) {
+static void polygon(struct Gpu* G, struct DC* dc, const struct HollyScene* S, const struct HollyScenePoly* P, unsigned pass, bool stencil, bool preSort,
+                    int scale) {
 	unsigned list = P->list, vol = pass && P->volumes;
 	uint32_t isp = P->isp, tsp = P->tsp[vol];
 	uint32_t flags = (list == HOLLY_SCENE_PUNCH_THROUGH ? F_PUNCH_THROUGH : 0) | (P->shadow ? F_SHADOW : 0) | (P->volumes ? F_VOLUMES : 0) |
@@ -439,7 +445,7 @@ static void polygon(struct Gpu* G, struct DC* dc, const struct HollyScenePoly* P
 	}
 	GfxTexture* texture = isp & (1u << 25) ? textureFor(G, dc, P->tcw[vol], tsp) : G->blank;
 	int scissor[4];
-	if (insideTiles(P)) {
+	if (insideTiles(P, S)) {
 		memcpy(scissor, G->whole, sizeof(scissor));
 	} else {
 		tilesOf(P->tiles, scale, scissor);
@@ -515,20 +521,20 @@ static void draws(struct Gpu* G, struct DC* dc, const struct HollyScene* S, int 
 	G->whole[2] = (int) S->width * scale;
 	G->whole[3] = (int) S->height * scale;
 	for (uint32_t i = first[HOLLY_SCENE_BACKGROUND]; i < first[HOLLY_SCENE_OPAQUE_MODIFIER]; ++i) {
-		polygon(G, dc, &S->polys[i], 0, stencil, S->preSort, scale);
+		polygon(G, dc, S, &S->polys[i], 0, stencil, S->preSort, scale);
 	}
 	if (stencil) {
 		volumes(G, S, scale);
 		for (uint32_t i = first[HOLLY_SCENE_BACKGROUND]; i < first[HOLLY_SCENE_OPAQUE_MODIFIER]; ++i) {
 			if (S->polys[i].shadow) {
-				polygon(G, dc, &S->polys[i], 1, stencil, S->preSort, scale);
+				polygon(G, dc, S, &S->polys[i], 1, stencil, S->preSort, scale);
 			}
 		}
 	}
 	uint32_t n = first[HOLLY_SCENE_TRANSLUCENT_MODIFIER] - first[HOLLY_SCENE_TRANSLUCENT];
 	if (S->preSort || n < 2) {
 		for (uint32_t i = first[HOLLY_SCENE_TRANSLUCENT]; i < first[HOLLY_SCENE_TRANSLUCENT_MODIFIER]; ++i) {
-			polygon(G, dc, &S->polys[i], 0, false, S->preSort, scale);
+			polygon(G, dc, S, &S->polys[i], 0, false, S->preSort, scale);
 		}
 		return;
 	}
@@ -554,7 +560,7 @@ static void draws(struct Gpu* G, struct DC* dc, const struct HollyScene* S, int 
 	sortDepths = G->depths;
 	qsort(G->order, n, sizeof(*G->order), byDepth);
 	for (uint32_t i = 0; i < n; ++i) {
-		polygon(G, dc, &S->polys[first[HOLLY_SCENE_TRANSLUCENT] + G->order[i]], 0, false, false, scale);
+		polygon(G, dc, S, &S->polys[first[HOLLY_SCENE_TRANSLUCENT] + G->order[i]], 0, false, false, scale);
 	}
 }
 
