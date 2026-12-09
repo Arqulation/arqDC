@@ -149,6 +149,25 @@ static void coreEdges(struct HollyCorePoly* P, unsigned at, const double* x, con
 	}
 }
 
+// Whether the ISP leaves a polygon out: degenerate (det, the cross product of its first corners' edges,
+// zero or not a number), or culled: mode 1 the small, 2 those facing away (counter-clockwise on the
+// screen) and the small, 3 those facing toward and the small; small is below FPU_CULL_VAL. reverse: an
+// odd triangle of a strip, which faces the other way. The background isn't culled.
+static bool coreCulled(const struct Holly* H, uint32_t isp, double det, bool reverse, bool background) {
+	if (!(det != 0) || det != det) {
+		return true;
+	}
+	if (background) {
+		return false;
+	}
+	unsigned mode = (isp >> 27) & 3;
+	double facing = reverse ? -det : det;
+	if (mode && coreAbs(det) < coreAbs(taFloat(HOLLY_PVR(H, PVR_FPU_CULL_VAL)))) {
+		return true;
+	}
+	return (mode == 2 && facing < 0) || (mode == 3 && facing > 0);
+}
+
 // Sets up a polygon from its parameters at p (a 32-bit path offset): header words before its vertices,
 // each vertex vertexWords long, corners of them (3, or 4 for a quad) at index. reverse: an odd triangle
 // of a strip, which faces the other way. Culled and degenerate polygons aren't set up. The polygon's
@@ -178,20 +197,8 @@ static int coreSetup(struct Holly* H, struct HollyCore* C, uint32_t p, unsigned 
 		}
 	}
 	double det = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
-	if (!(det != 0) || det != det) {
+	if (coreCulled(H, P->isp, det, reverse, background)) {
 		return -1;
-	}
-	if (!background) {
-		// the ISP's culling: 1 the small, 2 those facing away (counter-clockwise on the screen) and
-		// the small, 3 those facing toward and the small; small is below FPU_CULL_VAL
-		unsigned mode = (P->isp >> 27) & 3;
-		double facing = reverse ? -det : det;
-		if (mode && coreAbs(det) < coreAbs(taFloat(HOLLY_PVR(H, PVR_FPU_CULL_VAL)))) {
-			return -1;
-		}
-		if ((mode == 2 && facing < 0) || (mode == 3 && facing > 0)) {
-			return -1;
-		}
 	}
 	coreEdges(P, 0, x, y, 0, 1, 2);
 	if (corners == 4) {
@@ -1158,7 +1165,15 @@ static bool coreSceneAdd(struct HollyScene* S, const struct HollyCorePoly* P, co
 			continue;
 		}
 		for (unsigned vol = 0; vol < 2; ++vol) {
-			unsigned w = vol && P->volumes;  // a polygon without a second volume has its first's twice
+			if (vol && !P->volumes) {
+				// a polygon without a second volume has its first's twice
+				Q->u[1][i] = Q->u[0][i];
+				Q->v[1][i] = Q->v[0][i];
+				Q->base[1][i] = Q->base[0][i];
+				Q->offset[1][i] = Q->offset[0][i];
+				break;
+			}
+			unsigned w = vol;
 			const struct CorePlane* A = P->attr[w];
 			if (textured) {
 				Q->u[vol][i] = (float) (corePlaneAt(&A[0], dx, dy) / z);
@@ -1176,6 +1191,79 @@ static bool coreSceneAdd(struct HollyScene* S, const struct HollyCorePoly* P, co
 	return true;
 }
 
+// A triangle into the scene, as coreSetup() and coreSceneAdd() make it, but with each corner's Z, U, V
+// and colours its vertex's own (which is what the planes through them give back there, but for
+// rounding), so without the planes. False when it is culled, or there was no memory.
+static bool coreSceneTriangle(struct Holly* H, struct HollyScene* S, uint32_t p, unsigned header, unsigned vertexWords, const unsigned* index, bool reverse, bool shadow, bool volumes, unsigned list, uint32_t key) {
+	uint32_t isp = taRead(H, p), at[3];
+	double x[3], y[3];
+	for (unsigned i = 0; i < 3; ++i) {
+		at[i] = p + 4 * (header + vertexWords * index[i]);
+		x[i] = taFloat(taRead(H, at[i]));
+		y[i] = taFloat(taRead(H, at[i] + 4));
+	}
+	double det = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+	if (coreCulled(H, isp, det, reverse, false)) {
+		return false;
+	}
+	struct HollyScenePoly* Q = coreSceneNew(S);
+	if (!Q) {
+		return false;
+	}
+	Q->isp = isp;
+	Q->tsp[0] = taRead(H, p + 4);
+	Q->tcw[0] = taRead(H, p + 8);
+	Q->tsp[1] = volumes ? taRead(H, p + 12) : Q->tsp[0];
+	Q->tcw[1] = volumes ? taRead(H, p + 16) : Q->tcw[0];
+	Q->list = (uint8_t) list;
+	Q->shadow = shadow;
+	Q->volumes = volumes;
+	Q->corners = 3;
+	Q->key = key;
+	for (unsigned i = 0; i < 3; ++i) {
+		Q->x[i] = (float) x[i];
+		Q->y[i] = (float) y[i];
+		Q->z[i] = taFloat(taRead(H, at[i] + 8));
+	}
+	if (list == HOLLY_SCENE_OPAQUE_MODIFIER || list == HOLLY_SCENE_TRANSLUCENT_MODIFIER) {
+		return true;
+	}
+	bool textured = isp & (1u << 25), offset = textured && (isp & (1u << 24)), gouraud = isp & (1u << 23), uv16 = isp & (1u << 22);
+	unsigned skip = (vertexWords - 3) / (volumes ? 2 : 1);
+	for (unsigned vol = 0; vol <= (unsigned) volumes; ++vol) {
+		for (unsigned i = 0; i < 3; ++i) {
+			uint32_t v = at[i] + 4 * (3 + skip * vol);
+			if (textured) {
+				uint32_t w = taRead(H, v);
+				if (uv16) {
+					Q->u[vol][i] = taFloat(w & 0xFFFF0000);
+					Q->v[vol][i] = taFloat(w << 16);
+					v += 4;
+				} else {
+					Q->u[vol][i] = taFloat(w);
+					Q->v[vol][i] = taFloat(taRead(H, v + 4));
+					v += 8;
+				}
+			}
+			Q->base[vol][i] = taRead(H, v);
+			Q->offset[vol][i] = offset ? taRead(H, v + 4) : 0;
+		}
+		if (!gouraud) {
+			// flat: vertex C's colours over it all
+			Q->base[vol][0] = Q->base[vol][1] = Q->base[vol][2];
+			Q->offset[vol][0] = Q->offset[vol][1] = Q->offset[vol][2];
+		}
+	}
+	if (!volumes) {
+		// a polygon without a second volume has its first's twice
+		memcpy(Q->u[1], Q->u[0], sizeof(Q->u[0]));
+		memcpy(Q->v[1], Q->v[0], sizeof(Q->v[0]));
+		memcpy(Q->base[1], Q->base[0], sizeof(Q->base[0]));
+		memcpy(Q->offset[1], Q->offset[0], sizeof(Q->offset[0]));
+	}
+	return true;
+}
+
 // The table of the polygons a list has given so far: a polygon's key (plus 1; 0 is a free place) and its
 // place in the scene (HOLLY_TA_NONE if it was culled)
 static uint32_t* coreSeen(struct HollyScene* S, uint32_t key) {
@@ -1185,6 +1273,57 @@ static uint32_t* coreSeen(struct HollyScene* S, uint32_t key) {
 			return &S->seen[2 * i];
 		}
 	}
+}
+
+// Puts n polygons from start in their keys' order (the order the tile accelerator stored them): pairs of
+// key and place sorted by key, 8 bits at a time, then the polygons moved into their order. Keys are
+// unique, so it is the order qsort() with coreSceneKeys() gives. False without the memory for it.
+static bool coreSceneSort(struct HollyScene* S, uint32_t start, uint32_t n) {
+	struct HollyScenePoly* P = S->polys + start;
+	uint32_t i = 1;
+	while (i < n && P[i - 1].key <= P[i].key) {
+		++i;
+	}
+	if (i >= n) {
+		return true;
+	}
+	if (n > S->sortCapacity) {
+		uint64_t* order = realloc(S->order, 2 * (size_t) n * sizeof(*order));
+		S->order = order ? order : S->order;
+		struct HollyScenePoly* spare = realloc(S->spare, n * sizeof(*spare));
+		S->spare = spare ? spare : S->spare;
+		if (!order || !spare) {
+			return false;
+		}
+		S->sortCapacity = n;
+	}
+	uint64_t *a = S->order, *b = S->order + n;
+	for (i = 0; i < n; ++i) {
+		a[i] = (uint64_t) P[i].key << 32 | i;
+	}
+	for (unsigned shift = 32; shift < 64; shift += 8) {
+		uint32_t count[257] = { 0 };
+		for (i = 0; i < n; ++i) {
+			++count[((a[i] >> shift) & 255) + 1];
+		}
+		if (count[((a[0] >> shift) & 255) + 1] == n) {
+			continue;  // (every key the same in these bits)
+		}
+		for (unsigned d = 0; d < 256; ++d) {
+			count[d + 1] += count[d];
+		}
+		for (i = 0; i < n; ++i) {
+			b[count[(a[i] >> shift) & 255]++] = a[i];
+		}
+		uint64_t* t = a;
+		a = b;
+		b = t;
+	}
+	memcpy(S->spare, P, n * sizeof(*P));
+	for (i = 0; i < n; ++i) {
+		P[i] = S->spare[(uint32_t) a[i]];
+	}
+	return true;
 }
 
 static int coreSceneKeys(const void* a, const void* b) {
@@ -1228,6 +1367,15 @@ static void coreSceneOne(struct Holly* H, struct HollyCore* C, struct HollyScene
 	place[0] = key + 1;
 	place[1] = HOLLY_TA_NONE;
 	++S->seenCount;
+	if (corners == 3) {
+		if (coreSceneTriangle(H, S, p, header, vertexWords, index, reverse, shadow, volumes, list, key)) {
+			struct HollyScenePoly* Q = &S->polys[S->count - 1];
+			Q->tiles[0] = Q->tiles[2] = (uint8_t) tx;
+			Q->tiles[1] = Q->tiles[3] = (uint8_t) ty;
+			place[1] = S->count - 1;
+		}
+		return;
+	}
 	unsigned taList = list == HOLLY_SCENE_OPAQUE ? TA_LIST_OPAQUE : list == HOLLY_SCENE_PUNCH_THROUGH ? TA_LIST_PUNCH_THROUGH
 	                  : list == HOLLY_SCENE_OPAQUE_MODIFIER ? TA_LIST_OPAQUE_MODIFIER : list == HOLLY_SCENE_TRANSLUCENT ? TA_LIST_TRANSLUCENT
 	                  : TA_LIST_TRANSLUCENT_MODIFIER;
@@ -1303,7 +1451,9 @@ static void coreSceneList(struct Holly* H, struct HollyCore* C, struct HollyScen
 			break;
 		}
 	}
-	qsort(S->polys + start, S->count - start, sizeof(*S->polys), coreSceneKeys);
+	if (!coreSceneSort(S, start, S->count - start)) {
+		qsort(S->polys + start, S->count - start, sizeof(*S->polys), coreSceneKeys);
+	}
 }
 
 // The render's scene, from its region array and lists. Its extent is the tiles the region array names;

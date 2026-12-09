@@ -458,6 +458,8 @@ void dcDestroy(struct DC* dc) {
 		free(dc->core.screen);
 		free(dc->scene.polys);
 		free(dc->scene.seen);
+		free(dc->scene.order);
+		free(dc->scene.spare);
 	}
 	free(dc);
 }

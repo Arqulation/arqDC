@@ -93,6 +93,8 @@ struct Batch {
 struct Gpu {
 	GfxDevice* device;
 	int scale;
+	// The render's whole area, the scissor of a polygon inside its tiles (draws())
+	int whole[4];
 	GfxProgram *polygons, *volumes, *fill;
 	GfxTexture *depth, *palette, *blank, *picture, *copy;
 	int depthWidth, depthHeight, pictureWidth, pictureHeight, copyWidth, copyHeight;
@@ -357,6 +359,20 @@ static void batch(struct Gpu* G, uint8_t kind, uint8_t pass, uint8_t reference, 
 }
 
 // A polygon's tiles as a scissor, in the target's pixels
+// Whether a polygon's corners are inside the tiles its object lists put it in, by a pixel at least, so
+// that those tiles' scissor leaves all of it: then the render's whole area does as well, and the
+// polygons on either side with the same state make one draw with it
+static bool insideTiles(const struct HollyScenePoly* P) {
+	float left = (float) (P->tiles[0] * 32 + 1), top = (float) (P->tiles[1] * 32 + 1);
+	float right = (float) ((P->tiles[2] + 1) * 32 - 1), bottom = (float) ((P->tiles[3] + 1) * 32 - 1);
+	for (unsigned c = 0; c < P->corners; ++c) {
+		if (!(P->x[c] >= left && P->x[c] <= right && P->y[c] >= top && P->y[c] <= bottom)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 static void tilesOf(const uint8_t* tiles, int scale, int scissor[4]) {
 	scissor[0] = tiles[0] * 32 * scale;
 	scissor[1] = tiles[1] * 32 * scale;
@@ -423,7 +439,11 @@ static void polygon(struct Gpu* G, struct DC* dc, const struct HollyScenePoly* P
 	}
 	GfxTexture* texture = isp & (1u << 25) ? textureFor(G, dc, P->tcw[vol], tsp) : G->blank;
 	int scissor[4];
-	tilesOf(P->tiles, scale, scissor);
+	if (insideTiles(P)) {
+		memcpy(scissor, G->whole, sizeof(scissor));
+	} else {
+		tilesOf(P->tiles, scale, scissor);
+	}
 	uint32_t first = corners(G, P, flags);
 	if (first != UINT32_MAX) {
 		batch(G, DRAW_POLYGONS, (uint8_t) pass, reference, texture, scissor, &state, first, G->vertexCount - first);
@@ -491,6 +511,9 @@ static void draws(struct Gpu* G, struct DC* dc, const struct HollyScene* S, int 
 	const uint32_t* first = S->first;
 	bool stencil = first[HOLLY_SCENE_OPAQUE_MODIFIER] < first[HOLLY_SCENE_TRANSLUCENT];
 	G->vertexCount = G->batchCount = 0;
+	G->whole[0] = G->whole[1] = 0;
+	G->whole[2] = (int) S->width * scale;
+	G->whole[3] = (int) S->height * scale;
 	for (uint32_t i = first[HOLLY_SCENE_BACKGROUND]; i < first[HOLLY_SCENE_OPAQUE_MODIFIER]; ++i) {
 		polygon(G, dc, &S->polys[i], 0, stencil, S->preSort, scale);
 	}

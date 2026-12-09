@@ -178,7 +178,8 @@ struct HollyScenePoly {
 // a tile clears the depth): first[] says where each list starts, and first[HOLLY_SCENE_LISTS] where they
 // end. backgroundDepth is the depth that clear sets. preSort: the translucent list is drawn as it came,
 // else sorted. width and height: the tiles' extent in pixels. seen, seenSize and seenCount are the walk's
-// own (a table of the polygons a list has given so far). The machine frees polys and seen.
+// own (a table of the polygons a list has given so far), and order and spare the sort's (sortCapacity
+// polygons' worth). The machine frees polys, seen, order and spare.
 struct HollyScene {
 	struct HollyScenePoly* polys;
 	uint32_t count, capacity;
@@ -188,4 +189,7 @@ struct HollyScene {
 	unsigned width, height;
 	uint32_t* seen;
 	uint32_t seenSize, seenCount;
+	uint64_t* order;
+	struct HollyScenePoly* spare;
+	uint32_t sortCapacity;
 };
