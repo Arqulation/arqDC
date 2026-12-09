@@ -690,6 +690,9 @@ bool gpuRender(void* user, struct DC* dc) {
 	uint32_t half = PVR(dc, PVR_HALF_OFFSET);
 	float shift = half & 1 ? 0 : 0.5f, tsp = (float) ((int) ((half >> 1) & 1) - (int) (half & 1)) * 0.5f * (float) scale;
 	struct Constants k = { { 2.0f / (float) S->width, 2.0f / (float) S->height, shift, shift }, 0, S->backgroundDepth, tsp, 0 };
+	// (they change only with the pass, and are sent only then: the GL device streams them again for
+	// each draw they are sent for)
+	bool sent = false;
 	for (uint32_t i = 0; i < G->batchCount; ++i) {
 		const struct Batch* B = &G->batches[i];
 		int x0 = B->scissor[0] < width ? B->scissor[0] : width, y0 = B->scissor[1] < height ? B->scissor[1] : height;
@@ -708,9 +711,12 @@ bool gpuRender(void* user, struct DC* dc) {
 			gfxDraw(D, 3, 0);
 			continue;
 		}
-		k.pass = B->pass;
 		gfxUse(D, B->kind == DRAW_VOLUMES ? G->volumes : G->polygons, &B->state);
-		gfxConstants(D, &k, sizeof(k));
+		if (!sent || k.pass != B->pass) {
+			k.pass = B->pass;
+			gfxConstants(D, &k, sizeof(k));
+			sent = true;
+		}
 		if (B->kind == DRAW_POLYGONS) {
 			gfxBindTexture(D, 0, B->texture, (struct GfxSampler) { 0 });
 			gfxBindTexture(D, 1, G->palette, (struct GfxSampler) { 0 });
