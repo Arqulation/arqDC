@@ -95,6 +95,7 @@ static uint8_t flagReads(const struct Inst* in) {
 		case SH4_OP_ROTCL:
 		case SH4_OP_ROTCR:
 		case SH4_OP_STCSR:
+		case SH4_OP_DIV1:
 			return F_T;
 		default:
 			return 0;
@@ -130,6 +131,7 @@ static uint8_t flagWrites(const struct Inst* in) {
 	case SH4_OP_CMPSTR:
 	case SH4_OP_DIV0S:
 	case SH4_OP_DIV0U:
+	case SH4_OP_DIV1:
 	case SH4_OP_DT:
 	case SH4_OP_TST:
 	case SH4_OP_TSTI:

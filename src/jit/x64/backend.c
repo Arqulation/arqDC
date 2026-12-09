@@ -418,6 +418,10 @@ struct Compiler {
 	uint8_t liveAfter[MAX_BLOCK_INSTS];
 	bool checkpoint[MAX_BLOCK_INSTS + 1];
 	int cur;
+	// SR.FD seen clear by compiled code since the block (or this instruction of a careful copy) was
+	// entered: its check is left out. A check that finds it set always leaves (the exact CPU takes the
+	// FPU's exception), and only the exact CPU's instructions that write SR (I_SYSTEM) change it.
+	bool fdClear;
 	// Cycles counted but not yet added to r14d.
 	int pending;
 	struct Stub stubs[MAX_BLOCK_INSTS + 2];
@@ -782,6 +786,39 @@ static void emitAlu(struct Compiler* c, const struct Inst* in, int index) {
 	case SH4_OP_DIV0U:
 		xAluI(e, X_AND, 4, M(R15, OFF(cpu.regs.sr)), ~(int32_t) (SH4_SR_Q | SH4_SR_M));
 		xAluRR(e, X_XOR, 4, R(RBP), RBP);
+		return;
+	case SH4_OP_DIV1:
+		// Without a branch (Q flips with the data). Rn shifted left through T; then, when Q = M, Rm taken
+		// away as Rn + ~Rm + 1, else Rm added: C is then the carry, or no borrow. Folding the
+		// interpreter's table, T = out ^ C ^ (Q != M) and the new Q = !T ^ M (out: Rn's old top bit).
+		loadGuest(c, RCX, m);
+		xAluRR(e, X_XOR, 4, R(RAX), RAX);
+		xBtI(e, 4, R(RBP), 0);
+		xShiftI(e, X_RCL, 4, guest(n), 1);
+		xSetcc(e, CC_B, R(RAX));  // out
+		xLoad(e, 4, RDX, M(R15, OFF(cpu.regs.sr)));
+		xMovRR(e, 4, RBP, RDX);
+		xShiftI(e, X_SHR, 4, R(RBP), 1);
+		xAluRR(e, X_XOR, 4, R(RBP), RDX);
+		xShiftI(e, X_SHR, 4, R(RBP), 8);
+		xAluI(e, X_AND, 4, R(RBP), 1);  // Q != M
+		xAluRR(e, X_XOR, 4, R(RAX), RBP);
+		xAluI(e, X_XOR, 4, R(RBP), 1);  // Q = M: taken away
+		xNeg(e, 4, R(RBP));
+		xAluRR(e, X_XOR, 4, R(RCX), RBP);  // Rm or ~Rm
+		xNeg(e, 4, R(RBP));  // 0 or 1 again, and C with it
+		xAluRR(e, X_ADC, 4, guest(n), RCX);
+		xSetcc(e, CC_B, R(RBP));
+		xAluRR(e, X_XOR, 4, R(RBP), RAX);  // T
+		xMovRR(e, 4, RAX, RDX);
+		xShiftI(e, X_SHR, 4, R(RAX), 9);
+		xAluRR(e, X_XOR, 4, R(RAX), RBP);
+		xAluI(e, X_XOR, 4, R(RAX), 1);
+		xAluI(e, X_AND, 4, R(RAX), 1);
+		xShiftI(e, X_SHL, 4, R(RAX), 8);
+		xAluI(e, X_AND, 4, R(RDX), ~(int32_t) SH4_SR_Q);
+		xAluRR(e, X_OR, 4, R(RDX), RAX);
+		xStore(e, 4, M(R15, OFF(cpu.regs.sr)), RDX);
 		return;
 	case SH4_OP_MULL:
 		loadGuest(c, RAX, n);
@@ -1228,9 +1265,13 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 	if (fpscr & mask & ~(uint32_t) SH4_FPSCR_RM) {
 		return false;  // double precision or an exception enabled
 	}
-	xLoad(e, 4, RAX, M(R15, OFF(cpu.regs.fpscr)));
-	xAluI(e, X_AND, 4, R(RAX), (int32_t) mask);
-	xAluI(e, X_CMP, 4, R(RAX), (int32_t) (fpscr & mask));
+	if (mask == SH4_FPSCR_PR) {
+		xTestI(e, 4, M(R15, OFF(cpu.regs.fpscr)), SH4_FPSCR_PR);
+	} else {
+		xLoad(e, 4, RAX, M(R15, OFF(cpu.regs.fpscr)));
+		xAluI(e, X_AND, 4, R(RAX), (int32_t) mask);
+		xAluI(e, X_CMP, 4, R(RAX), (int32_t) (fpscr & mask));
+	}
 	fail[(*failCount)++] = xJcc(e, CC_NE, NULL);
 	if (in->id == SH4_OP_FTRC) {
 		// as the a64 backend's: in range, toward zero into FPUL, the cause cleared
@@ -1375,9 +1416,10 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 		} else {
 			send = xJcc(e, CC_E, NULL);
 		}
-	} else {
+	} else if (!c->fdClear) {
 		xTestI(e, 4, M(R15, OFF(cpu.regs.sr)), SH4_SR_FD);
 		slow[slowCount++] = xJcc(e, CC_NE, NULL);
+		c->fdClear = true;
 	}
 	xLea(e, 4, R14, M(R14, in->clocks));
 	int n = in->n, m = in->m;
@@ -1698,6 +1740,9 @@ static void emitInst(struct Compiler* c, int index) {
 		return;
 	}
 	c->cur = index;
+	if (index == 0 || c->careful) {
+		c->fdClear = false;
+	}
 	if (c->careful) {
 		// Enters here between instructions, with T in ebp and nothing pending.
 		c->block->entries[index] = c->e.p;
@@ -1706,6 +1751,9 @@ static void emitInst(struct Compiler* c, int index) {
 		emitCheck(c, index, ahead(c, index));
 	}
 	emitOne(c, in, index);
+	if (in->kind == I_SYSTEM || in->kind == I_EXEC || in->kind == I_STEP) {
+		c->fdClear = false;
+	}
 	if (c->careful) {
 		clobberFlags(c);
 		flushPending(c);

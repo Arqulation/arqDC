@@ -470,6 +470,10 @@ struct Compiler {
 	uint8_t liveAfter[MAX_BLOCK_INSTS];
 	bool checkpoint[MAX_BLOCK_INSTS + 1];
 	int cur;
+	// SR.FD seen clear by compiled code since the block (or this instruction of a careful copy) was
+	// entered: its check is left out. A check that finds it set always leaves (the exact CPU takes the
+	// FPU's exception), and only the exact CPU's instructions that write SR (I_SYSTEM) change it.
+	bool fdClear;
 	// Cycles counted but not yet added to w20.
 	int pending;
 	struct Stub stubs[MAX_BLOCK_INSTS + 2];
@@ -861,7 +865,29 @@ static void emitAlu(struct Compiler* c, const struct Inst* in, int index) {
 		storeField(e, 16, OFF(cpu.regs.sr), 4);
 		aMov(e, R_T, ZR);
 		return;
-	case SH4_OP_SHAL:
+	case SH4_OP_DIV1:
+		// Without a branch (Q flips with the data). Rn shifted left through T; then, when Q = M, Rm taken
+		// away as Rn + ~Rm + 1, else Rm added: C is then the carry, or no borrow. Folding the
+		// interpreter's table, T = out ^ C ^ (Q != M) and the new Q = !T ^ M (out: Rn's old top bit).
+		loadField(e, 16, OFF(cpu.regs.sr), 4);
+		aDp(e, A_EOR, 17, 16, 16, S_LSR, 1);
+		aUbfx(e, 17, 17, 8, 1);  // Q != M
+		aLsrImm(e, 0, rn, 31);  // out
+		aDp(e, A_EOR, 0, 0, 17, S_LSL, 0);
+		aLogicImm(e, A_EOR_IMM, 17, 17, 1);  // Q = M: taken away
+		aDp(e, A_SUB, 1, ZR, 17, S_LSL, 0);
+		aDp(e, A_EOR, 1, rm, 1, S_LSL, 0);  // Rm or ~Rm
+		aDp(e, A_ORR, rn, R_T, rn, S_LSL, 1);
+		aDpImm(e, A_SUBS_IMM, ZR, 17, 1);  // C = taken away
+		aDp(e, A_ADCS, rn, rn, 1, S_LSL, 0);
+		aCset(e, 2, C_HS);
+		aDp(e, A_EOR, R_T, 2, 0, S_LSL, 0);  // T
+		aLsrImm(e, 2, 16, 9);
+		aDp(e, A_EOR, 2, 2, R_T, S_LSL, 0);
+		aLogicImm(e, A_EOR_IMM, 2, 2, 1);
+		aBfi(e, 16, 2, 8, 1);
+		storeField(e, 16, OFF(cpu.regs.sr), 4);
+		return;
 	case SH4_OP_SHLL:
 		if (tLive(c, index)) {
 			aLsrImm(e, R_T, rn, 31);
@@ -1157,6 +1183,7 @@ static void emitExecute(struct Compiler* c, const struct Inst* in) {
 // The FPU's register fields in the CPU state.
 #define FR(n) (OFF(cpu.regs.fr) + 4 * (n))
 #define XF(n) (OFF(cpu.regs.xf) + 4 * (n))
+_Static_assert(OFF(cpu.regs.fr) % 4 == 0 && OFF(cpu.regs.fr) + 64 < 16384, "aLdrS and aStrS reach FR0-FR15");
 
 // Where FMOV's register n is with FPSCR.SZ set: DRn's first half for an even n, XDn's for an odd one.
 static uint32_t pairField(int n) {
@@ -1289,9 +1316,13 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 		return false;
 	}
 	loadField(e, 0, OFF(cpu.regs.fpscr), 4);
-	logicConst(e, A_AND_IMM, A_AND, 0, 0, mask);
-	compareConst(e, 0, fpscr & mask);
-	fail[(*failCount)++] = aBcond(e, C_NE, NULL);
+	if (mask == SH4_FPSCR_PR) {
+		fail[(*failCount)++] = aTbnz(e, 0, 19, NULL);
+	} else {
+		logicConst(e, A_AND_IMM, A_AND, 0, 0, mask);
+		compareConst(e, 0, fpscr & mask);
+		fail[(*failCount)++] = aBcond(e, C_NE, NULL);
+	}
 	if (in->id == SH4_OP_FTRC) {
 		// FRm toward zero into FPUL, the cause cleared. Out of range (from -2^31 to just under 2^31) or a
 		// NaN is invalid: the helper's. A zero or a denormalized number gives 0, as FCVTZS does.
@@ -1312,16 +1343,13 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 	}
 	if (c->dc->leanFloat && in->id != SH4_OP_FIPR && in->id != SH4_OP_FTRV && in->id != SH4_OP_FCMPEQ && in->id != SH4_OP_FCMPGT) {
 		// Balanced float, as sh4FpuOp() does it: the host's single precision, nothing else
-		loadField(e, 0, FR(n), 4);
-		aFmovSW(e, 0, 0);
+		aLdrS(e, 0, R_DC, FR(n));
 		if (in->id == SH4_OP_FSQRT) {
 			aFsqrtS(e, 0, 0);
 		} else {
-			loadField(e, 1, FR(m), 4);
-			aFmovSW(e, 1, 1);
+			aLdrS(e, 1, R_DC, FR(m));
 			if (in->id == SH4_OP_FMAC) {
-				loadField(e, 2, FR(0), 4);
-				aFmovSW(e, 2, 2);
+				aLdrS(e, 2, R_DC, FR(0));
 				aFpD(e, A_FMUL_S, 1, 2, 1);  // FR0 * FRm, then + FRn
 				aFpD(e, A_FADD_S, 0, 1, 0);
 			} else {
@@ -1330,8 +1358,7 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 				aFpD(e, op, 0, 0, 1);
 			}
 		}
-		aFmovWS(e, 0, 0);
-		storeField(e, 0, FR(n), 4);
+		aStrS(e, 0, R_DC, FR(n));
 		return true;
 	}
 	if (in->id == SH4_OP_FIPR) {
@@ -1454,9 +1481,10 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 		} else {
 			send = aBcond(e, C_EQ, NULL);
 		}
-	} else {
+	} else if (!c->fdClear) {
 		loadField(e, 16, OFF(cpu.regs.sr), 4);
 		slow[slowCount++] = aTbnz(e, 16, 15, NULL);  // SR.FD
+		c->fdClear = true;
 	}
 	aAddImm(e, R_CYC, R_CYC, in->clocks, 17);
 	int n = in->n, m = in->m;
@@ -1788,6 +1816,9 @@ static void emitInst(struct Compiler* c, int index) {
 		return;
 	}
 	c->cur = index;
+	if (index == 0 || c->careful) {
+		c->fdClear = false;
+	}
 	if (c->careful) {
 		// Enters here between instructions, with T in w21 and nothing pending.
 		c->block->entries[index] = c->e.p;
@@ -1796,6 +1827,9 @@ static void emitInst(struct Compiler* c, int index) {
 		emitCheck(c, index, ahead(c, index));
 	}
 	emitOne(c, in, index);
+	if (in->kind == I_SYSTEM || in->kind == I_EXEC || in->kind == I_STEP) {
+		c->fdClear = false;
+	}
 	if (c->careful) {
 		clobberFlags(c);
 		flushPending(c);

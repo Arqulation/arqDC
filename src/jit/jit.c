@@ -1022,6 +1022,7 @@ void jitDecode(struct DC* dc, struct Inst* in, uint32_t address, uint16_t opcode
 	case SH4_OP_CMPSTR:
 	case SH4_OP_DIV0S:
 	case SH4_OP_DIV0U:
+	case SH4_OP_DIV1:
 	case SH4_OP_DMULS:
 	case SH4_OP_DMULU:
 	case SH4_OP_DT:
