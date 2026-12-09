@@ -198,11 +198,12 @@ struct HollyScene {
 // object lists, when it can tell the walk would find the same. Not the machine's state: the machine keeps
 // it beside that and lets it go when a state is loaded or the machine resets.
 //
-// A run is a list from its first polygon to its end; the last of each list (TA_LIST_*) is kept. Its
-// polygons are kept in the order they were stored, each as the walk finds it: at, its parameters'
-// offset in words (an object list entry's bits 0-20); k, the triangle in its strip (0 else); form, 0 a
-// strip's triangle, 1 a triangle array's, 2 a quad array's; bits, the entry's bits 21-24 (the skip and
-// the shadow); tiles, the box of the tiles whose lists took it (tiles[0] 0xFF for none).
+// A run is a list from its first polygon to its end; the last two of each list (TA_LIST_*) are kept,
+// for a render of the lists before while the TA takes the next ones. Its polygons are kept in the
+// order they were stored, each as the walk finds it: at, its parameters' offset in words (an object
+// list entry's bits 0-20); k, the triangle in its strip (0 else); form, 0 a strip's triangle, 1 a
+// triangle array's, 2 a quad array's; bits, the entry's bits 21-24 (the skip and the shadow); tiles,
+// the box of the tiles whose lists took it (tiles[0] 0xFF for none).
 struct HollyTaPoly {
 	uint32_t at;
 	uint8_t k, form, bits, spare;
@@ -226,14 +227,16 @@ struct HollyTaRun {
 	struct HollyTaPoly* polys;
 	uint32_t count, capacity;
 };
-// The runs, and the one being taken (-1 for none); low and high take in every usable run's lists, for
-// a write to the video RAM to be checked against quickly. walk: hollyScene() walks every list; check:
-// it walks those it takes from a run as well, and compares. taken and walked count the lists it took
+// The runs, list l's in run[2 * l] and run[2 * l + 1], newest[l] saying which of them began last; the
+// one being taken (-1 for none); low and high take in every usable run's lists, for a write to the
+// video RAM to be checked against quickly. walk: hollyScene() walks every list; check: it walks those
+// it takes from a run as well, and compares. taken and walked count the lists it took
 // from a run and walked, checked and differed those it compared and found different, and the first
 // that differed is described by diff: its list, the polygons the walk found and the run gave, the first
 // that differs.
 struct HollyTaRuns {
-	struct HollyTaRun run[5];
+	struct HollyTaRun run[10];
+	uint8_t newest[5];
 	uint32_t serial;
 	int current;
 	uint32_t low, high;

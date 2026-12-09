@@ -1467,7 +1467,38 @@ static bool coreSceneTaken(struct Holly* H, struct HollyCore* C, struct HollySce
 	if (!R || R->walk) {
 		return false;
 	}
-	const struct HollyTaRun* M = &R->run[slot];
+	// The run whose lists the region array names: by its first list, the list's last run, the one
+	// before it, or another list's of the same kind (modifier volumes or polygons) whose lists the
+	// region array names again; the list's last if none
+	const struct HollyTaRun* M = &R->run[2 * slot + R->newest[slot]];
+	{
+		uint32_t region = HOLLY_PVR(H, PVR_REGION_BASE) & 0xFFFFFC;
+		bool type2 = HOLLY_PVR(H, PVR_FPU_PARAM_CFG) & (1u << 21), last = false;
+		for (unsigned entries = 0; entries < HOLLY_TILES && !last; ++entries) {
+			uint32_t control = taRead(H, region);
+			uint32_t pointer = slot < 4 || type2 ? taRead(H, region + 4 + 4 * slot) : 0x80000000;
+			region += type2 ? 24 : 20;
+			last = control & 0x80000000;
+			if (pointer & 0x80000000) {
+				continue;
+			}
+			unsigned tx = (control >> 2) & 63, ty = (control >> 8) & 63;
+			static const uint8_t order[5][6] = {
+				{ 0, 1, 4, 5, 8, 9 }, { 2, 3, 6, 7 }, { 4, 5, 0, 1, 8, 9 }, { 6, 7, 2, 3 }, { 8, 9, 0, 1, 4, 5 },
+			};
+			unsigned kinds = slot == 1 || slot == 3 ? 4 : 6;
+			for (unsigned i = 0; i < kinds; ++i) {
+				// (the list's own two, the newest first)
+				unsigned r = i < 2 ? 2 * slot + (R->newest[slot] ^ i) : order[slot][i];
+				const struct HollyTaRun* N = &R->run[r];
+				if (N->usable && tx < N->across && ty < N->down && N->start[ty * N->across + tx] == (pointer & 0xFFFFFC)) {
+					M = N;
+					break;
+				}
+			}
+			break;
+		}
+	}
 	bool selection = !(HOLLY_PVR(H, PVR_FPU_SHAD_SCALE) & 0x100);
 	unsigned why = !M->usable ? HOLLY_WHY_SPOILED : M->open ? HOLLY_WHY_OPEN : M->selection != selection ? HOLLY_WHY_SELECTION : 99;
 	if (why == 99 && R->current >= 0) {

@@ -62,7 +62,7 @@ static inline bool taMeet(uint32_t low0, uint32_t high0, uint32_t low1, uint32_t
 static void taRunsSpan(struct HollyTaRuns* R) {
 	R->low = ~0u;
 	R->high = 0;
-	for (unsigned l = 0; l < 5; ++l) {
+	for (unsigned l = 0; l < 10; ++l) {
 		const struct HollyTaRun* N = &R->run[l];
 		if (N->usable) {
 			uint32_t low = N->low < N->moreLow ? N->low : N->moreLow, high = N->high > N->moreHigh ? N->high : N->moreHigh;
@@ -96,7 +96,7 @@ static void taRunStop(struct Holly* H, bool ended) {
 		return;
 	}
 	struct HollyTaRun* M = &R->run[R->current];
-	for (unsigned l = 0; l < 5; ++l) {
+	for (unsigned l = 0; l < 10; ++l) {
 		struct HollyTaRun* L = &R->run[l];
 		if (L != M && L->usable && taRunMeets(M, L)) {
 			L->usable = false;
@@ -125,7 +125,10 @@ static void taRunBegin(struct Holly* H, unsigned list, unsigned across, unsigned
 	if (list > TA_LIST_PUNCH_THROUGH) {
 		return;
 	}
-	struct HollyTaRun* M = &R->run[list];
+	// (the list's run before the last stays)
+	R->newest[list] ^= 1;
+	unsigned at = 2 * list + R->newest[list];
+	struct HollyTaRun* M = &R->run[at];
 	M->open = M->usable = true;
 	M->selection = !(HOLLY_PVR(H, 0x074) & 0x100);  // FPU_SHAD_SCALE (core.inc)
 	M->across = across;
@@ -147,7 +150,7 @@ static void taRunBegin(struct Holly* H, unsigned list, unsigned across, unsigned
 	memset(M->words, 0, across * down * sizeof(M->words[0]));
 	memset(M->ended, 0, across * down);
 	M->count = 0;
-	R->current = (int) list;
+	R->current = (int) at;
 	taRunsSpan(R);
 }
 
@@ -179,7 +182,7 @@ static inline void hollyTaRunsWritten(struct HollyTaRuns* R, uint32_t at) {
 	if (a < R->low || a > R->high) {
 		return;
 	}
-	for (unsigned l = 0; l < 5; ++l) {
+	for (unsigned l = 0; l < 10; ++l) {
 		struct HollyTaRun* N = &R->run[l];
 		if (N->usable && taRunHolds(N, a)) {
 			N->usable = false;
@@ -191,7 +194,7 @@ static inline void hollyTaRunsWritten(struct HollyTaRuns* R, uint32_t at) {
 
 // Every run let go: a state loaded, the machine reset
 static inline void hollyTaRunsDrop(struct HollyTaRuns* R) {
-	for (unsigned l = 0; l < 5; ++l) {
+	for (unsigned l = 0; l < 10; ++l) {
 		R->run[l].open = R->run[l].usable = false;
 	}
 	R->current = -1;

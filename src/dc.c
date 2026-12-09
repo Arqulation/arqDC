@@ -512,7 +512,7 @@ void dcDestroy(struct DC* dc) {
 		free(dc->scene.seen);
 		free(dc->scene.order);
 		free(dc->scene.spare);
-		for (unsigned l = 0; l < 5; ++l) {
+		for (unsigned l = 0; l < 10; ++l) {
 			free(dc->taRuns.run[l].polys);
 		}
 #if DC_SHARED
