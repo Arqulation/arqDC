@@ -1584,11 +1584,7 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 		// Only a store queue's address does anything (the operand cache isn't a cache here)
 		aLsrImm(e, 16, hostReg[in->n], 26);
 		aDpImm(e, A_SUBS_IMM, ZR, 16, 0x38);
-		if (in->slot) {
-			slow[slowCount++] = aBcond(e, C_EQ, NULL);
-		} else {
-			send = aBcond(e, C_EQ, NULL);
-		}
+		send = aBcond(e, C_EQ, NULL);
 	} else if (!c->fdClear) {
 		loadField(e, 16, OFF(cpu.regs.sr), 4);
 		aLogicImm(e, A_ANDS_IMM, ZR, 16, SH4_SR_FD);
@@ -1737,8 +1733,9 @@ static void emitFpuSlow(struct Compiler* c, const struct FpuSlow* s) {
 	}
 	spill(c);
 	if (s->helper) {
+		// (the store queue's helper takes a delay slot's as the exact CPU does)
 		aMovImm(e, 1, in->opcode);
-		aMovImm(e, 2, in->address);
+		aMovImm(e, 2, in->address | (s->helper == (const void*) jitHelperPref ? in->slot : 0));
 		callHelper(c, s->helper);
 	} else {
 		aMovImm(e, 1, in->opcode | (uint32_t) in->id << 16);

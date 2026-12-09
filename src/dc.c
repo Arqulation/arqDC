@@ -1050,10 +1050,13 @@ DC_JIT_FPU(FSRRA)
 
 // PREF for the recompiler: a store queue sent (the compiled code has checked the address and added the
 // clocks). False if it took an exception.
-bool dcJitPref(struct DC* dc, uint32_t op, uint32_t pc) {
+bool dcJitPref(struct DC* dc, uint32_t op, uint32_t pc, bool slot) {
 	struct SH4* S = &dc->cpu;
-	S->at = pc;
-	S->regs.pc = pc + 2;
+	// as sh4ExecuteId() takes it: an exception in a delayed branch's slot returns to the branch
+	S->at = slot ? pc - 2 : pc;
+	if (!slot) {
+		S->regs.pc = pc + 2;
+	}
 	return sh4Pref(S, op);
 }
 

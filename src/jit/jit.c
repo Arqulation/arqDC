@@ -2167,8 +2167,15 @@ uint32_t jitFaultKey(struct DC* dc) {
 	return blockKey(dc->cpu.regs.pc, userMode(dc));
 }
 
+// PREF sending a store queue, from compiled code (which has counted its clocks): address has bit 0 set
+// for a delayed branch's slot, which an exception returns to the branch from, as jitHelperExecute()'s.
 uint32_t jitHelperPref(struct DC* dc, uint32_t opcode, uint32_t address) {
-	if (!dcJitPref(dc, opcode, address)) {
+	bool slot = address & 1;
+	uint32_t pc = address & ~1u;
+	if (!dcJitPref(dc, opcode, pc, slot)) {
+		if (slot) {
+			slotFailed(dc, pc - 2);
+		}
 		return blockKey(dc->cpu.regs.pc, userMode(dc));
 	}
 	// as jitHelperExecute(): what the send did may need the exact CPU next

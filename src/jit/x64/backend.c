@@ -1534,11 +1534,7 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 		loadGuest(c, RAX, in->n);
 		xShiftI(e, X_SHR, 4, R(RAX), 26);
 		xAluI(e, X_CMP, 4, R(RAX), 0x38);
-		if (in->slot) {
-			slow[slowCount++] = xJcc(e, CC_E, NULL);
-		} else {
-			send = xJcc(e, CC_E, NULL);
-		}
+		send = xJcc(e, CC_E, NULL);
 	} else if (!c->fdClear) {
 		xTestI(e, 4, M(R15, OFF(cpu.regs.sr)), SH4_SR_FD);
 		slow[slowCount++] = xJcc(e, CC_NE, NULL);
@@ -1682,8 +1678,9 @@ static void emitFpuSlow(struct Compiler* c, const struct FpuSlow* s) {
 	}
 	spill(c);
 	if (s->helper) {
+		// (the store queue's helper takes a delay slot's as the exact CPU does)
 		xMovI(e, RSI, in->opcode);
-		xMovI(e, RDX, in->address);
+		xMovI(e, RDX, in->address | (s->helper == (const void*) jitHelperPref ? in->slot : 0));
 		callHelper(c, s->helper);
 	} else {
 		xMovI(e, RSI, in->opcode | (uint32_t) in->id << 16);
