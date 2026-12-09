@@ -1606,6 +1606,8 @@ static bool slotWritesT(const struct Inst* slot) {
 	return slot->kind == I_EXEC || slot->kind == I_FPU || flagWrites(slot);  // FCMP writes T
 }
 
+static void emitIndirect(struct Compiler* c, bool user);
+
 // The branches: a known target is a linked jump, a register's goes through the lookup. A delayed
 // branch reads what it needs first, then runs its slot, then goes; BSR, BSRF and JSR set PR before
 // the slot, keeping what it was for an exception there to put back.
@@ -1691,7 +1693,7 @@ static void emitBranch(struct Compiler* c, const struct Inst* in, int index) {
 		clobberFlags(c);
 		flushPending(c);
 		xLoad(e, 4, RAX, M(R15, OFF(jitTarget)));
-		xJmp(e, user ? c->jit->dispatchUser : c->jit->dispatchPrivileged);
+		emitIndirect(c, user);
 		return;
 	}
 	}
@@ -1828,6 +1830,31 @@ static void emitIdleHead(struct Compiler* c) {
 	xStoreI(e, 4, M(R15, OFF(exitReason)), EXIT_LOOKUP);
 	xJmp(e, c->jit->exitRoutine);
 	patchHere(e, same);
+}
+
+// An indirect branch to the address in eax: emitDispatchPc() and emitDispatchKey() at the branch's
+// own site, so that each indirect branch has its own jump for the host to predict; what isn't plain
+// (an odd address, or in user mode one above H'7FFFFFFF) goes to the shared ones.
+static void emitIndirect(struct Compiler* c, bool user) {
+	struct Emitter* e = &c->e;
+	xTestI(e, 4, R(RAX), user ? (int32_t) 0x80000001u : 1);
+	uint8_t* plain = xJcc(e, CC_E, NULL);
+	xJmp(e, user ? c->jit->dispatchUser : c->jit->dispatchPrivileged);
+	patchHere(e, plain);
+	if (user) {
+		xAluI(e, X_OR, 4, R(RAX), 1);
+	}
+	xMovRR(e, 4, RDX, RAX);
+	xShiftI(e, X_SHR, 4, R(RDX), 13);
+	xAluRR(e, X_XOR, 4, R(RDX), RAX);
+	xAluI(e, X_AND, 4, R(RDX), LOOKUP_SIZE - 1);
+	xShiftI(e, X_SHL, 4, R(RDX), 4);
+	xLoad(e, 8, RCX, M(R15, OFF(lookup)));
+	xAluRM(e, X_CMP, 4, RAX, MI(RCX, RDX, 1, 0));
+	uint8_t* miss = xJcc(e, CC_NE, NULL);
+	xJmpM(e, MI(RCX, RDX, 1, 8));
+	patchHere(e, miss);
+	xJmp(e, c->jit->lookupMiss);
 }
 
 // Compiles a block into the stretch being filled: the analysis, then each instruction, then the cold

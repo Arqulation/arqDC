@@ -1687,6 +1687,8 @@ static void emitSetPr(struct Compiler* c, const struct Inst* in) {
 	storeFieldImm(e, OFF(cpu.regs.pr), in->address + 4, 4);
 }
 
+static void emitIndirect(struct Compiler* c, bool user);
+
 // The branches: a known target is a linked jump, a register's goes through the lookup. A delayed
 // branch reads what it needs first, then runs its slot, then goes; BSR, BSRF and JSR set PR before
 // the slot, keeping what it was for an exception there to put back.
@@ -1767,7 +1769,7 @@ static void emitBranch(struct Compiler* c, const struct Inst* in, int index) {
 		clobberFlags(c);
 		flushPending(c);
 		loadField(e, 0, OFF(jitTarget), 4);
-		aB(e, user ? c->jit->dispatchUser : c->jit->dispatchPrivileged);
+		emitIndirect(c, user);
 		return;
 	}
 	}
@@ -1906,6 +1908,37 @@ static void emitIdleHead(struct Compiler* c) {
 	storeFieldImm(e, OFF(exitReason), EXIT_LOOKUP, 4);
 	aB(e, c->jit->exitRoutine);
 	patchHere(e, same);
+}
+
+// An indirect branch to the address in w0: emitDispatchPc() and emitDispatchKey() at the branch's
+// own site, so that each indirect branch has its own BR for the host to predict; what isn't plain
+// (an odd address, or in user mode one above H'7FFFFFFF) goes to the shared ones.
+static void emitIndirect(struct Compiler* c, bool user) {
+	struct Emitter* e = &c->e;
+	uint8_t* plain;
+	if (user) {
+		aLogicImm(e, A_ANDS_IMM, ZR, 0, 0x80000001u);
+		plain = aBcond(e, C_EQ, NULL);
+		aB(e, c->jit->dispatchUser);
+		patchHere(e, plain);
+		aLogicImm(e, A_ORR_IMM, 0, 0, 1);
+	} else {
+		plain = aTbz(e, 0, 0, NULL);
+		aB(e, c->jit->dispatchPrivileged);
+		patchHere(e, plain);
+	}
+	aLsrImm(e, 2, 0, 13);
+	aDp(e, A_EOR, 2, 2, 0, S_LSL, 0);
+	aAndBits(e, 2, 2, 0, LOOKUP_BITS);
+	loadField(e, 1, OFF(lookup), 8);
+	aDp(e, A_ADD | W64, 1, 1, 2, S_LSL, 4);
+	aLdr(e, 3, 1, 0);
+	aDp(e, A_SUBS, ZR, 3, 0, S_LSL, 0);
+	uint8_t* miss = aBcond(e, C_NE, NULL);
+	aLdrX(e, 3, 1, 8);
+	aBr(e, 3);
+	patchHere(e, miss);
+	aB(e, c->jit->lookupMiss);
 }
 
 // Compiles a block into the stretch being filled: the analysis, then each instruction, then the cold
