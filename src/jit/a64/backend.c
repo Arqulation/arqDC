@@ -1252,6 +1252,13 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 	case SH4_OP_FCMPGT:
 		mask = SH4_FPSCR_PR;
 		break;
+	case SH4_OP_FIPR:
+	case SH4_OP_FTRV:
+		if (!c->dc->leanFloat) {
+			return false;
+		}
+		mask = SH4_FPSCR_PR;
+		break;
 	case SH4_OP_FADD:
 	case SH4_OP_FSUB:
 	case SH4_OP_FMUL:
@@ -1270,6 +1277,35 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 	logicConst(e, A_AND_IMM, A_AND, 0, 0, mask);
 	compareConst(e, 0, fpscr & mask);
 	fail[(*failCount)++] = aBcond(e, C_NE, NULL);
+	if (in->id == SH4_OP_FIPR) {
+		// Balanced float, as sh4LeanFipr(): the four products, added in pairs and then the pairs
+		unsigned fn = (in->opcode >> 8) & 12, fm = (in->opcode >> 6) & 12;
+		aAddImmX(e, 0, R_DC, FR(fm));
+		aAddImmX(e, 1, R_DC, FR(fn));
+		aLdrQ(e, 0, 0);
+		aLdrQ(e, 1, 1);
+		aFp4S(e, A_FMUL_4S, 0, 0, 1);
+		aFp4S(e, A_FADDP_4S, 0, 0, 0);
+		aFaddpS(e, 0, 0);
+		aFmovWS(e, 0, 0);
+		storeField(e, 0, FR(fn + 3), 4);
+		return true;
+	}
+	if (in->id == SH4_OP_FTRV) {
+		// as sh4LeanFtrv(): XMTRX's columns scaled by FVn's elements, added in turn
+		unsigned fn = (in->opcode >> 8) & 12;
+		aAddImmX(e, 0, R_DC, XF(0));
+		aAddImmX(e, 1, R_DC, FR(fn));
+		aLd1x4S(e, 0, 0);
+		aLdrQ(e, 4, 1);
+		aFmulElem4S(e, 5, 0, 4, 0);
+		for (unsigned j = 1; j < 4; ++j) {
+			aFmulElem4S(e, 6, j, 4, j);
+			aFp4S(e, A_FADD_4S, 5, 5, 6);
+		}
+		aStrQ(e, 5, 1);
+		return true;
+	}
 	if (in->id == SH4_OP_FCMPEQ || in->id == SH4_OP_FCMPGT) {
 		for (int i = 0; i < 2; ++i) {
 			int key = 2 + i;

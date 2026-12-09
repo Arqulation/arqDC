@@ -5,7 +5,7 @@
 // dcrun --bios folder [--disc image] [--frames n] [--trace n] [--trace-regs n] [--shot file.ppm] [--packets]
 //       [--press button@frame ...] [--clock now|seconds] [--device port=kind ...] [--socket A1=kind ...]
 //       [--vmu A1=file ...] [--lcd] [--flash file] [--wav file.wav] [--aica-writes n] [--jit] [--hashes n]
-//       [--gpu vulkan|gl] [--scale n] [--state-save frame:file] [--state-load file] [--runahead] [--io-from frame]
+//       [--gpu vulkan|gl] [--lean-float] [--scale n] [--state-save frame:file] [--state-load file] [--runahead] [--io-from frame]
 //       [--region auto|japan|usa|europe] [--tv auto|ntsc|pal]
 // Runs the Dreamcast headless from its boot ROM (dc_boot.bin, and dc_flash.bin if it is there, in the
 // folder given), with a disc in the drive if one is given (src/disc/gdimage.h's kinds), and says where
@@ -323,6 +323,7 @@ int main(int argc, char** argv) {
 	bool traceRegs = false;
 	bool lcd = false;
 	bool jit = false;
+	bool leanFloat = false;
 	long hashes = 0;
 	const char* gpuName = NULL;
 	int scale = 1;
@@ -357,6 +358,8 @@ int main(int argc, char** argv) {
 			lcd = true;
 		} else if (!strcmp(argv[i], "--jit")) {
 			jit = true;
+		} else if (!strcmp(argv[i], "--lean-float")) {
+			leanFloat = true;
 		} else if (!strcmp(argv[i], "--gpu") && i + 1 < argc) {
 			gpuName = argv[++i];
 		} else if (!strcmp(argv[i], "--scale") && i + 1 < argc) {
@@ -402,7 +405,7 @@ int main(int argc, char** argv) {
 		fprintf(stderr, "usage: dcrun --bios folder [--disc image] [--frames n] [--trace n] [--trace-regs n] [--shot file.ppm] [--packets] [--press button@frame ...] [--clock now|seconds]\n"
 			"             [--device A=controller|arcade|twin|racing|pedals|fishing|gun|mouse|keyboard|none ...] [--socket A1=vmu|pack|empty ...] [--vmu A1=file ...] [--lcd] [--flash file] [--wav file.wav] [--aica-writes n] [--jit] [--hashes n]\n"
 			"             [--region auto|japan|usa|europe] [--tv auto|ntsc|pal]\n"
-			"             [--gpu vulkan|gl] [--scale n] [--state-save frame:file] [--state-load file] [--runahead] [--io-from frame]\n");
+			"             [--gpu vulkan|gl] [--lean-float] [--scale n] [--state-save frame:file] [--state-load file] [--runahead] [--io-from frame]\n");
 		return 2;
 	}
 	struct DC* dc = dcCreate();
@@ -467,6 +470,7 @@ int main(int argc, char** argv) {
 	printf("region: %s, %s (the disc is made for%s%s%s)\n", regionNames[region], tv == DC_TV_PAL ? "PAL" : "NTSC",
 		dcDiscRegions(dc) & 1 ? " Japan" : "", dcDiscRegions(dc) & 2 ? " the USA" : "", dcDiscRegions(dc) & 4 ? " Europe" : "");
 	dcReset(dc);
+	dcSetLeanFloat(dc, leanFloat);
 	if (jit && !dcSetRecompiler(dc, true)) {
 		fprintf(stderr, "dcrun: the recompiler can't run on this host; the interpreter runs everything\n");
 	}

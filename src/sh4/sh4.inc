@@ -811,6 +811,36 @@ static bool sh4StoreD(struct SH4* S, unsigned n, double r, bool inexact) {
 	return true;
 }
 
+// ---- Balanced float: FIPR and FTRV in the host's single precision, without the chip's rounding, causes
+// or exceptions, in the order the recompiler's vector code works them (so both give the same bits).
+
+#ifndef SH4_LEAN_FLOAT
+#define SH4_LEAN_FLOAT(S) false
+#endif
+
+// FVm . FVn: the products added in pairs, then the pairs
+static uint32_t sh4LeanFipr(const uint32_t* a, const uint32_t* b) {
+	float p[4];
+	for (int i = 0; i < 4; ++i) {
+		p[i] = sh4F(a[i]) * sh4F(b[i]);
+	}
+	return sh4FBits((p[0] + p[1]) + (p[2] + p[3]));
+}
+
+// XMTRX times FVn into FVn: XMTRX's columns (XF0-3, XF4-7, ...) scaled by FVn's elements and added in turn
+static void sh4LeanFtrv(uint32_t* v, const uint32_t* xf) {
+	float r[4], x[4];
+	for (int j = 0; j < 4; ++j) {
+		x[j] = sh4F(v[j]);
+	}
+	for (int i = 0; i < 4; ++i) {
+		r[i] = ((sh4F(xf[i]) * x[0] + sh4F(xf[4 + i]) * x[1]) + sh4F(xf[8 + i]) * x[2]) + sh4F(xf[12 + i]) * x[3];
+	}
+	for (int i = 0; i < 4; ++i) {
+		v[i] = sh4FBits(r[i]);
+	}
+}
+
 // ---- FPU arithmetic
 
 enum { SH4_FADD, SH4_FSUB, SH4_FMUL, SH4_FDIV };
@@ -1250,6 +1280,10 @@ static inline __attribute__((always_inline)) bool sh4FpuOp(struct SH4* S, uint32
 			break;
 		}
 		unsigned n = (op >> 8) & 12, m = (op >> 6) & 12, cause;
+		if (SH4_LEAN_FLOAT(S)) {
+			S->regs.fr[n + 3] = sh4LeanFipr(&S->regs.fr[m], &S->regs.fr[n]);
+			break;
+		}
 		uint32_t r = sh4FiprDot(&S->regs.fr[m], 1, &S->regs.fr[n], 1, FPU_RZ, FPU_DN, &cause);
 		sh4FpuBegin(S);
 		sh4FpuSet(S, cause);
@@ -1272,6 +1306,10 @@ static inline __attribute__((always_inline)) bool sh4FpuOp(struct SH4* S, uint32
 		}
 		unsigned n = (op >> 8) & 12, all = 0;
 		uint32_t r[4];
+		if (SH4_LEAN_FLOAT(S)) {
+			sh4LeanFtrv(&S->regs.fr[n], S->regs.xf);
+			break;
+		}
 		for (int i = 0; i < 4; ++i) {
 			unsigned cause;
 			r[i] = sh4FiprDot(&S->regs.fr[n], 1, &S->regs.xf[i], 4, FPU_RZ, FPU_DN, &cause);

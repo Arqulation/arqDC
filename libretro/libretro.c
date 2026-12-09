@@ -179,6 +179,10 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 	{ "arq_dc_cpu", "CPU Emulation", NULL,
 		"The recompiler is much faster; the interpreter is there for checking a problem. Applies on Restart.",
 		NULL, "system", CHOICES({ "Recompiler", NULL }, { "Interpreter", NULL }), "Recompiler" },
+	{ "arq_dc_float", "Float Accuracy", NULL,
+		"Exact works the vector instructions (FIPR and FTRV) as the console's chip rounds them. Balanced works them in the "
+		"host's own floating point: much faster, a hair different in the last bits, which few games show. Applies on Restart.",
+		NULL, "system", CHOICES({ "Exact", NULL }, { "Balanced", NULL }), "Exact" },
 	{ "arq_dc_renderer", "Renderer", NULL,
 		"Auto draws on the GPU with whatever the frontend draws with (Vulkan or OpenGL), else on the CPU. Software "
 		"draws on the CPU. Vulkan and OpenGL draw on the GPU, at the Resolution below, and leave the CPU much "
@@ -662,6 +666,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 	}
 	readOptions();
 	dc->cable = (uint8_t) cableOption();
+	dcSetLeanFloat(dc, optionIs(environ_cb, "arq_dc_float", "Balanced"));
 	if (!optionIs(environ_cb, "arq_dc_cpu", "Interpreter") && !dcSetRecompiler(dc, true) && log_cb) {
 		log_cb(RETRO_LOG_INFO, "arqDC: no recompiler for this CPU; the interpreter runs the games\n");
 	}

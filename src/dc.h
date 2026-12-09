@@ -69,6 +69,8 @@ struct DC {
 	// A compiled access that the exact CPU would take an exception for: compiled code leaves before
 	// its instruction
 	bool jitFault;
+	// Balanced float (dcSetLeanFloat()): FIPR and FTRV in the host's single precision. Not machine state.
+	bool leanFloat;
 	// While the recompiler goes round a loop on the exact CPU to see whether it waits (jit.c)
 	bool idleProbing;
 	// Counts the times events ran; and for idle loops, its value when the run loop last looked at an
@@ -208,6 +210,9 @@ void dcStep(struct DC* dc);
 // The SH-4 recompiler (src/jit) on or off: dcRunFrame() then runs compiled code where it can. False
 // when it can't be turned on (a host it doesn't compile for, or no executable memory). It starts off.
 bool dcSetRecompiler(struct DC* dc, bool on);
+// Balanced float on or off: FIPR and FTRV worked in the host's single precision, fast but not as the
+// chip rounds them, by the interpreter and the recompiler alike. It starts off (exact).
+void dcSetLeanFloat(struct DC* dc, bool on);
 // The picture the video output shows, as it stands in video RAM: FB_R_CTRL's format, FB_R_SIZE's size
 // and FB_R_SOF1's start (and FB_R_SOF2's for an interlaced mode's second field, woven in), converted
 // to 0x00RRGGBB, without the border or the scaling. width and height say its size; false when the

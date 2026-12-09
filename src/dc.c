@@ -432,6 +432,7 @@ static uint64_t dcMapleDma(struct DC* dc) {
 #define SH4_SERIAL_OUT(S, byte) dcSerialOut(DC_OF(S), byte)
 #define SH4_SQ_BURST(S, a, data) dcSqBurst(DC_OF(S), a, data)
 #define SH4_ON_OTHER(S) (DC_OF(S)->idleProbing ? jitIdleOther(DC_OF(S)) : (void) 0)
+#define SH4_LEAN_FLOAT(S) (DC_OF(S)->leanFloat)
 #include "sh4/sh4.inc"
 
 struct DC* dcCreate(void) {
@@ -901,6 +902,15 @@ double dcFieldRate(const struct DC* dc) {
 		lines /= 2;  // interlaced: the frame's lines shared by its two fields
 	}
 	return (double) DC_CPU_HZ * 27 / ((double) hollyLineLength(H) * lines);
+}
+
+void dcSetLeanFloat(struct DC* dc, bool on) {
+	if (dc->leanFloat != on) {
+		dc->leanFloat = on;
+		if (dc->jit) {
+			jitFlush(dc);  // compiled code has the setting built in
+		}
+	}
 }
 
 bool dcSetRecompiler(struct DC* dc, bool on) {
