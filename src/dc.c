@@ -69,12 +69,22 @@ static void dcCh2Dma(struct DC* dc);
 static uint64_t dcMapleDma(struct DC* dc);
 #define HOLLY_RENDER(H) dcRender(DC_OF_HOLLY(H))
 static void dcRender(struct DC* dc);
-#define HOLLY_VRAM_WRITTEN(H, at) (DC_OF_HOLLY(H)->core.written[((at) & (HOLLY_VRAM_SIZE - 1)) >> 12] = DC_OF_HOLLY(H)->core.renders)
+static inline void dcVramWritten(struct DC* dc, uint32_t at);
+#define HOLLY_VRAM_WRITTEN(H, at) dcVramWritten(DC_OF_HOLLY(H), at)
+#define HOLLY_TA_RUNS(H) (&DC_OF_HOLLY(H)->taRuns)
 #define HOLLY_GD_DMA(H) dcGdDma(DC_OF_HOLLY(H))
 static void dcGdDma(struct DC* dc);
 #define HOLLY_G2_DMA(H, c) dcG2Dma(DC_OF_HOLLY(H), c)
 static uint64_t dcG2Dma(struct DC* dc, unsigned channel);
 #include "holly/holly.inc"
+
+// The video RAM's byte at at (a 64-bit path offset) written: the textures a renderer on the GPU made from
+// its page go, and so does a tile accelerator's run whose lists it is in
+static inline void dcVramWritten(struct DC* dc, uint32_t at) {
+	at &= HOLLY_VRAM_SIZE - 1;
+	dc->core.written[at >> 12] = dc->core.renders;
+	hollyTaRunsWritten(&dc->taRuns, at);
+}
 #define AICA_NOW(A) (DC_OF_AICA(A)->cpu.cycles)
 #define AICA_HZ DC_CPU_HZ
 #define AICA_SCHEDULE(A) dcSchedule(DC_OF_AICA(A))
@@ -238,7 +248,7 @@ static inline void dcWrite(struct DC* dc, uint32_t a, unsigned size, uint32_t v)
 		if ((a >> 26) == 3 && dc->ramCode[(a & (DC_RAM_SIZE - 1)) >> 2]) {
 			jitCodeWritten(dc, a, (int) size);
 		} else if ((a >> 26) == 1) {
-			dc->core.written[(p - dc->holly.vram) >> 12] = dc->core.renders;
+			dcVramWritten(dc, (uint32_t) (p - dc->holly.vram));
 		}
 	} else if (!dcIoWrite(dc, a, size, v)) {
 		dcUnmapped(dc, a, size, true);
@@ -485,6 +495,9 @@ struct DC* dcCreate(void) {
 			}
 		}
 		dcSetDevice(dc, 0, MAPLE_CONTROLLER);
+		dc->taRuns.current = -1;
+		dc->taRuns.walk = getenv("ARQDC_SCENEWALK") != NULL;
+		dc->taRuns.check = getenv("ARQDC_SCENECHECK") != NULL;
 		dcReset(dc);
 	}
 	return dc;
@@ -499,6 +512,9 @@ void dcDestroy(struct DC* dc) {
 		free(dc->scene.seen);
 		free(dc->scene.order);
 		free(dc->scene.spare);
+		for (unsigned l = 0; l < 5; ++l) {
+			free(dc->taRuns.run[l].polys);
+		}
 #if DC_SHARED
 		if (dc->memFd >= 0) {
 			int fd = dc->memFd;
@@ -542,6 +558,7 @@ static void dcResetParts(struct DC* dc) {
 	for (unsigned i = 0; i < HOLLY_VRAM_SIZE >> 12; ++i) {
 		dc->core.written[i] = dc->core.renders;
 	}
+	hollyTaRunsDrop(&dc->taRuns);
 }
 
 void dcReset(struct DC* dc) {
@@ -636,6 +653,7 @@ static void dcTakeHolly(struct DC* dc, const uint8_t* from) {
 		}
 	}
 	memcpy(&dc->holly, H, sizeof(dc->holly));
+	hollyTaRunsDrop(&dc->taRuns);
 }
 
 // Whether a card or the flash a state brings differs from what is there: then it is written again

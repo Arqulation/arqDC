@@ -823,6 +823,22 @@ int main(int argc, char** argv) {
 			printf("picture: %ux%u in %s\n", w, h, shot);
 		}
 	}
+	if (getenv("ARQDC_STATS") || getenv("ARQDC_SCENECHECK")) {
+		// the GPU's scenes: lists taken from the tile accelerator's runs and walked, and the check's count
+		const struct HollyTaRuns* T = &dc->taRuns;
+		fprintf(stderr, "scene: taken %llu %llu %llu %llu %llu, walked %llu %llu %llu %llu %llu, checked %llu, differed %llu",
+		        (unsigned long long) T->taken[0], (unsigned long long) T->taken[1], (unsigned long long) T->taken[2], (unsigned long long) T->taken[3], (unsigned long long) T->taken[4],
+		        (unsigned long long) T->walked[0], (unsigned long long) T->walked[1], (unsigned long long) T->walked[2], (unsigned long long) T->walked[3], (unsigned long long) T->walked[4],
+		        (unsigned long long) T->checked, (unsigned long long) T->differed);
+		fprintf(stderr, ", why");
+		for (unsigned i = 0; i < 16; ++i) {
+			fprintf(stderr, " %llu", (unsigned long long) T->why[i]);
+		}
+		if (T->differed) {
+			fprintf(stderr, " (first: list %u, walked %u, taken %u, differing at %u)", T->diff[0], T->diff[1], T->diff[2], T->diff[3]);
+		}
+		fprintf(stderr, "\n");
+	}
 	dcDestroy(dc);
 	gdImageClose(disc);
 	return 0;

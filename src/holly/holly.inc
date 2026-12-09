@@ -19,6 +19,7 @@
 //                         its registers give it, and says how many of the CPU's clocks that takes
 //   HOLLY_VRAM_WRITTEN(H, at)  Holly wrote the video RAM's byte at at (a 64-bit path offset): textures
 //                         and the frame buffer through the tile accelerator's paths, the renderer's pixels
+//   HOLLY_TA_RUNS(H)      the machine's struct HollyTaRuns (holly.h), or NULL to keep none
 // and calls hollyReset() at power-on, hollyEvents() when HOLLY_NOW() reaches H->nextEvent, and
 // hollySbRead/Write() and hollyPvrRead/Write() for the registers (32-bit accesses; the machine answers
 // for addresses these say they don't know).
@@ -31,6 +32,9 @@
 #endif
 #ifndef HOLLY_VRAM_WRITTEN
 #define HOLLY_VRAM_WRITTEN(H, at) ((void) 0)
+#endif
+#ifndef HOLLY_TA_RUNS
+#define HOLLY_TA_RUNS(H) ((struct HollyTaRuns*) NULL)
 #endif
 // A render's length: half a millisecond, whatever it draws, until the renderer is timed (docs/OPEN.md 16)
 #define HOLLY_RENDER_CLOCKS 100000

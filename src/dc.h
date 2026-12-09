@@ -120,6 +120,7 @@ struct DC {
 	// A renderer of the frontend's (dcSetRenderer()) and the render it is given.
 	struct HollyCore core;
 	struct HollyScene scene;
+	struct HollyTaRuns taRuns;
 	bool (*renderer)(void* user, struct DC* dc);
 	void* rendererUser;
 	bool (*discRead)(void* user, uint32_t fad, uint8_t* sector);

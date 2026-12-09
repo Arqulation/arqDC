@@ -193,3 +193,58 @@ struct HollyScene {
 	struct HollyScenePoly* spare;
 	uint32_t sortCapacity;
 };
+
+// What the tile accelerator's lists gave, for hollyScene() to take their polygons without walking the
+// object lists, when it can tell the walk would find the same. Not the machine's state: the machine keeps
+// it beside that and lets it go when a state is loaded or the machine resets.
+//
+// A run is a list from its first polygon to its end; the last of each list (TA_LIST_*) is kept. Its
+// polygons are kept in the order they were stored, each as the walk finds it: at, its parameters'
+// offset in words (an object list entry's bits 0-20); k, the triangle in its strip (0 else); form, 0 a
+// strip's triangle, 1 a triangle array's, 2 a quad array's; bits, the entry's bits 21-24 (the skip and
+// the shadow); tiles, the box of the tiles whose lists took it (tiles[0] 0xFF for none).
+struct HollyTaPoly {
+	uint32_t at;
+	uint8_t k, form, bits, spare;
+	uint8_t tiles[4];
+};
+// open: being taken. usable: its polygons are as the walk would find them in its lists, which nothing
+// has written since (it ended, every polygon's parameters are where the walk would look, and no object
+// list set came). selection: FPU_SHAD_SCALE's two volumes when it began. serial: the runs begun before
+// it. The 32-bit path offsets it wrote between (low above high for none): low and high in the tiles'
+// first blocks (between areaLow and areaHigh, from TA_OL_BASE), moreLow and moreHigh in the blocks
+// from TA_NEXT_OPB, paramLow and paramHigh its parameters. For each tile: where its list starts, how
+// many words of it the walk reads (entries and links), whether its end was written.
+struct HollyTaRun {
+	bool open, usable;
+	bool selection;
+	unsigned across, down;
+	uint32_t serial;
+	uint32_t areaLow, areaHigh, low, high, moreLow, moreHigh, paramLow, paramHigh;
+	uint32_t start[HOLLY_TILES], words[HOLLY_TILES];
+	uint8_t ended[HOLLY_TILES];
+	struct HollyTaPoly* polys;
+	uint32_t count, capacity;
+};
+// The runs, and the one being taken (-1 for none); low and high take in every usable run's lists, for
+// a write to the video RAM to be checked against quickly. walk: hollyScene() walks every list; check:
+// it walks those it takes from a run as well, and compares. taken and walked count the lists it took
+// from a run and walked, checked and differed those it compared and found different, and the first
+// that differed is described by diff: its list, the polygons the walk found and the run gave, the first
+// that differs.
+struct HollyTaRuns {
+	struct HollyTaRun run[5];
+	uint32_t serial;
+	int current;
+	uint32_t low, high;
+	bool walk, check;
+	uint64_t taken[5], walked[5], checked, differed;
+	uint32_t diff[4];
+	// why lists were walked (HOLLY_WHY_*), and why runs were spoiled
+	uint64_t why[16];
+};
+enum {
+	HOLLY_WHY_SPOILED, HOLLY_WHY_OPEN, HOLLY_WHY_SELECTION, HOLLY_WHY_BEING_TAKEN, HOLLY_WHY_TILE, HOLLY_WHY_POINTER,
+	HOLLY_WHY_UNENDED, HOLLY_WHY_LONG, HOLLY_WHY_UNNAMED,
+	HOLLY_WHY_WRITTEN, HOLLY_WHY_LATER, HOLLY_WHY_OWN, HOLLY_WHY_STOPPED, HOLLY_WHY_LAYOUT, HOLLY_WHY_SET, HOLLY_WHY_MEMORY,
+};

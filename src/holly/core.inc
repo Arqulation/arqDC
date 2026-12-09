@@ -1333,6 +1333,28 @@ static int coreSceneKeys(const void* a, const void* b) {
 
 // A polygon of a list at tile (tx, ty): set up into the scene the first time a tile gives it, and the
 // box of its tiles grown each time
+// A polygon of an object list into the scene: a triangle as coreSceneTriangle() makes it, a quad as
+// coreSetup() and coreSceneAdd() do. False when it is culled, or there was no memory.
+static bool coreSceneMake(struct Holly* H, struct HollyCore* C, struct HollyScene* S, uint32_t p, unsigned header, unsigned vertexWords, const unsigned* index, unsigned corners, bool reverse, bool shadow, bool volumes, unsigned list, uint32_t key) {
+	if (corners == 3) {
+		return coreSceneTriangle(H, S, p, header, vertexWords, index, reverse, shadow, volumes, list, key);
+	}
+	unsigned taList = list == HOLLY_SCENE_OPAQUE ? TA_LIST_OPAQUE : list == HOLLY_SCENE_PUNCH_THROUGH ? TA_LIST_PUNCH_THROUGH
+	                  : list == HOLLY_SCENE_OPAQUE_MODIFIER ? TA_LIST_OPAQUE_MODIFIER : list == HOLLY_SCENE_TRANSLUCENT ? TA_LIST_TRANSLUCENT
+	                  : TA_LIST_TRANSLUCENT_MODIFIER;
+	C->count = 0;
+	if (coreSetup(H, C, p, header, vertexWords, index, corners, reverse, shadow, volumes, taList, false) < 0) {
+		return false;
+	}
+	double x[4], y[4];
+	for (unsigned i = 0; i < corners; ++i) {
+		uint32_t v = p + 4 * (header + vertexWords * index[i]);
+		x[i] = taFloat(taRead(H, v));
+		y[i] = taFloat(taRead(H, v + 4));
+	}
+	return coreSceneAdd(S, &C->polys[0], x, y, corners, key, list);
+}
+
 static void coreSceneOne(struct Holly* H, struct HollyCore* C, struct HollyScene* S, uint32_t p, unsigned k, unsigned header, unsigned vertexWords, const unsigned* index, unsigned corners, bool reverse, bool shadow, bool volumes, unsigned list, unsigned tx, unsigned ty) {
 	uint32_t key = (p & (HOLLY_VRAM_SIZE - 1)) << 3 | k;
 	if (2 * (S->seenCount + 1) > S->seenSize) {
@@ -1367,29 +1389,7 @@ static void coreSceneOne(struct Holly* H, struct HollyCore* C, struct HollyScene
 	place[0] = key + 1;
 	place[1] = HOLLY_TA_NONE;
 	++S->seenCount;
-	if (corners == 3) {
-		if (coreSceneTriangle(H, S, p, header, vertexWords, index, reverse, shadow, volumes, list, key)) {
-			struct HollyScenePoly* Q = &S->polys[S->count - 1];
-			Q->tiles[0] = Q->tiles[2] = (uint8_t) tx;
-			Q->tiles[1] = Q->tiles[3] = (uint8_t) ty;
-			place[1] = S->count - 1;
-		}
-		return;
-	}
-	unsigned taList = list == HOLLY_SCENE_OPAQUE ? TA_LIST_OPAQUE : list == HOLLY_SCENE_PUNCH_THROUGH ? TA_LIST_PUNCH_THROUGH
-	                  : list == HOLLY_SCENE_OPAQUE_MODIFIER ? TA_LIST_OPAQUE_MODIFIER : list == HOLLY_SCENE_TRANSLUCENT ? TA_LIST_TRANSLUCENT
-	                  : TA_LIST_TRANSLUCENT_MODIFIER;
-	C->count = 0;
-	if (coreSetup(H, C, p, header, vertexWords, index, corners, reverse, shadow, volumes, taList, false) < 0) {
-		return;
-	}
-	double x[4], y[4];
-	for (unsigned i = 0; i < corners; ++i) {
-		uint32_t v = p + 4 * (header + vertexWords * index[i]);
-		x[i] = taFloat(taRead(H, v));
-		y[i] = taFloat(taRead(H, v + 4));
-	}
-	if (coreSceneAdd(S, &C->polys[0], x, y, corners, key, list)) {
+	if (coreSceneMake(H, C, S, p, header, vertexWords, index, corners, reverse, shadow, volumes, list, key)) {
 		struct HollyScenePoly* Q = &S->polys[S->count - 1];
 		Q->tiles[0] = Q->tiles[2] = (uint8_t) tx;
 		Q->tiles[1] = Q->tiles[3] = (uint8_t) ty;
@@ -1456,6 +1456,121 @@ static void coreSceneList(struct Holly* H, struct HollyCore* C, struct HollyScen
 	}
 }
 
+// One of the lists from its run (holly.h's struct HollyTaRun) instead of the walk, when the walk would
+// find the run's polygons: the run is usable (nothing wrote over its lists since, the list being taken
+// included) and took FPU_SHAD_SCALE's two volumes as they are now; the region array names each of its
+// tiles' lists where the run began it (a tile named twice, or not at all if its list is empty); the
+// walk wouldn't run out of what it may read. Each polygon then comes as the walk makes it, with the
+// tiles that listed it, and the list in the order the polygons were stored. False to walk it.
+static bool coreSceneTaken(struct Holly* H, struct HollyCore* C, struct HollyScene* S, unsigned slot, unsigned list) {
+	struct HollyTaRuns* R = HOLLY_TA_RUNS(H);
+	if (!R || R->walk) {
+		return false;
+	}
+	const struct HollyTaRun* M = &R->run[slot];
+	bool selection = !(HOLLY_PVR(H, PVR_FPU_SHAD_SCALE) & 0x100);
+	unsigned why = !M->usable ? HOLLY_WHY_SPOILED : M->open ? HOLLY_WHY_OPEN : M->selection != selection ? HOLLY_WHY_SELECTION : 99;
+	if (why == 99 && R->current >= 0) {
+		const struct HollyTaRun* N = &R->run[R->current];
+		if (taRunMeets(N, M)) {
+			why = HOLLY_WHY_BEING_TAKEN;
+		}
+	}
+	if (why != 99) {
+		++R->why[why];
+		return false;
+	}
+	uint32_t region = HOLLY_PVR(H, PVR_REGION_BASE) & 0xFFFFFC;
+	bool type2 = HOLLY_PVR(H, PVR_FPU_PARAM_CFG) & (1u << 21), last = false;
+	uint8_t named[HOLLY_TILES];
+	unsigned tiles = M->across * M->down;
+	memset(named, 0, tiles);
+	uint64_t reads = 0;
+	for (unsigned budget = HOLLY_VRAM_SIZE / 4; budget >= CORE_PIXELS && !last; budget -= CORE_PIXELS) {
+		uint32_t control = taRead(H, region);
+		uint32_t pointer = slot < 4 || type2 ? taRead(H, region + 4 + 4 * slot) : 0x80000000;
+		region += type2 ? 24 : 20;
+		last = control & 0x80000000;
+		reads += CORE_PIXELS;
+		if (pointer & 0x80000000) {
+			continue;
+		}
+		unsigned tx = (control >> 2) & 63, ty = (control >> 8) & 63, t = ty * M->across + tx;
+		if (tx >= M->across || ty >= M->down || (pointer & 0xFFFFFC) != M->start[t] || !M->ended[t]) {
+			++R->why[tx >= M->across || ty >= M->down ? HOLLY_WHY_TILE : (pointer & 0xFFFFFC) != M->start[t] ? HOLLY_WHY_POINTER : HOLLY_WHY_UNENDED];
+			return false;
+		}
+		named[t] = 1;
+		reads += M->words[t];
+	}
+	if (!last || reads > HOLLY_VRAM_SIZE / 4) {
+		++R->why[HOLLY_WHY_LONG];
+		return false;
+	}
+	for (unsigned t = 0; t < tiles; ++t) {
+		if (M->words[t] && !named[t]) {
+			++R->why[HOLLY_WHY_UNNAMED];
+			return false;
+		}
+	}
+	static const unsigned array[4] = { 0, 1, 2, 3 };
+	uint32_t params = HOLLY_PVR(H, PVR_PARAM_BASE) & 0xF00000, start = S->count;
+	bool modifier = list == HOLLY_SCENE_OPAQUE_MODIFIER || list == HOLLY_SCENE_TRANSLUCENT_MODIFIER;
+	S->first[list] = start;
+	for (uint32_t i = 0; i < M->count; ++i) {
+		const struct HollyTaPoly* P = &M->polys[i];
+		if (P->tiles[0] == 0xFF) {
+			continue;
+		}
+		bool shadow = !modifier && (P->bits & 8), volumes = shadow && selection;
+		unsigned skip = P->bits & 7, vertexWords = 3 + skip * (volumes ? 2 : 1), header = volumes ? 5 : 3, k = P->k;
+		uint32_t p = params + P->at * 4, key = (p & (HOLLY_VRAM_SIZE - 1)) << 3 | k;
+		unsigned strip[3] = { k, k + 1, k + 2 };
+		bool made = P->form == 0 ? coreSceneMake(H, C, S, p, header, vertexWords, strip, 3, k & 1, shadow, volumes, list, key)
+		                         : coreSceneMake(H, C, S, p, header, vertexWords, array, P->form == 1 ? 3 : 4, false, shadow, volumes, list, key);
+		if (made) {
+			memcpy(S->polys[S->count - 1].tiles, P->tiles, 4);
+		}
+	}
+	if (!coreSceneSort(S, start, S->count - start)) {
+		qsort(S->polys + start, S->count - start, sizeof(*S->polys), coreSceneKeys);
+	}
+	return true;
+}
+
+// A list into the scene: from its run if it can be, else walked. With the runs' check, one taken from
+// its run is walked too, and the two compared.
+static void coreSceneListOf(struct Holly* H, struct HollyCore* C, struct HollyScene* S, unsigned slot, unsigned list) {
+	struct HollyTaRuns* R = HOLLY_TA_RUNS(H);
+	if (!coreSceneTaken(H, C, S, slot, list)) {
+		coreSceneList(H, C, S, slot, list);
+		if (R) {
+			++R->walked[slot];
+		}
+		return;
+	}
+	++R->taken[slot];
+	if (!R->check) {
+		return;
+	}
+	static struct HollyScene walked;
+	walked.count = 0;
+	coreSceneList(H, C, &walked, slot, list);
+	uint32_t start = S->first[list], n = S->count - start, i = 0;
+	while (i < n && i < walked.count && !memcmp(&S->polys[start + i], &walked.polys[i], sizeof(walked.polys[i]))) {
+		++i;
+	}
+	++R->checked;
+	if (i < n || i < walked.count) {
+		if (!R->differed++) {
+			R->diff[0] = list;
+			R->diff[1] = walked.count;
+			R->diff[2] = n;
+			R->diff[3] = i;
+		}
+	}
+}
+
 // The render's scene, from its region array and lists. Its extent is the tiles the region array names;
 // the background is there if a tile clears its depth; the translucent list is pre-sorted if a tile with
 // one says so (type 2 entries) or ISP_FEED_CFG does.
@@ -1491,11 +1606,11 @@ static void hollyScene(struct Holly* H, struct HollyCore* C, struct HollyScene* 
 			Q->tiles[3] = (uint8_t) most[1];
 		}
 	}
-	coreSceneList(H, C, S, 0, HOLLY_SCENE_OPAQUE);
-	coreSceneList(H, C, S, 4, HOLLY_SCENE_PUNCH_THROUGH);
-	coreSceneList(H, C, S, 1, HOLLY_SCENE_OPAQUE_MODIFIER);
-	coreSceneList(H, C, S, 2, HOLLY_SCENE_TRANSLUCENT);
-	coreSceneList(H, C, S, 3, HOLLY_SCENE_TRANSLUCENT_MODIFIER);
+	coreSceneListOf(H, C, S, 0, HOLLY_SCENE_OPAQUE);
+	coreSceneListOf(H, C, S, 4, HOLLY_SCENE_PUNCH_THROUGH);
+	coreSceneListOf(H, C, S, 1, HOLLY_SCENE_OPAQUE_MODIFIER);
+	coreSceneListOf(H, C, S, 2, HOLLY_SCENE_TRANSLUCENT);
+	coreSceneListOf(H, C, S, 3, HOLLY_SCENE_TRANSLUCENT_MODIFIER);
 	S->first[HOLLY_SCENE_LISTS] = S->count;
 }
 
