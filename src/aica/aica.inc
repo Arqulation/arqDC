@@ -217,9 +217,19 @@ static void aicaRegStore(struct AICA* A, uint32_t a, unsigned size, uint32_t v, 
 static uint32_t aicaArmLoad(struct AICA* A, uint32_t a, unsigned size) {
 	a &= ~(size - 1);
 	if (a < 0x00800000) {
-		uint32_t v = 0;
-		memcpy(&v, &A->ram[a & (AICA_RAM_SIZE - 1)], size);
-		return v;
+		// (each size its own copy, which the compiler makes one load)
+		const uint8_t* p = &A->ram[a & (AICA_RAM_SIZE - 1)];
+		if (size == 4) {
+			uint32_t v;
+			memcpy(&v, p, 4);
+			return v;
+		}
+		if (size == 2) {
+			uint16_t v;
+			memcpy(&v, p, 2);
+			return v;
+		}
+		return *p;
 	}
 	if (a < 0x00800000 + AICA_REGS_SIZE) {
 		uint32_t v = aicaRegWord(A, a & (AICA_REGS_SIZE - 4), true) >> ((a & 3) * 8);
@@ -233,7 +243,15 @@ static uint32_t aicaArmLoad(struct AICA* A, uint32_t a, unsigned size) {
 static void aicaArmStore(struct AICA* A, uint32_t a, uint32_t v, unsigned size) {
 	a &= ~(size - 1);
 	if (a < 0x00800000) {
-		memcpy(&A->ram[a & (AICA_RAM_SIZE - 1)], &v, size);
+		uint8_t* p = &A->ram[a & (AICA_RAM_SIZE - 1)];
+		if (size == 4) {
+			memcpy(p, &v, 4);
+		} else if (size == 2) {
+			uint16_t h = (uint16_t) v;
+			memcpy(p, &h, 2);
+		} else {
+			*p = (uint8_t) v;
+		}
 	} else if (a < 0x00800000 + AICA_REGS_SIZE) {
 		aicaRegStore(A, a & (AICA_REGS_SIZE - 1), size, v, true);
 	} else {
