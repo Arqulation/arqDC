@@ -98,10 +98,19 @@ manual, with Flycast and MAME as places to look; what they don't settle is liste
    length in each field, so its vblank-in comes at the middle of the field. Which field has 263 lines is
    a guess (the first). A capture of the sync signals, or a console test of SPG_STATUS against the
    vblank interrupts, would settle it.
-12. **Holly's identity registers and power-on values.** SB_SBREV (H'0B), SB_G2ID (H'12), SB_G1SYSM (1)
-   and the PowerVR2's ID (H'17FD11DB) and revision (H'11) are the values Flycast and MAME give (they
-   agree where both have them); which bits each system block register keeps follows the register list
-   as Flycast's table has it. The SPG starts with 263-line timing until the BIOS sets its own. SB_SFRES's
+12. **Holly's identity registers and power-on values.** SB_SBREV (H'0B), SB_G2ID (H'12) and the
+   PowerVR2's ID (H'17FD11DB) and REVISION (H'11) are Holly 2.42's in the System Architecture manual
+   (§1.4, §8.4.2, Table 9-1); MAME gives the same. SB_G1SYSM reads the board's mode pins (§8.4.1.3;
+   the manual's table of modes, §4.1.4, isn't in the copy): 1 is the value Flycast gives, a single
+   hardware value kept until a console's is read (MAME's NAOMI reads 0). Which bits each system block
+   register keeps follows the fields in the manual's §8.4.1; a register only read or only written is
+   kept whole. Against the register list arqDC used before, the manual changed five: SB_ISTNRM clears
+   only bits 21-0 (29-22 reserved), SB_ISTERR bits 31 and 28-0 (bit 31 an access to an inhibited
+   area; 30 and 29 reserved), SB_G2DSTO and SB_G2TRTO keep 12 bits, SB_G2MDMTO and SB_G2MDMW 8, and
+   SB_PDSTAP and SB_PDSTAR bits 27-5 (SB_PDSTAP's figure leaves bit 28 out; the PowerVR's side never
+   needs it). Nothing arqDC runs sets or reads those bits. H'005F68A4, 68AC and 78A0-78B8 aren't in
+   the manual (the BIOS writes 0 to them), nor is H'005F74E4 (the BIOS writes the GD-ROM's unlock
+   there; MAME calls it SB_SECUR_EADR). The SPG starts with 263-line timing until the BIOS sets its own. SB_SFRES's
    reset (H'7611 in its lower 16 bits) is taken as resetting the CPU, Holly, the AICA and the drive but
    not the RAM. The video RAM's two paths: the 64-bit path alternates between the two 4 MB banks a word
    at a time, the 32-bit path has one bank then the other (the community's notes; MAME keeps the two

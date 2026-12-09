@@ -203,10 +203,10 @@ mouse, keyboard or none), `--socket A1=vmu` (vmu, pack or empty; dcrun's sockets
 arqDC is GPL-2.0-or-later (`LICENSE`). No other emulator's code is in it: Flycast is read for notes
 (`docs/notes/flycast.md`), and the code is written from the manuals and those notes. The PowerVR2 (its
 registers, the tile accelerator and the renderer) follows Sega's "Dreamcast/Dev.Box System
-Architecture" manual (segaretro.org), and the GD-ROM drive Sega's "GD-ROM Protocol SPI (Sega Packet
-Interface) Specifications" (segaretro.org). Where Sega's own manuals aren't to hand (Holly's system
-block), it is written from KallistiOS's drivers
-(BSD-3-Clause) and the community's register notes, with Flycast and MAME read as places to look; the
+Architecture" manual (segaretro.org), as do Holly's system block's registers (§8.4.1), and the GD-ROM
+drive Sega's "GD-ROM Protocol SPI (Sega Packet Interface) Specifications" (segaretro.org). How the
+system block is used comes from KallistiOS's drivers (BSD-3-Clause) and the community's notes, with
+Flycast and MAME read as places to look; the
 AICA from Sega's AICA manual (`tests/README.md`) and KallistiOS's sound drivers. The one exception is
 `src/sh4/sh4fipr.h`, the values of FIPR, FTRV, FSCA and FSRRA, which follows Stefanos Kornilios Mitsis
 Poiitidis's bit-exact models of the chip (`sh4_fpu_approx.h`, https://gist.github.com/skmp/4bd7b38149fc455978b5104201573236) and is MIT,

@@ -393,8 +393,9 @@ static void hollyEvents(struct Holly* H) {
 // ---- Reset
 
 // Power-on values: the identity registers as the chip reads them back (SB_SBREV H'0B, SB_G2ID H'12,
-// PVR ID H'17FD11DB, revision H'11; as Flycast and MAME give them), the DMA protection registers open as
-// far as their keys go, and NTSC's 240-line timing in the SPG until the BIOS sets its own.
+// ID H'17FD11DB, REVISION H'11: Holly 2.42's, from the System Architecture manual's §1.4, §8.4.2 and
+// Table 9-1; MAME gives the same), the DMA protection registers open as far as their keys go (the
+// manual's top H'7F and bottom 0), and NTSC's 240-line timing in the SPG until the BIOS sets its own.
 static void hollyReset(struct Holly* H) {
 	memset(H->sb, 0, sizeof(H->sb));
 	memset(H->pvr, 0, sizeof(H->pvr));
@@ -431,7 +432,9 @@ static void hollyReset(struct Holly* H) {
 // ---- The system block's registers
 
 // Which bits of each register keep what is written (0: not a register we know; the machine counts
-// those accesses). From the community's register list as Flycast's table has it.
+// those accesses). From the fields of each register in Sega's System Architecture manual, §8.4.1;
+// a register that is only read or only written is kept whole. docs/OPEN.md 12 lists where the manual
+// changed what was here before.
 static uint32_t hollySbBits(uint32_t r) {
 	if (r >= SB_ADSTAG && r < SB_ADSTAG + 4 * SB_G2_CHANNEL) {
 		static const uint32_t g2[8] = { 0x1FFFFFE0, 0x1FFFFFE0, 0x81FFFFE0, 1, 7, 1, 1, 1 };
@@ -467,8 +470,8 @@ static uint32_t hollySbBits(uint32_t r) {
 	case SB_C2DPRYC: return 0xF;
 	case SB_C2DMAXL: return 3;
 	case SB_RBSPLT: return 0x80000000;
-	case SB_ISTNRM:
-	case SB_ISTERR: return 0x3FFFFFFF;
+	case SB_ISTNRM: return 0x003FFFFF;  // (bits 31 and 30, read only, are SB_ISTERR and SB_ISTEXT)
+	case SB_ISTERR: return 0x9FFFFFFF;  // (bits 30 and 29 reserved)
 	case SB_IML2NRM:
 	case SB_IML4NRM:
 	case SB_IML6NRM:
@@ -483,16 +486,16 @@ static uint32_t hollySbBits(uint32_t r) {
 	case SB_IML4ERR:
 	case SB_IML6ERR: return 0xFFFFFFFF;
 	case SB_MDSTAR:
-	case SB_GDSTAR:
+	case SB_GDSTAR: return 0x1FFFFFE0;
 	case SB_PDSTAP:
-	case SB_PDSTAR: return 0x1FFFFFE0;
+	case SB_PDSTAR: return 0x0FFFFFE0;
 	case SB_MSYS: return 0xFFFF130F;
 	case SB_GDLEN: return 0x01FFFFFF;
 	case SB_PDLEN: return 0x00FFFFE0;
 	case SB_G2DSTO:
-	case SB_G2TRTO:
+	case SB_G2TRTO: return 0xFFF;
 	case SB_G2MDMTO:
-	case SB_G2MDMW: return 0xFFFFFFFF;
+	case SB_G2MDMW: return 0xFF;
 	// read only, or write only
 	case SB_TFREM:
 	case SB_FFST:
@@ -516,7 +519,7 @@ static uint32_t hollySbBits(uint32_t r) {
 	case SB_G1SYSM:
 	case SB_G1CRDYC:
 	case SB_GDAPRO:
-	case SB_GDUNLOCK:
+	case SB_GDUNLOCK:  // (not in the manual: the BIOS writes it; MAME's dccons_m.cpp calls it SB_SECUR_EADR)
 	case SB_GDSTARD:
 	case SB_GDLEND:
 	case SB_G2ID:
@@ -525,7 +528,7 @@ static uint32_t hollySbBits(uint32_t r) {
 	case SB_PDSTAPD:
 	case SB_PDSTARD:
 	case SB_PDLEND: return 0xFFFFFFFF;
-	// written as 0 by the BIOS; nothing known of them
+	// written as 0 by the BIOS, and not in the manual
 	case 0x0A4:
 	case 0x0AC:
 	case 0x10A0:

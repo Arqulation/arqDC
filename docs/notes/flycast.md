@@ -62,8 +62,9 @@ The BIOS's first wait is on this unit (dcrun stops there).
 ## Holly's system block (`hw/holly/`)
 
 - `sb.cpp` lists the system block's registers with their names (SB_C2DSTAT ... SB_PDLEND), which bits
-  each keeps and which are read or write only; arqDC's `hollySbBits()` takes the same list, checked
-  against KallistiOS's addresses where it has them (`dc/asic.h`, `hardware/g2dma.c`, `dc/maple.h`). Its
+  each keeps and which are read or write only. arqDC's `hollySbBits()` doesn't take that table: it
+  follows the fields in Sega's System Architecture manual (§8.4.1), with KallistiOS's addresses
+  (`dc/asic.h`, `hardware/g2dma.c`, `dc/maple.h`); `docs/OPEN.md` 12 says where they differ. Its
   power-on values: SB_SBREV H'0B, SB_G2ID H'12, SB_G1SYSM 1, SB_TFREM 8, SB_PDAPRO and SB_GDAPRO H'7F00.
   SB_FFST always reads 0. SB_SFRES resets the machine on H'7611. A few registers are written with 0 by
   the BIOS and nothing more is known (H'005F68A4, 68AC, 78A0-78B8); H'005F74E4 takes the GD-ROM's unlock

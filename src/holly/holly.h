@@ -8,10 +8,11 @@
 // video RAM. Its state is here; holly.inc is the code, which the machine includes.
 //
 // The PowerVR2's registers, the tile accelerator and the renderer follow Sega's "Dreamcast/Dev.Box
-// System Architecture" manual (segaretro.org has it). The system block's registers were written from
-// KallistiOS's drivers (BSD-3-Clause: dc/asic.h, hardware/asic.c, dc/pvr/pvr_regs.h, hardware/video.c,
-// dc/fifo.h, hardware/g2dma.c, dc/maple.h) and the community's register notes, with Flycast and MAME
-// read as places to look (docs/notes/flycast.md); docs/OPEN.md says where they disagree.
+// System Architecture" manual (segaretro.org has it), and so do the system block's registers and their
+// fields (§8.4.1), with KallistiOS's drivers (BSD-3-Clause: dc/asic.h, hardware/asic.c,
+// dc/pvr/pvr_regs.h, hardware/video.c, dc/fifo.h, hardware/g2dma.c, dc/maple.h) for how they are used
+// and Flycast and MAME read as places to look (docs/notes/flycast.md); docs/OPEN.md says where they
+// disagree.
 
 #pragma once
 
