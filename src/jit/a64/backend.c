@@ -1385,6 +1385,7 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 	case SH4_OP_FDIV:
 	case SH4_OP_FMAC:
 	case SH4_OP_FSQRT:
+	case SH4_OP_FSRRA:
 		if (!c->dc->leanFloat) {
 			return false;
 		}
@@ -1429,6 +1430,11 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 		aLdrS(e, 0, R_DC, FR(n));
 		if (in->id == SH4_OP_FSQRT) {
 			aFsqrtS(e, 0, 0);
+		} else if (in->id == SH4_OP_FSRRA) {
+			aFsqrtS(e, 0, 0);
+			aMovImm(e, 1, 0x3F800000);  // 1 over the square root
+			aFmovSW(e, 1, 1);
+			aFpD(e, A_FDIV_S, 0, 1, 0);
 		} else {
 			aLdrS(e, 1, R_DC, FR(m));
 			if (in->id == SH4_OP_FMAC) {

@@ -1203,6 +1203,7 @@ static inline __attribute__((always_inline)) bool sh4FpuOp(struct SH4* S, uint32
 		case SH4_OP_FDIV: FRN = sh4FBits(sh4F(FRN) / sh4F(FRM)); return true;
 		case SH4_OP_FMAC: FRN = sh4FBits(sh4F(S->regs.fr[0]) * sh4F(FRM) + sh4F(FRN)); return true;
 		case SH4_OP_FSQRT: FRN = sh4FBits(sqrtf(sh4F(FRN))); return true;
+		case SH4_OP_FSRRA: FRN = sh4FBits(1.0f / sqrtf(sh4F(FRN))); return true;
 		default: break;
 		}
 	}
