@@ -212,16 +212,16 @@ struct HollyTaPoly {
 // open: being taken. usable: its polygons are as the walk would find them in its lists, which nothing
 // has written since (it ended, every polygon's parameters are where the walk would look, and no object
 // list set came). selection: FPU_SHAD_SCALE's two volumes when it began. serial: the runs begun before
-// it. The 32-bit path offsets it wrote between (low above high for none): low and high in the tiles'
-// first blocks (between areaLow and areaHigh, from TA_OL_BASE), moreLow and moreHigh in the blocks
-// from TA_NEXT_OPB, paramLow and paramHigh its parameters. For each tile: where its list starts, how
+// it. The 32-bit path offsets it may have written between (low above high for none): low and high its
+// tiles' first blocks (from TA_OL_BASE), moreLow and moreHigh the blocks it took from TA_NEXT_OPB, its
+// lists being nowhere else; paramLow and paramHigh its parameters. For each tile: where its list starts, how
 // many words of it the walk reads (entries and links), whether its end was written.
 struct HollyTaRun {
 	bool open, usable;
 	bool selection;
 	unsigned across, down;
 	uint32_t serial;
-	uint32_t areaLow, areaHigh, low, high, moreLow, moreHigh, paramLow, paramHigh;
+	uint32_t low, high, moreLow, moreHigh, paramLow, paramHigh;
 	uint32_t start[HOLLY_TILES], words[HOLLY_TILES];
 	uint8_t ended[HOLLY_TILES];
 	struct HollyTaPoly* polys;
