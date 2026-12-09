@@ -811,8 +811,9 @@ static bool sh4StoreD(struct SH4* S, unsigned n, double r, bool inexact) {
 	return true;
 }
 
-// ---- Balanced float: FIPR and FTRV in the host's single precision, without the chip's rounding, causes
-// or exceptions, in the order the recompiler's vector code works them (so both give the same bits).
+// ---- Balanced float: FIPR and FTRV (and in sh4FpuOp() the other single-precision arithmetic) in the
+// host's single precision, without the chip's rounding, causes or exceptions, in the order the
+// recompiler's code works them (so both give the same bits).
 
 #ifndef SH4_LEAN_FLOAT
 #define SH4_LEAN_FLOAT(S) false
@@ -1156,9 +1157,55 @@ static bool sh4Execute(struct SH4* S, uint32_t pc, uint32_t op, bool slot) {
 	return sh4ExecuteId(S, pc, op, sh4OpOf[op], slot);
 }
 
+// PREF: with a store queue's address, the queue sent out (the operand cache isn't a cache here, so any
+// other address does nothing). Returns false if it took an exception. From sh4ExecuteId(), and from the
+// recompiler's helper for it (dc.c).
+static inline bool sh4Pref(struct SH4* S, uint32_t op) {
+#ifndef SH4_FLAT
+	// A store queue sent out: the address's bits 25-5 with QACR's 28-26 (3.7 of the hardware manual)
+	if ((RN >> 26) == 0x38) {
+		if (!(S->regs.sr & SH4_SR_MD) && (S->mmucr & 0x200)) {
+			S->tea = RN;
+			sh4Exception(S, SH4_EXC_ADDRESS_READ, S->at, SH4_VECTOR_GENERAL);
+			return false;
+		}
+		// With MMUCR.AT set, the UTLB gives the address instead, checked as a read (4.6.5)
+		unsigned q = (RN >> 5) & 1;
+		uint32_t a = (S->qacr[q] & 0x1C) << 24 | (RN & 0x03FFFFE0);
+		if (S->mmucr & SH4_MMUCR_AT) {
+			if (!sh4UtlbAccess(S, RN, false, &a)) {
+				return false;
+			}
+			a &= 0x1FFFFFE0;
+		}
+#ifdef SH4_SQ_BURST
+		SH4_SQ_BURST(S, a, S->sq[q]);
+#else
+		for (int i = 0; i < 8; ++i) {
+			SH4_WRITE32(S, a + 4 * i, S->sq[q][i]);
+		}
+#endif
+	}
+#endif
+	return true;
+}
+
 // The FPU's arithmetic, from sh4ExecuteId() once its checks are done, and from the recompiler's
 // helper for one instruction (dc.c), where id is a constant and this folds to that instruction.
 static inline __attribute__((always_inline)) bool sh4FpuOp(struct SH4* S, uint32_t op, unsigned id) {
+	if (SH4_LEAN_FLOAT(S) && !PR_SET) {
+		// Balanced float: single precision in the host's, rounded to nearest, without causes or
+		// exceptions (as the recompiler's code does it)
+		switch (id) {
+		case SH4_OP_FADD: FRN = sh4FBits(sh4F(FRN) + sh4F(FRM)); return true;
+		case SH4_OP_FSUB: FRN = sh4FBits(sh4F(FRN) - sh4F(FRM)); return true;
+		case SH4_OP_FMUL: FRN = sh4FBits(sh4F(FRN) * sh4F(FRM)); return true;
+		case SH4_OP_FDIV: FRN = sh4FBits(sh4F(FRN) / sh4F(FRM)); return true;
+		case SH4_OP_FMAC: FRN = sh4FBits(sh4F(S->regs.fr[0]) * sh4F(FRM) + sh4F(FRN)); return true;
+		case SH4_OP_FSQRT: FRN = sh4FBits(sqrtf(sh4F(FRN))); return true;
+		default: break;
+		}
+	}
 	switch (id) {
 	case SH4_OP_FABS: FRN &= 0x7FFFFFFF; break;  // with PR set, the upper half of DRn: the same bit
 	case SH4_OP_FNEG: FRN ^= 0x80000000; break;
@@ -1855,34 +1902,7 @@ static bool sh4ExecuteId(struct SH4* S, uint32_t pc, uint32_t op, unsigned id, b
 	case SH4_OP_OCBP:
 	case SH4_OP_OCBWB:
 		break;  // the operand cache isn't modelled as a cache yet
-	case SH4_OP_PREF:
-#ifndef SH4_FLAT
-		// A store queue sent out: the address's bits 25-5 with QACR's 28-26 (3.7 of the hardware manual)
-		if ((RN >> 26) == 0x38) {
-			if (!(S->regs.sr & SH4_SR_MD) && (S->mmucr & 0x200)) {
-				S->tea = RN;
-				sh4Exception(S, SH4_EXC_ADDRESS_READ, S->at, SH4_VECTOR_GENERAL);
-				return false;
-			}
-			// With MMUCR.AT set, the UTLB gives the address instead, checked as a read (4.6.5)
-			unsigned q = (RN >> 5) & 1;
-			uint32_t a = (S->qacr[q] & 0x1C) << 24 | (RN & 0x03FFFFE0);
-			if (S->mmucr & SH4_MMUCR_AT) {
-				if (!sh4UtlbAccess(S, RN, false, &a)) {
-					return false;
-				}
-				a &= 0x1FFFFFE0;
-			}
-#ifdef SH4_SQ_BURST
-			SH4_SQ_BURST(S, a, S->sq[q]);
-#else
-			for (int i = 0; i < 8; ++i) {
-				SH4_WRITE32(S, a + 4 * i, S->sq[q][i]);
-			}
-#endif
-		}
-#endif
-		break;
+	case SH4_OP_PREF: return sh4Pref(S, op);
 	case SH4_OP_RTE: {
 		// SR comes back first, for the slot (7.1); the PC after it
 		uint32_t target = S->regs.spc;

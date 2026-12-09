@@ -1190,13 +1190,13 @@ void jitDecode(struct DC* dc, struct Inst* in, uint32_t address, uint16_t opcode
 	case SH4_OP_FMOVLDP:
 		in->load = true;
 		in->size = 4;
-		in->kind = slot ? I_EXEC : I_FPU;
+		in->kind = I_FPU;
 		break;
 	case SH4_OP_FMOVST:
 	case SH4_OP_FMOVSTM:
 	case SH4_OP_FMOVST0:
 		in->size = 4;
-		in->kind = slot ? I_EXEC : I_FPU;
+		in->kind = I_FPU;
 		break;
 	case SH4_OP_FMOV:
 	case SH4_OP_FLDI0:
@@ -1206,6 +1206,7 @@ void jitDecode(struct DC* dc, struct Inst* in, uint32_t address, uint16_t opcode
 	case SH4_OP_LDSFPUL:
 	case SH4_OP_STSFPUL:
 	case SH4_OP_FSCHG:
+	case SH4_OP_FRCHG:
 	case SH4_OP_PREF:
 	case SH4_OP_FABS:
 	case SH4_OP_FNEG:
@@ -1225,7 +1226,7 @@ void jitDecode(struct DC* dc, struct Inst* in, uint32_t address, uint16_t opcode
 	case SH4_OP_FTRV:
 	case SH4_OP_FSCA:
 	case SH4_OP_FSRRA:
-		in->kind = slot ? I_EXEC : I_FPU;
+		in->kind = I_FPU;
 		break;
 	case SH4_OP_BF:
 	case SH4_OP_BT:
@@ -1281,7 +1282,7 @@ static bool endsBlock(const struct Inst* in) {
 // Whether a delayed branch's slot is compiled with it: what is compiled inline or run by
 // jitHelperExecute. Anything else leaves the pair to the exact CPU.
 static bool slotCompiled(const struct Inst* slot) {
-	return slot->kind == I_ALU || slot->kind == I_MEM || slot->kind == I_EXEC;
+	return slot->kind == I_ALU || slot->kind == I_MEM || slot->kind == I_EXEC || slot->kind == I_FPU;
 }
 
 static struct Block* compileBlock(struct DC* dc, uint32_t pc, bool user, const struct Block* parent) {
@@ -2137,6 +2138,17 @@ static void slotFailed(struct DC* dc, uint32_t branch) {
 // CPU goes on at after an exception.
 uint32_t jitFaultKey(struct DC* dc) {
 	return blockKey(dc->cpu.regs.pc, userMode(dc));
+}
+
+uint32_t jitHelperPref(struct DC* dc, uint32_t opcode, uint32_t address) {
+	if (!dcJitPref(dc, opcode, address)) {
+		return blockKey(dc->cpu.regs.pc, userMode(dc));
+	}
+	// as jitHelperExecute(): what the send did may need the exact CPU next
+	if (dcJitInterruptDue(dc) || dc->resetPending || dc->jit->flushRequested) {
+		yield(dc);
+	}
+	return ~0u;
 }
 
 uint32_t jitHelperExecute(struct DC* dc, uint32_t opcode, uint32_t address) {

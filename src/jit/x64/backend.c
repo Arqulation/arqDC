@@ -1162,7 +1162,7 @@ static void fpuAccess(struct Compiler* c, const struct Inst* in, int32_t field, 
 		xLoad(e, 4, RDX, M(R15, field));
 	}
 	xCall(e, memRoutine(c, in->load ? MEM_LOAD32 : MEM_STORE32));
-	jitRecordSite(c->block, (uint32_t) (e->p - c->block->entry), in->address, in->address);
+	jitRecordSite(c->block, (uint32_t) (e->p - c->block->entry), in->address, in->slot ? in->address - 2 : in->address);
 	if (in->load) {
 		xStore(e, 4, M(R15, field), RAX);
 	}
@@ -1199,16 +1199,31 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 	case SH4_OP_FCMPGT:
 		mask = SH4_FPSCR_PR;
 		break;
+	case SH4_OP_FTRC:
+		mask = SH4_FPSCR_PR;
+		break;
 	case SH4_OP_FADD:
 	case SH4_OP_FSUB:
 	case SH4_OP_FMUL:
+		if (c->dc->leanFloat) {
+			mask = SH4_FPSCR_PR;
+			break;
+		}
 		mask = SH4_FPSCR_PR | SH4_FPSCR_RM | 0x1Fu << SH4_FPSCR_ENABLE_SHIFT;
 		if ((fpscr & SH4_FPSCR_RM) > 1) {
 			return false;
 		}
 		break;
+	case SH4_OP_FDIV:
+	case SH4_OP_FMAC:
+	case SH4_OP_FSQRT:
+		if (!c->dc->leanFloat) {
+			return false;
+		}
+		mask = SH4_FPSCR_PR;
+		break;
 	default:
-		return false;
+		return false;  // FIPR and FTRV, Balanced or not, by their helpers
 	}
 	if (fpscr & mask & ~(uint32_t) SH4_FPSCR_RM) {
 		return false;  // double precision or an exception enabled
@@ -1217,6 +1232,46 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 	xAluI(e, X_AND, 4, R(RAX), (int32_t) mask);
 	xAluI(e, X_CMP, 4, R(RAX), (int32_t) (fpscr & mask));
 	fail[(*failCount)++] = xJcc(e, CC_NE, NULL);
+	if (in->id == SH4_OP_FTRC) {
+		// as the a64 backend's: in range, toward zero into FPUL, the cause cleared
+		xLoad(e, 4, RAX, M(R15, FR(n)));
+		xMovRR(e, 4, RCX, RAX);
+		xAluI(e, X_AND, 4, R(RCX), 0x7FFFFFFF);
+		xMovRR(e, 4, RDX, RAX);
+		xShiftI(e, X_SHR, 4, R(RDX), 31);
+		xAluI(e, X_ADD, 4, R(RDX), 0x4EFFFFFF);
+		xAluRR(e, X_CMP, 4, R(RCX), RDX);
+		fail[(*failCount)++] = xJcc(e, CC_A, NULL);
+		xMovToXmm(e, 4, 0, RAX);
+		xCvttss2si(e, RAX, 0);
+		xStore(e, 4, M(R15, OFF(cpu.regs.fpul)), RAX);
+		xAluI(e, X_AND, 4, M(R15, OFF(cpu.regs.fpscr)), ~(0x3F << SH4_FPSCR_CAUSE_SHIFT));
+		return true;
+	}
+	if (c->dc->leanFloat && in->id != SH4_OP_FCMPEQ && in->id != SH4_OP_FCMPGT) {
+		// Balanced float, as sh4FpuOp() does it: the host's single precision, nothing else
+		xLoad(e, 4, RAX, M(R15, FR(n)));
+		xMovToXmm(e, 4, 0, RAX);
+		if (in->id == SH4_OP_FSQRT) {
+			xSseS(e, 0x51, 0, 0);
+		} else {
+			xLoad(e, 4, RAX, M(R15, FR(m)));
+			xMovToXmm(e, 4, 1, RAX);
+			if (in->id == SH4_OP_FMAC) {
+				xLoad(e, 4, RAX, M(R15, FR(0)));
+				xMovToXmm(e, 4, 2, RAX);
+				xSseS(e, X_MULSD, 2, 1);  // FR0 * FRm, then + FRn
+				xSseS(e, X_ADDSD, 2, 0);
+				xMovFromXmm(e, 4, RAX, 2);
+				xStore(e, 4, M(R15, FR(n)), RAX);
+				return true;
+			}
+			xSseS(e, in->id == SH4_OP_FADD ? X_ADDSD : in->id == SH4_OP_FSUB ? X_SUBSD : in->id == SH4_OP_FMUL ? X_MULSD : X_DIVSD, 0, 1);
+		}
+		xMovFromXmm(e, 4, RAX, 0);
+		xStore(e, 4, M(R15, FR(n)), RAX);
+		return true;
+	}
 	if (in->id == SH4_OP_FCMPEQ || in->id == SH4_OP_FCMPGT) {
 		// each as an integer that orders as the number does: its magnitude, negated if negative
 		for (int i = 0; i < 2; ++i) {
@@ -1306,6 +1361,7 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 static void emitFpu(struct Compiler* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
 	uint8_t* slow[3];
+	uint8_t* send = NULL;
 	int slowCount = 0;
 	clobberFlags(c);
 	flushPending(c);
@@ -1314,7 +1370,11 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 		loadGuest(c, RAX, in->n);
 		xShiftI(e, X_SHR, 4, R(RAX), 26);
 		xAluI(e, X_CMP, 4, R(RAX), 0x38);
-		slow[slowCount++] = xJcc(e, CC_E, NULL);
+		if (in->slot) {
+			slow[slowCount++] = xJcc(e, CC_E, NULL);
+		} else {
+			send = xJcc(e, CC_E, NULL);
+		}
 	} else {
 		xTestI(e, 4, M(R15, OFF(cpu.regs.sr)), SH4_SR_FD);
 		slow[slowCount++] = xJcc(e, CC_NE, NULL);
@@ -1345,6 +1405,16 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 	case SH4_OP_STSFPUL:
 		xLoad(e, 4, RAX, M(R15, OFF(cpu.regs.fpul)));
 		storeGuest(c, n, RAX);
+		break;
+	case SH4_OP_FRCHG:
+		// the banks swapped, FR flipped
+		for (int i = 0; i < 16; i += 2) {
+			xLoad(e, 8, RAX, M(R15, FR(i)));
+			xLoad(e, 8, RCX, M(R15, XF(i)));
+			xStore(e, 8, M(R15, FR(i)), RCX);
+			xStore(e, 8, M(R15, XF(i)), RAX);
+		}
+		xAluI(e, X_XOR, 4, M(R15, OFF(cpu.regs.fpscr)), SH4_FPSCR_FR);
 		break;
 	case SH4_OP_FSCHG:
 		xAluI(e, X_XOR, 4, M(R15, OFF(cpu.regs.fpscr)), SH4_FPSCR_SZ);
@@ -1401,6 +1471,12 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 				patchHere(e, fail[i]);
 			}
 		}
+		if (in->slot) {
+			// in a delay slot an exception needs the exact CPU's handling: sh4Execute() counts the clocks
+			xLea(e, 4, R14, M(R14, -in->clocks));
+			emitExecute(c, in);
+			break;
+		}
 		spill(c);
 		xMovI(e, RSI, in->opcode);
 		xMovI(e, RDX, in->address);
@@ -1411,6 +1487,18 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 	}
 	}
 	done[doneCount++] = xJmp(e, NULL);
+	if (send) {
+		// a store queue sent, by its own helper
+		patchHere(e, send);
+		xLea(e, 4, R14, M(R14, in->clocks));
+		spill(c);
+		xMovI(e, RSI, in->opcode);
+		xMovI(e, RDX, in->address);
+		callHelper(c, jitHelperPref);
+		xAluI(e, X_CMP, 4, R(RAX), -1);
+		xJcc(e, CC_NE, c->jit->dispatchKey);
+		done[doneCount++] = xJmp(e, NULL);
+	}
 	for (int i = 0; i < slowCount; ++i) {
 		patchHere(e, slow[i]);
 	}
@@ -1459,6 +1547,10 @@ static void emitSlot(struct Compiler* c, int index) {
 		emitExecute(c, slot);
 		return;
 	}
+	if (slot->kind == I_FPU) {
+		emitFpu(c, slot);  // which counts its own clocks
+		return;
+	}
 	pendAdd(c, slot->clocks);
 	if (slot->kind == I_MEM) {
 		emitMem(c, slot);
@@ -1469,7 +1561,7 @@ static void emitSlot(struct Compiler* c, int index) {
 
 // Whether a slot may change T, which its BT/S or BF/S read before it.
 static bool slotWritesT(const struct Inst* slot) {
-	return slot->kind == I_EXEC || flagWrites(slot);
+	return slot->kind == I_EXEC || slot->kind == I_FPU || flagWrites(slot);  // FCMP writes T
 }
 
 // The branches: a known target is a linked jump, a register's goes through the lookup. A delayed

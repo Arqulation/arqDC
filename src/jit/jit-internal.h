@@ -564,6 +564,9 @@ bool dcJitExecuteId(struct DC*, uint32_t pc, uint16_t op, unsigned id, bool slot
 // The helper for an FPU arithmetic instruction, NULL for any other: uint32_t (*)(struct DC*, uint32_t op,
 // uint32_t pc), returning ~0, or after an exception jitFaultKey().
 const void* dcJitFpuHelper(unsigned id);
+bool dcJitPref(struct DC*, uint32_t op, uint32_t pc);
+// PREF sending a store queue, from compiled code (not in a delay slot): ~0, or the block to go to.
+uint32_t jitHelperPref(struct DC* dc, uint32_t opcode, uint32_t address);
 // The key of the block an exception left the CPU at.
 uint32_t jitFaultKey(struct DC*);
 uint16_t dcJitFetch(struct DC*, uint32_t pc);

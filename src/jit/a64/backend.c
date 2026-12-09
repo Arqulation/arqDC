@@ -1197,7 +1197,7 @@ static void fpuAccess(struct Compiler* c, const struct Inst* in, uint32_t field,
 		loadField(e, 1, field, 4);
 	}
 	aBl(e, memRoutine(c, in->load ? MEM_LOAD32 : MEM_STORE32));
-	jitRecordSite(c->block, (uint32_t) (e->p - c->block->entry), in->address, in->address);
+	jitRecordSite(c->block, (uint32_t) (e->p - c->block->entry), in->address, in->slot ? in->address - 2 : in->address);
 	if (in->load) {
 		storeField(e, 0, field, 4);
 	}
@@ -1259,13 +1259,28 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 		}
 		mask = SH4_FPSCR_PR;
 		break;
+	case SH4_OP_FTRC:
+		mask = SH4_FPSCR_PR;
+		break;
 	case SH4_OP_FADD:
 	case SH4_OP_FSUB:
 	case SH4_OP_FMUL:
+		if (c->dc->leanFloat) {
+			mask = SH4_FPSCR_PR;
+			break;
+		}
 		mask = SH4_FPSCR_PR | SH4_FPSCR_RM | 0x1Fu << SH4_FPSCR_ENABLE_SHIFT;
 		if ((fpscr & SH4_FPSCR_RM) > 1) {
 			return false;
 		}
+		break;
+	case SH4_OP_FDIV:
+	case SH4_OP_FMAC:
+	case SH4_OP_FSQRT:
+		if (!c->dc->leanFloat) {
+			return false;
+		}
+		mask = SH4_FPSCR_PR;
 		break;
 	default:
 		return false;
@@ -1277,6 +1292,48 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 	logicConst(e, A_AND_IMM, A_AND, 0, 0, mask);
 	compareConst(e, 0, fpscr & mask);
 	fail[(*failCount)++] = aBcond(e, C_NE, NULL);
+	if (in->id == SH4_OP_FTRC) {
+		// FRm toward zero into FPUL, the cause cleared. Out of range (from -2^31 to just under 2^31) or a
+		// NaN is invalid: the helper's. A zero or a denormalized number gives 0, as FCVTZS does.
+		loadField(e, 0, FR(n), 4);
+		logicConst(e, A_AND_IMM, A_AND, 1, 0, 0x7FFFFFFF);
+		aLsrImm(e, 2, 0, 31);
+		aMovImm(e, 3, 0x4EFFFFFF);
+		aDp(e, A_ADD, 3, 3, 2, S_LSL, 0);  // H'4F000000 itself is allowed when negative
+		aDp(e, A_SUBS, ZR, 1, 3, S_LSL, 0);
+		fail[(*failCount)++] = aBcond(e, C_HI, NULL);
+		aFmovSW(e, 0, 0);
+		aFcvtzsWS(e, 0, 0);
+		storeField(e, 0, OFF(cpu.regs.fpul), 4);
+		loadField(e, 0, OFF(cpu.regs.fpscr), 4);
+		logicConst(e, A_AND_IMM, A_AND, 0, 0, ~(0x3Fu << SH4_FPSCR_CAUSE_SHIFT));
+		storeField(e, 0, OFF(cpu.regs.fpscr), 4);
+		return true;
+	}
+	if (c->dc->leanFloat && in->id != SH4_OP_FIPR && in->id != SH4_OP_FTRV && in->id != SH4_OP_FCMPEQ && in->id != SH4_OP_FCMPGT) {
+		// Balanced float, as sh4FpuOp() does it: the host's single precision, nothing else
+		loadField(e, 0, FR(n), 4);
+		aFmovSW(e, 0, 0);
+		if (in->id == SH4_OP_FSQRT) {
+			aFsqrtS(e, 0, 0);
+		} else {
+			loadField(e, 1, FR(m), 4);
+			aFmovSW(e, 1, 1);
+			if (in->id == SH4_OP_FMAC) {
+				loadField(e, 2, FR(0), 4);
+				aFmovSW(e, 2, 2);
+				aFpD(e, A_FMUL_S, 1, 2, 1);  // FR0 * FRm, then + FRn
+				aFpD(e, A_FADD_S, 0, 1, 0);
+			} else {
+				uint32_t op = in->id == SH4_OP_FADD ? A_FADD_S : in->id == SH4_OP_FSUB ? A_FSUB_S :
+					in->id == SH4_OP_FMUL ? A_FMUL_S : A_FDIV_S;
+				aFpD(e, op, 0, 0, 1);
+			}
+		}
+		aFmovWS(e, 0, 0);
+		storeField(e, 0, FR(n), 4);
+		return true;
+	}
 	if (in->id == SH4_OP_FIPR) {
 		// Balanced float, as sh4LeanFipr(): the four products, added in pairs and then the pairs
 		unsigned fn = (in->opcode >> 8) & 12, fm = (in->opcode >> 6) & 12;
@@ -1384,6 +1441,7 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 static void emitFpu(struct Compiler* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
 	uint8_t* slow[3];
+	uint8_t* send = NULL;
 	int slowCount = 0;
 	clobberFlags(c);
 	flushPending(c);
@@ -1391,7 +1449,11 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 		// Only a store queue's address does anything (the operand cache isn't a cache here)
 		aLsrImm(e, 16, hostReg[in->n], 26);
 		aDpImm(e, A_SUBS_IMM, ZR, 16, 0x38);
-		slow[slowCount++] = aBcond(e, C_EQ, NULL);
+		if (in->slot) {
+			slow[slowCount++] = aBcond(e, C_EQ, NULL);
+		} else {
+			send = aBcond(e, C_EQ, NULL);
+		}
 	} else {
 		loadField(e, 16, OFF(cpu.regs.sr), 4);
 		slow[slowCount++] = aTbnz(e, 16, 15, NULL);  // SR.FD
@@ -1420,6 +1482,18 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 		break;
 	case SH4_OP_STSFPUL:
 		loadField(e, hostReg[n], OFF(cpu.regs.fpul), 4);
+		break;
+	case SH4_OP_FRCHG:
+		// the banks swapped, FR flipped
+		for (int i = 0; i < 16; i += 2) {
+			loadField(e, 0, FR(i), 8);
+			loadField(e, 1, XF(i), 8);
+			storeField(e, 1, FR(i), 8);
+			storeField(e, 0, XF(i), 8);
+		}
+		loadField(e, 16, OFF(cpu.regs.fpscr), 4);
+		aLogicImm(e, A_EOR_IMM, 16, 16, SH4_FPSCR_FR);
+		storeField(e, 16, OFF(cpu.regs.fpscr), 4);
 		break;
 	case SH4_OP_FSCHG:
 		loadField(e, 16, OFF(cpu.regs.fpscr), 4);
@@ -1479,6 +1553,12 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 				patchHere(e, fail[i]);
 			}
 		}
+		if (in->slot) {
+			// in a delay slot an exception needs the exact CPU's handling: sh4Execute() counts the clocks
+			aAddImm(e, R_CYC, R_CYC, -(int32_t) in->clocks, 17);
+			emitExecute(c, in);
+			break;
+		}
 		spill(c);
 		aMovImm(e, 1, in->opcode);
 		aMovImm(e, 2, in->address);
@@ -1491,6 +1571,20 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 	}
 	}
 	done[doneCount++] = aB(e, NULL);
+	if (send) {
+		// a store queue sent, by its own helper
+		patchHere(e, send);
+		aAddImm(e, R_CYC, R_CYC, in->clocks, 17);
+		spill(c);
+		aMovImm(e, 1, in->opcode);
+		aMovImm(e, 2, in->address);
+		callHelper(c, jitHelperPref);
+		aDpImm(e, A_ADDS_IMM, ZR, 0, 1);
+		uint8_t* on = aBcond(e, C_EQ, NULL);
+		aB(e, c->jit->dispatchKey);
+		patchHere(e, on);
+		done[doneCount++] = aB(e, NULL);
+	}
 	for (int i = 0; i < slowCount; ++i) {
 		patchHere(e, slow[i]);
 	}
@@ -1540,6 +1634,10 @@ static void emitSlot(struct Compiler* c, int index) {
 		emitExecute(c, slot);
 		return;
 	}
+	if (slot->kind == I_FPU) {
+		emitFpu(c, slot);  // which counts its own clocks
+		return;
+	}
 	pendAdd(c, slot->clocks);
 	if (slot->kind == I_MEM) {
 		emitMem(c, slot);
@@ -1550,7 +1648,7 @@ static void emitSlot(struct Compiler* c, int index) {
 
 // Whether a slot may change T, which its BT/S or BF/S read before it.
 static bool slotWritesT(const struct Inst* slot) {
-	return slot->kind == I_EXEC || flagWrites(slot);
+	return slot->kind == I_EXEC || slot->kind == I_FPU || flagWrites(slot);  // FCMP writes T
 }
 
 // Saves PR and sets it to the return address, for BSR, BSRF and JSR before their slot.

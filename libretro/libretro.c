@@ -180,8 +180,9 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"The recompiler is much faster; the interpreter is there for checking a problem. Applies on Restart.",
 		NULL, "system", CHOICES({ "Recompiler", NULL }, { "Interpreter", NULL }), "Recompiler" },
 	{ "arq_dc_float", "Float Accuracy", NULL,
-		"Exact works the vector instructions (FIPR and FTRV) as the console's chip rounds them. Balanced works them in the "
-		"host's own floating point: much faster, a hair different in the last bits, which few games show. Applies on Restart.",
+		"Exact works the floating point as the console's chip does: its rounding, its vector instructions (FIPR and "
+		"FTRV) bit for bit, and its exception flags. Balanced works single precision in the host's own floating point: "
+		"much faster, a hair different in the last bits, which few games show. Applies on Restart.",
 		NULL, "system", CHOICES({ "Exact", NULL }, { "Balanced", NULL }), "Exact" },
 	{ "arq_dc_renderer", "Renderer", NULL,
 		"Auto draws on the GPU with whatever the frontend draws with (Vulkan or OpenGL), else on the CPU. Software "

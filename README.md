@@ -70,17 +70,22 @@ loop, blocks keyed by address and mode, the lookup table, links patched in place
 the instructions an event falls in, the code map and self-modifying code by 64 KB pages, the code
 memory in stretches with hot and cold parts, and waiting loops skipped. `jit.c` is shared;
 `x64/backend.c` and `a64/backend.c` emit the code. The integer instructions, loads and stores, and the
-branches with their delay slots are compiled; the FPU's instructions, the MMU's and the cache's, and
-those that write SR run on the interpreter's own code from compiled code. While the MMU translates
+branches with their delay slots are compiled, and so are the FPU's moves, compares, FTRC, FRCHG and
+(where the result is exact in the host's double) its add, subtract and multiply; the rest of the FPU's
+instructions, the MMU's and the cache's, and those that write SR run on the interpreter's own code from
+compiled code, and PREF sends a store queue through its own helper. While the MMU translates
 (MMUCR.AT), the interpreter runs instead. Its pictures and sound are the interpreter's, frame for frame: `dcrun --jit --hashes n` shows hashes of main RAM and video RAM every n
 frames to check that. The core's System: CPU Emulation option turns it off; on other hosts the
 interpreter runs everything.
 
-How fast it is (8 December, the Retroid Pocket Nova's Cortex-X3 with Vulkan, 1200 frames from a state
-in play): three games of four at 72 to 161 frames a second, a 3D fighting game at 33. In that one a
-third of the time goes to the FPU's instructions run on the interpreter's code and nearly as much to
-FTRV's inner products by the chip's method (`sh4fipr.h`, about 200,000 a frame); compiling the FPU's
-instructions is the next step.
+How fast it is (9 December, the Retroid Pocket Nova's Cortex-X3 with Vulkan, 1200 frames from a state
+in play): a 3D fighting game at 52 frames a second, another game at 118; with Float Accuracy at
+Balanced, 98 and 209.
+
+The core's System: Float Accuracy option picks Exact (the default: the console's rounding, FIPR and
+FTRV bit for bit, its exception flags) or Balanced, which works single precision in the host's own
+float: much faster, a hair different in the last bits, with no exception flags. Double precision stays
+exact. The recompiler and the interpreter give the same bits in either (`dcrun --lean-float`).
 
 Some of arqGBA's mechanisms have nothing to do on the Dreamcast and are left out:
 
@@ -112,8 +117,8 @@ keeps 8 bits a channel where the console writes 16-bit pixels, it skips the scal
 that softens interlaced flicker (SCALER_CTL above 0x400 with Y_COEFF), and a picture stretched to PAL's
 height is interpolated where the console repeats lines. `docs/PLAN.md` lists what isn't in yet.
 
-In the libretro core, Video: Renderer picks Software, Vulkan or OpenGL, and Resolution the scale; both
-apply when a game next starts. `dcrun --gpu vulkan` (or `gl`, on an EGL context with no window) draws
+In the libretro core, Video: Renderer picks Auto (the default: the GPU, with whatever the frontend
+draws with), Software, Vulkan or OpenGL, and Resolution the scale; both apply when a game next starts. `dcrun --gpu vulkan` (or `gl`, on an EGL context with no window) draws
 with it headless, and `--scale n` sets the scale; `--shot` then saves the GPU's picture. CMake builds it
 with `-DARQ_DC_GPU=ON`, the default; it needs a C++ compiler for `gfx/`.
 

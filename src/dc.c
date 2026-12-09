@@ -981,6 +981,15 @@ DC_JIT_FPU(FTRV)
 DC_JIT_FPU(FSCA)
 DC_JIT_FPU(FSRRA)
 
+// PREF for the recompiler: a store queue sent (the compiled code has checked the address and added the
+// clocks). False if it took an exception.
+bool dcJitPref(struct DC* dc, uint32_t op, uint32_t pc) {
+	struct SH4* S = &dc->cpu;
+	S->at = pc;
+	S->regs.pc = pc + 2;
+	return sh4Pref(S, op);
+}
+
 const void* dcJitFpuHelper(unsigned id) {
 	switch (id) {
 	case SH4_OP_FABS: return (const void*) dcJitFpuFABS;
