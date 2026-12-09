@@ -180,9 +180,10 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"The recompiler is much faster; the interpreter is there for checking a problem. Applies on Restart.",
 		NULL, "system", CHOICES({ "Recompiler", NULL }, { "Interpreter", NULL }), "Recompiler" },
 	{ "arq_dc_renderer", "Renderer", NULL,
-		"Software draws on the CPU. Vulkan and OpenGL draw on the GPU, at the Resolution below, and leave the CPU much "
+		"Auto draws on the GPU with whatever the frontend draws with (Vulkan or OpenGL), else on the CPU. Software "
+		"draws on the CPU. Vulkan and OpenGL draw on the GPU, at the Resolution below, and leave the CPU much "
 		"more time. Applies when a game next starts.",
-		NULL, "video", CHOICES({ "Software", NULL }, { "Vulkan", NULL }, { "OpenGL", NULL }), "Software" },
+		NULL, "video", CHOICES({ "Auto", NULL }, { "Software", NULL }, { "Vulkan", NULL }, { "OpenGL", NULL }), "Auto" },
 	{ "arq_dc_resolution", "Resolution", NULL,
 		"How many times the console's resolution the Vulkan and OpenGL renderers draw at. Applies when a game next starts.",
 		NULL, "video",
@@ -415,6 +416,13 @@ static void askRenderer(void) {
 	scale = 1;
 	hw.context_type = RETRO_HW_CONTEXT_NONE;
 	bool wantVulkan = optionIs(environ_cb, "arq_dc_renderer", "Vulkan"), wantGl = optionIs(environ_cb, "arq_dc_renderer", "OpenGL");
+	if (!wantVulkan && !wantGl && !optionIs(environ_cb, "arq_dc_renderer", "Software")) {
+		// Auto (or no answer): the frontend's own kind of context, OpenGL unless it draws with Vulkan
+		unsigned preferred = RETRO_HW_CONTEXT_NONE;
+		environ_cb(RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER, &preferred);
+		wantVulkan = preferred == RETRO_HW_CONTEXT_VULKAN;
+		wantGl = !wantVulkan;
+	}
 	if (!wantVulkan && !wantGl) {
 		return;
 	}
