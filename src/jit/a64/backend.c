@@ -493,6 +493,7 @@ struct Compiler {
 	// Accesses whose inline path missed (through the fast map, or without one through R15): they go
 	// through the memory routine in the cold code. access: the fast map's instruction, or NULL. An FMOV
 	// has three (one register, or a pair), and a delay slot can be compiled twice.
+	// pending: the cycles compiled code hasn't added yet, added for the routine and taken off again.
 	struct SlowAccess {
 		const struct Inst* in;
 		int kind;
@@ -500,8 +501,22 @@ struct Compiler {
 		int siteCount;
 		uint8_t* resume;
 		uint8_t* access;
+		int pending;
 	} slow[6 * MAX_BLOCK_INSTS];
 	int slowCount;
+	// An FPU instruction's other ways, in the cold code: the exact CPU's (sh4Execute(), which counts
+	// the instruction's clocks) when helper is NULL, else the helper's. add: the cycles added first;
+	// take: taken off again before going back, where compiled code still has them pending. Two at most
+	// for an instruction, and a delay slot can be compiled twice.
+	struct FpuSlow {
+		const struct Inst* in;
+		const void* helper;
+		uint8_t* sites[12];
+		int siteCount;
+		int add, take;
+		uint8_t* resume;
+	} fpuSlow[4 * MAX_BLOCK_INSTS];
+	int fpuSlowCount;
 };
 
 #include "../jit-compile.h"
@@ -994,15 +1009,22 @@ static void emitFastAccess(struct Compiler* c, const struct Inst* in, int kind) 
 	int const size = accessSize(kind);
 	bool const store = kind >= MEM_STORE32;
 	if (c->slowCount == (int) (sizeof(c->slow) / sizeof(c->slow[0]))) {
-		// (no room for its way out of line: through the routine)
+		// (no room for its way out of line: through the routine, with the pending cycles added)
+		if (c->pending) {
+			aAddImm(e, R_CYC, R_CYC, c->pending, 17);
+		}
 		aBl(e, memRoutine(c, kind));
 		jitRecordSite(c->block, (uint32_t) (e->p - c->block->entry), in->address, in->slot ? in->address - 2 : in->address);
+		if (c->pending) {
+			aAddImm(e, R_CYC, R_CYC, -c->pending, 17);
+		}
 		return;
 	}
 	struct SlowAccess* slow = &c->slow[c->slowCount++];
 	slow->in = in;
 	slow->kind = kind;
 	slow->siteCount = 0;
+	slow->pending = c->pending;
 	if (size > 1) {
 		aLogicImm(e, A_ANDS_IMM, ZR, 0, (uint32_t) (size - 1));
 		slow->sites[slow->siteCount++] = aBcond(e, C_NE, NULL);
@@ -1033,8 +1055,13 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 	int kind = memKind(in);
 	uint32_t at = in->slot ? in->address - 2 : in->address;
 	clobberFlags(c);
-	// The instruction's clocks come first, so a register sees the time it is read or written at.
-	flushPending(c);
+	// The instruction's clocks come first, so a register sees the time it is read or written at:
+	// added here when the memory routine is called inline, else by the way out of line, which only a
+	// register or an access the fast map doesn't hold takes (RAM's time is no one's to see).
+	bool fast = c->jit->fast && !c->block->user;
+	if (!fast) {
+		flushPending(c);
+	}
 	if (in->id == SH4_OP_MOVWPC || in->id == SH4_OP_MOVLPC) {
 		int32_t offset;
 		if (jitPlainRead(c->dc, in->target, in->size, &offset)) {
@@ -1045,6 +1072,7 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 				aSxth(e, rn, 16);
 			}
 		} else {
+			flushPending(c);
 			aMovImm(e, 0, in->target);
 			aBl(e, memRoutine(c, kind));
 			jitRecordSite(c->block, (uint32_t) (e->p - c->block->entry), in->address, at);
@@ -1139,7 +1167,7 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 		aAddImm(e, 0, 0, in->imm, 16);
 		break;
 	}
-	if (c->jit->fast && !c->block->user) {
+	if (fast) {
 		emitFastAccess(c, in, kind);
 	} else if (base == 15 && in->size == 4 && !c->block->user) {
 		// Through the stack pointer, which points into RAM: inline when it lands there aligned and,
@@ -1149,6 +1177,7 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 		slow->kind = kind;
 		slow->siteCount = 0;
 		slow->access = NULL;
+		slow->pending = c->pending;
 		emitRamGuard(e, 4, slow->sites, &slow->siteCount);
 		aLogicImm(e, A_AND_IMM, 2, 0, DC_RAM_SIZE - 4);
 		if (!in->load) {
@@ -1369,7 +1398,9 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 	}
 	loadField(e, 0, OFF(cpu.regs.fpscr), 4);
 	if (mask == SH4_FPSCR_PR) {
-		fail[(*failCount)++] = aTbnz(e, 0, 19, NULL);
+		// (a test and b.ne rather than TBNZ, whose reach the cold code may be beyond)
+		aLogicImm(e, A_ANDS_IMM, ZR, 0, SH4_FPSCR_PR);
+		fail[(*failCount)++] = aBcond(e, C_NE, NULL);
 	} else {
 		logicConst(e, A_AND_IMM, A_AND, 0, 0, mask);
 		compareConst(e, 0, fpscr & mask);
@@ -1517,13 +1548,38 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 	return true;
 }
 
+// An FPU instruction's other way, for the cold code (FpuSlow): the sites jumping to it and the cycles
+// it adds first (what it takes off again is known once the instruction is compiled).
+static void fpuSlowWay(struct Compiler* c, const struct Inst* in, const void* helper, uint8_t* const* sites, int siteCount, int add) {
+	struct FpuSlow* s = &c->fpuSlow[c->fpuSlowCount++];
+	s->in = in;
+	s->helper = helper;
+	s->siteCount = siteCount;
+	for (int i = 0; i < siteCount; ++i) {
+		s->sites[i] = sites[i];
+	}
+	s->add = add;
+	s->take = 0;
+	s->resume = NULL;
+}
+
+// The FPU instructions compiled (I_FPU). Their clocks are pending like any instruction's; the other
+// ways (the exact CPU's when SR.FD is set or a pair is misaligned, a helper's when the arithmetic
+// can't be done here, a store queue sent) are in the cold code, and add the cycles themselves. Without
+// the fast map an access calls the memory routine inline, so the cycles, the instruction's too, are
+// added before it as they always were.
 static void emitFpu(struct Compiler* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
 	uint8_t* slow[3];
 	uint8_t* send = NULL;
 	int slowCount = 0;
+	bool const fast = c->jit->fast && !c->block->user;
 	clobberFlags(c);
-	flushPending(c);
+	if (!fast) {
+		flushPending(c);
+	}
+	int const before = c->pending, after = before + (int) in->clocks;
+	int const firstSlow = c->fpuSlowCount;
 	if (in->id == SH4_OP_PREF) {
 		// Only a store queue's address does anything (the operand cache isn't a cache here)
 		aLsrImm(e, 16, hostReg[in->n], 26);
@@ -1535,10 +1591,14 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 		}
 	} else if (!c->fdClear) {
 		loadField(e, 16, OFF(cpu.regs.sr), 4);
-		slow[slowCount++] = aTbnz(e, 16, 15, NULL);  // SR.FD
+		aLogicImm(e, A_ANDS_IMM, ZR, 16, SH4_SR_FD);
+		slow[slowCount++] = aBcond(e, C_NE, NULL);
 		c->fdClear = true;
 	}
-	aAddImm(e, R_CYC, R_CYC, in->clocks, 17);
+	pendAdd(c, (int) in->clocks);
+	if (!fast) {
+		flushPending(c);
+	}
 	int n = in->n, m = in->m;
 	uint8_t* done[4];
 	int doneCount = 0;
@@ -1607,12 +1667,8 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 			// a pair is two longwords, the even register's first; an address that isn't a multiple
 			// of 8 is the exact CPU's address error
 			fpuAddress(c, in, 8);
-			uint8_t* aligned = NULL;
 			aLogicImm(e, A_ANDS_IMM, ZR, 0, 7);
-			aligned = aBcond(e, C_EQ, NULL);
-			aAddImm(e, R_CYC, R_CYC, -in->clocks, 17);
-			slow[slowCount++] = aB(e, NULL);
-			patchHere(e, aligned);
+			slow[slowCount++] = aBcond(e, C_NE, NULL);
 			uint32_t field = in->load ? pairField(n) : pairField(m);
 			fpuAccess(c, in, field, 0);
 			fpuAddress(c, in, 8);
@@ -1625,17 +1681,18 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 		uint8_t* fail[12];
 		int failCount = 0;
 		if (fpuNative(c, in, fail, &failCount)) {
-			if (!failCount) {
-				break;
+			if (failCount) {
+				// in a delay slot an exception needs the exact CPU's handling, which counts the clocks
+				fpuSlowWay(c, in, in->slot ? NULL : dcJitFpuHelper(in->id), fail, failCount, in->slot ? before : after);
 			}
-			done[doneCount++] = aB(e, NULL);
-			for (int i = 0; i < failCount; ++i) {
-				patchHere(e, fail[i]);
-			}
+			break;
 		}
 		if (in->slot) {
-			// in a delay slot an exception needs the exact CPU's handling: sh4Execute() counts the clocks
-			aAddImm(e, R_CYC, R_CYC, -(int32_t) in->clocks, 17);
+			if (fast) {
+				c->pending = before;
+			} else {
+				aAddImm(e, R_CYC, R_CYC, -(int32_t) in->clocks, 17);
+			}
 			emitExecute(c, in);
 			break;
 		}
@@ -1650,28 +1707,52 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 		break;
 	}
 	}
-	done[doneCount++] = aB(e, NULL);
 	if (send) {
 		// a store queue sent, by its own helper
-		patchHere(e, send);
-		aAddImm(e, R_CYC, R_CYC, in->clocks, 17);
-		spill(c);
-		aMovImm(e, 1, in->opcode);
-		aMovImm(e, 2, in->address);
-		callHelper(c, jitHelperPref);
-		aDpImm(e, A_ADDS_IMM, ZR, 0, 1);
-		uint8_t* on = aBcond(e, C_EQ, NULL);
-		aB(e, c->jit->dispatchKey);
-		patchHere(e, on);
-		done[doneCount++] = aB(e, NULL);
+		fpuSlowWay(c, in, jitHelperPref, &send, 1, after);
 	}
-	for (int i = 0; i < slowCount; ++i) {
-		patchHere(e, slow[i]);
+	if (slowCount) {
+		fpuSlowWay(c, in, NULL, slow, slowCount, before);
 	}
-	emitExecute(c, in);
 	for (int i = 0; i < doneCount; ++i) {
 		patchHere(e, done[i]);
 	}
+	// Each way has counted all the cycles up to the end of the instruction; compiled code has still
+	// to add what is pending.
+	for (int i = firstSlow; i < c->fpuSlowCount; ++i) {
+		c->fpuSlow[i].resume = e->p;
+		c->fpuSlow[i].take = c->pending;
+	}
+}
+
+// An FpuSlow, in the cold code (nothing pending, T in w21)
+static void emitFpuSlow(struct Compiler* c, const struct FpuSlow* s) {
+	struct Emitter* e = &c->e;
+	const struct Inst* in = s->in;
+	for (int i = 0; i < s->siteCount; ++i) {
+		patchHere(e, s->sites[i]);
+	}
+	if (s->add) {
+		aAddImm(e, R_CYC, R_CYC, s->add, 17);
+	}
+	spill(c);
+	if (s->helper) {
+		aMovImm(e, 1, in->opcode);
+		aMovImm(e, 2, in->address);
+		callHelper(c, s->helper);
+	} else {
+		aMovImm(e, 1, in->opcode | (uint32_t) in->id << 16);
+		aMovImm(e, 2, in->address | in->slot);
+		callHelper(c, jitHelperExecute);
+	}
+	aDpImm(e, A_ADDS_IMM, ZR, 0, 1);
+	uint8_t* on = aBcond(e, C_EQ, NULL);
+	aB(e, c->jit->dispatchKey);
+	patchHere(e, on);
+	if (s->take) {
+		aAddImm(e, R_CYC, R_CYC, -s->take, 17);
+	}
+	aB(e, s->resume);
 }
 
 // An instruction left to the exact CPU: it runs it, and any after it that compiled code can't, and
@@ -2057,9 +2138,18 @@ static bool compileInStretch(struct Jit* jit, struct Block* block, struct Inst* 
 		for (int s = 0; s < slow->siteCount; ++s) {
 			patchHere(e, slow->sites[s]);
 		}
+		if (slow->pending) {
+			aAddImm(e, R_CYC, R_CYC, slow->pending, 17);
+		}
 		aBl(e, memRoutine(&c, slow->kind));
 		jitRecordSite(block, (uint32_t) (e->p - block->entry), in->address, in->slot ? in->address - 2 : in->address);
+		if (slow->pending) {
+			aAddImm(e, R_CYC, R_CYC, -slow->pending, 17);
+		}
 		aB(e, slow->resume);
+	}
+	for (int i = 0; i < c.fpuSlowCount; ++i) {
+		emitFpuSlow(&c, &c.fpuSlow[i]);
 	}
 	for (int i = 0; i < c.stubCount; ++i) {
 		struct Stub* stub = &c.stubs[i];
