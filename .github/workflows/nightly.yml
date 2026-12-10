@@ -1,5 +1,6 @@
-# Each night that main has changed, the libretro core (arq_dc) and the standalone app's AppImages and APK, built by Arqulators'
-# nightly workflow and published to the pre-release tagged nightly, replacing the last.
+# Each night that main has changed, the libretro core (arq_dc), built by Arqulators' nightly workflow and
+# published to the pre-release tagged nightly, replacing the last. The app joins it (app: true) once
+# app/icon.png and app/android-res exist, which its AppImage and APK are packaged with.
 name: nightly
 
 on:
@@ -31,7 +32,7 @@ jobs:
     uses: Arqulation/Arqulators/.github/workflows/nightly.yml@main
     with:
       cores: arq_dc
-      app: true
+      app: false
       force: ${{ inputs.force || false }}
       publish: ${{ github.event_name == 'schedule' || inputs.publish }}
     secrets:
