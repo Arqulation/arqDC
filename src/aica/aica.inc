@@ -373,6 +373,13 @@ static void aicaEvents(struct AICA* A) {
 
 // The clock starts at 00:00:00 on 1 January 2000 (50 years and 12 leap days after 1950) unless the
 // machine sets it. The ARM is held in reset.
+// The ARM's decoded instructions all go, to be decoded again as they're run.
+static void aicaDecodedClear(struct AICA* A) {
+	for (unsigned i = 0; i < AICA_DECODE_SLOTS; ++i) {
+		A->armDecoded[i].address = 1;  // matches no ARM instruction's
+	}
+}
+
 static void aicaReset(struct AICA* A) {
 	memset(A->regs, 0, sizeof(A->regs));
 	memset(A->ram, 0, sizeof(A->ram));
@@ -397,9 +404,7 @@ static void aicaReset(struct AICA* A) {
 	A->armStrays = 0;
 	A->armStrayAddress = 0;
 	memset(&A->arm, 0, sizeof(A->arm));
-	for (unsigned i = 0; i < AICA_DECODE_SLOTS; ++i) {
-		A->armDecoded[i].address = 1;  // matches no ARM instruction's
-	}
+	aicaDecodedClear(A);
 	A->nextEvent = aicaClockOf(A, (A->samples + AICA_SLICE) * AICA_SAMPLE_CLOCKS);
 	AICA_SCHEDULE(A);
 }

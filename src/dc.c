@@ -617,12 +617,29 @@ void dcStateSave(const struct DC* dc, void* data) {
 	p = dcPut(p, &dc->cpu, sizeof(dc->cpu));
 	p = dcPut(p, &clocks, sizeof(clocks));
 	p = dcPut(p, &dc->holly, sizeof(dc->holly));
+	// the AICA without what isn't the machine's: the runner's trace and the ARM's decoded instructions
+	// (a state loaded decodes them again)
+	uint8_t* aica = p;
 	p = dcPut(p, &dc->aica, sizeof(dc->aica));
+	memset(aica + offsetof(struct AICA, regTrace), 0, sizeof(dc->aica.regTrace));
+	memset(aica + offsetof(struct AICA, regTraceUser), 0, sizeof(dc->aica.regTraceUser));
+	memset(aica + offsetof(struct AICA, armDecoded), 0, sizeof(dc->aica.armDecoded));
 	p = dcPut(p, &dc->gdrom, sizeof(dc->gdrom));
+	// the VMUs and the flash without what they tell the frontend to write or draw again (a state loaded
+	// works that out from what it brings)
+	uint8_t* maple = p;
 	p = dcPut(p, &dc->maple, sizeof(dc->maple));
+	for (unsigned port = 0; port < MAPLE_PORTS; ++port) {
+		for (unsigned socket = 0; socket < MAPLE_SOCKETS; ++socket) {
+			const struct MapleVmu* V = &dc->maple.port[port].socket[socket].vmu;
+			memset(maple + ((const uint8_t*) &V->changed - (const uint8_t*) &dc->maple), 0, sizeof(V->changed));
+			memset(maple + ((const uint8_t*) &V->lcdChanged - (const uint8_t*) &dc->maple), 0, sizeof(V->lcdChanged));
+		}
+	}
 	p = dcPut(p, dc->ram, DC_RAM_SIZE);
 	p = dcPut(p, dc->flash, DC_FLASH_SIZE);
 	dcPut(p, &dc->flashChip, sizeof(dc->flashChip));
+	memset(p + offsetof(struct FlashChip, changed), 0, sizeof(dc->flashChip.changed));
 }
 
 // The RAM from a state: the compiled code made from a word that changes goes (what didn't change keeps
@@ -676,12 +693,15 @@ bool dcStateLoad(struct DC* dc, const void* data, size_t size) {
 	dc->resetPending = clocks.resetPending;
 	dcTakeHolly(dc, p);
 	p += sizeof(struct Holly);
-	// the AICA's trace stays the runner's
+	// the AICA's trace stays the runner's, its ARM's instructions are decoded again, and its ARM's
+	// state is checked (one crafted could index past its tables)
 	void (*regTrace)(void*, uint32_t, unsigned, uint32_t, bool) = dc->aica.regTrace;
 	void* regTraceUser = dc->aica.regTraceUser;
 	p = dcTake(p, &dc->aica, sizeof(dc->aica));
 	dc->aica.regTrace = regTrace;
 	dc->aica.regTraceUser = regTraceUser;
+	aicaDecodedClear(&dc->aica);
+	aicaArm_Loaded(&dc->aica);
 	p = dcTake(p, &dc->gdrom, sizeof(dc->gdrom));
 	// the VMUs: a card or a screen that comes back different is written or drawn again
 	const struct Maple* M = (const struct Maple*) p;

@@ -308,6 +308,22 @@ static void showAicaWrite(void* user, uint32_t r, unsigned size, uint32_t v, boo
 	}
 }
 
+// Writes the machine's state to path, saying so with the frame.
+static void saveState(const struct DC* dc, const char* path, long frame) {
+	size_t size = dcStateSize();
+	uint8_t* state = malloc(size);
+	FILE* out = state ? fopen(path, "wb") : NULL;
+	if (out) {
+		dcStateSave(dc, state);
+		bool ok = fwrite(state, 1, size, out) == size;
+		ok = fclose(out) == 0 && ok;
+		printf("state: %s %s at frame %ld (%zu bytes)\n", ok ? "saved in" : "couldn't write", path, frame, size);
+	} else {
+		fprintf(stderr, "dcrun: can't write %s\n", path);
+	}
+	free(state);
+}
+
 int main(int argc, char** argv) {
 	const char* bios = NULL;
 	const char* shot = NULL;
@@ -531,6 +547,10 @@ int main(int argc, char** argv) {
 		free(state);
 		first = (long) dc->frames;
 		printf("state: loaded %s at frame %ld\n", stateLoad, first);
+		// (a state saved at the frame it was loaded at is saved before any is run: it should be the same)
+		if (stateSave && stateSaveAt == first) {
+			saveState(dc, stateSave, first);
+		}
 	}
 	for (long i = 0; i < trace; ++i) {
 		uint32_t pc = dc->cpu.regs.pc;
@@ -611,18 +631,7 @@ int main(int argc, char** argv) {
 				(unsigned long long) hash(dc->holly.vram, HOLLY_VRAM_SIZE));
 		}
 		if (stateSave && f + 1 == stateSaveAt) {
-			size_t size = dcStateSize();
-			uint8_t* state = malloc(size);
-			FILE* out = state ? fopen(stateSave, "wb") : NULL;
-			if (out) {
-				dcStateSave(dc, state);
-				bool ok = fwrite(state, 1, size, out) == size;
-				ok = fclose(out) == 0 && ok;
-				printf("state: %s %s at frame %ld (%zu bytes)\n", ok ? "saved in" : "couldn't write", stateSave, f + 1, size);
-			} else {
-				fprintf(stderr, "dcrun: can't write %s\n", stateSave);
-			}
-			free(state);
+			saveState(dc, stateSave, f + 1);
 		}
 	}
 	if (ahead) {
