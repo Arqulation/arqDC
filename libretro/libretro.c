@@ -791,11 +791,11 @@ void retro_run(void) {
 }
 
 size_t retro_serialize_size(void) {
-	return dc ? dcStateSize() : 0;
+	return dc ? dcStateSize(dc) : 0;
 }
 
 bool retro_serialize(void* data, size_t size) {
-	if (!dc || size < dcStateSize()) {
+	if (!dc || size < dcStateSize(dc)) {
 		return false;
 	}
 	dcStateSave(dc, data);
@@ -818,5 +818,5 @@ void* retro_get_memory_data(unsigned id) {
 }
 
 size_t retro_get_memory_size(unsigned id) {
-	return id == RETRO_MEMORY_SYSTEM_RAM && dc ? DC_RAM_SIZE : 0;
+	return id == RETRO_MEMORY_SYSTEM_RAM && dc ? (size_t) dc->ramMask + 1 : 0;
 }

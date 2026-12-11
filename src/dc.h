@@ -17,6 +17,7 @@
 #include <stdint.h>
 
 #include "aica/aica.h"
+#include "board/board.h"
 #include "flash/flash.h"
 #include "gdrom/gdrom.h"
 #include "holly/holly.h"
@@ -24,7 +25,9 @@
 #include "sh4/sh4.h"
 
 enum {
-	DC_RAM_SIZE = 16 << 20,     // area 3: H'0C000000, mirrored to H'0FFFFFFF
+	DC_RAM_SIZE = 16 << 20,     // area 3: H'0C000000, mirrored to H'0FFFFFFF (a NAOMI's is 32 MB: ramMask)
+	DC_RAM_MAX = 32 << 20,
+	DC_ELAN_RAM_SIZE = 32 << 20,  // the NAOMI 2's Elan's (area 2: H'0A000000)
 	DC_BIOS_SIZE = 2 << 20,     // area 0: H'00000000, the boot ROM
 	DC_FLASH_SIZE = 128 << 10,  // area 0: H'00200000, the settings and the console's ID
 };
@@ -95,6 +98,10 @@ struct DC {
 	uint64_t nextEvent;  // the earliest of Holly's and the AICA's next events
 	bool resetPending;  // SB_SFRES was written: the machine resets after the instruction
 	uint8_t cable;  // DC_CABLE_*: composite unless the frontend says otherwise
+	uint8_t system;  // DC_SYSTEM_*
+	// An arcade board's coin inputs (bit 0 coin 1 and up, 1 while a coin goes in), as the frontend sets them
+	uint8_t coins;
+	uint32_t ramMask;  // the RAM's size less 1: 16 MB, a NAOMI's 32
 	uint32_t serialLength;
 	char serial[DC_SERIAL_KEPT];
 	uint32_t unmappedCount;
@@ -110,12 +117,19 @@ struct DC {
 	struct AICA aica;
 	struct GDROM gdrom;
 	struct Maple maple;
-	uint8_t ram[DC_RAM_SIZE];
+	uint8_t ram[DC_RAM_MAX];  // (only ramMask + 1 bytes are used, and saved)
 	uint8_t bios[DC_BIOS_SIZE];
 	uint8_t flash[DC_FLASH_SIZE];
 	// The flash's command state; flashChip.changed is set by every change to flash[], for the frontend
 	// to save it and clear
 	struct FlashChip flashChip;
+	// An arcade board's cartridge: its registers (state), and the ROM it reads (dcInsertCart(): not state)
+	struct Board board;
+	struct BoardCart cart;
+	// The NAOMI 2's Elan's RAM (DC_ELAN_RAM_SIZE), NULL on the other systems; it's saved
+	uint8_t* elanRam;
+	// The NAOMI's controls, as the frontend sets them (not state)
+	struct ArcadeInputs arcadeIn;
 	// The renderer's scratch, and how the disc in the drive is read: not part of the machine's state.
 	// A renderer of the frontend's (dcSetRenderer()) and the render it is given.
 	struct HollyCore core;
@@ -135,12 +149,24 @@ struct DC {
 	void* memMap;
 	size_t memSize;
 	// For each word of RAM, whether compiled code was made from it (jit-internal.h's CODE_MAP_*)
-	uint8_t ramCode[DC_RAM_SIZE / 4];
+	uint8_t ramCode[DC_RAM_MAX / 4];
 };
 
 // A machine with nothing loaded, or NULL without the memory for one.
 struct DC* dcCreate(void);
 void dcDestroy(struct DC* dc);
+// Which system it is (DC_SYSTEM_*): the memory and parts each has. A machine starts a Dreamcast; this
+// resets it. On the arcade boards the flash's place holds their battery-backed RAM (dcLoadFlash() and
+// flash[] are that), and the boot ROM is their BIOS (an Atomiswave's 128 KB at its start).
+void dcSetSystem(struct DC* dc, int system);
+// An arcade board's cartridge: its ROM as the board sees it (kept by the caller while it's in), its board
+// (romset.h's BOARD_*), key and ID, and the NAOMI's MIE's boot ROM (2 KB, kept by the caller).
+void dcInsertCart(struct DC* dc, const uint8_t* rom, uint32_t size, int board, uint32_t key, uint32_t id, const uint8_t* mieRom);
+// The NAOMI's EEPROMs (which: 0 the main board's, 1 the MIE's, 128 bytes each, the main board's 16-bit
+// words little-endian; 2 the cartridge's X76F100, 132 bytes as MAME keeps it): what they start with, and
+// what they hold now (*changed: written since asked)
+bool dcLoadEeprom(struct DC* dc, int which, const uint8_t* data, size_t size);
+uint8_t* dcEeprom(struct DC* dc, int which, bool* changed);
 // The boot ROM (2 MB) and the flash (128 KB). False when the size is wrong.
 bool dcLoadBios(struct DC* dc, const uint8_t* data, size_t size);
 bool dcLoadFlash(struct DC* dc, const uint8_t* data, size_t size);
@@ -166,10 +192,11 @@ int dcAutoRegion(struct DC* dc);
 // The power-on reset: RAM cleared, the CPU at H'A0000000 (the boot ROM).
 void dcReset(struct DC* dc);
 // Save states: the machine as it stands in dcStateSize() bytes (the same for every machine of a
-// build), and back. A load takes a state saved by this layout (false otherwise). The VMUs and the flash
+// build and system), and back. A load takes a state saved by this layout from the same system (false
+// otherwise). The VMUs and the flash
 // are in it, so a load takes back what was saved since; a card or the flash that comes back different
 // has its changed flag set, for the frontend to write.
-size_t dcStateSize(void);
+size_t dcStateSize(const struct DC* dc);
 void dcStateSave(const struct DC* dc, void* data);
 bool dcStateLoad(struct DC* dc, const void* data, size_t size);
 // A disc in the drive, its lid closed: its table of contents, and how its sectors are read (the 2352

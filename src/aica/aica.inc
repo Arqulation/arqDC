@@ -9,6 +9,8 @@
 //   AICA_SCHEDULE(A)       A->nextEvent changed: the machine calls aicaEvents() at that clock
 //   AICA_MAIN_INT(A, on)   the AICA's interrupt to the main CPU, on or off (Holly's SB_ISTEXT bit 1)
 //   AICA_CDDA(A, clock, lr) the drive's CD-DA at that clock of the machine's: left and right, 16 bits
+//   AICA_MIDI_OUT(A, byte) a byte written to the MIDI output (MOBUF), for what's on its other end
+//                          (optional: without it, nothing is)
 // defined, and calls aicaReset() at power-on, aicaEvents() when its clock reaches A->nextEvent, and the
 // main CPU's functions at the end for H'00700000-H'00707FFF, the sound RAM and H'00710000-H'0071000B
 // (the CPU reaches them over the G2 bus).
@@ -24,9 +26,15 @@
 // The samples the sound side goes at most without catching up with the machine
 #define AICA_SLICE 16u
 
+#ifndef AICA_MIDI_OUT
+#define AICA_MIDI_OUT(A, byte) ((void) (A), (void) (byte))
+#endif
+
 // The registers this code knows of, by offset (the manual's names)
 enum {
-	AICA_MIDI = 0x2808,   // the MIDI ports: bit 11 MOEMP, the output's FIFO empty
+	AICA_MIDI = 0x2808,   // the MIDI ports: the input's byte (MIBUF), bit 8 MIEMP (its FIFO empty), 10 MIFUL,
+	                      // 11 MOEMP (the output's FIFO empty); the output's byte at H'280C (MOBUF)
+	AICA_MOBUF = 0x280C,
 	AICA_TIMER = 0x2890,  // timers A, B and C, a word each: TxCTL in bits 8-10, the count in bits 0-7
 	AICA_SCIEB = 0x289C,  // the ARM's (the SCPU's) interrupts: enabled, pending, reset by a 1
 	AICA_SCIPD = 0x28A0,
@@ -118,7 +126,12 @@ static void aicaArmReset(struct AICA* A);
 // A register's word as it reads: what was written, but for those that read otherwise
 static uint32_t aicaRegWord(struct AICA* A, uint32_t r, bool arm) {
 	switch (r) {
-	case AICA_MIDI: return aicaReg(A, r) | 0x800;  // no MIDI: the output's FIFO stays empty
+	case AICA_MIDI:
+		// (the output's sent at once: its FIFO stays empty)
+		if (!A->midi) {
+			return aicaReg(A, r) | 0x800;  // nothing on it: what was written, the output's FIFO empty
+		}
+		return A->midiInCount ? A->midiIn[A->midiInAt] | 0x400 | 0x800 : 0x100 | 0x800;
 	case AICA_STATUS:
 	case AICA_POSITION: return aicaMonitor(A, r);
 	case AICA_L: return arm ? A->level : 0;
@@ -128,6 +141,22 @@ static uint32_t aicaRegWord(struct AICA* A, uint32_t r, bool arm) {
 		return aicaDspRead(A, r);
 	}
 	return aicaReg(A, r);
+}
+
+// A byte for MIDI in: kept until it's read (the FIFO full, it's lost), MIDI in's interrupt raised
+static void aicaMidiIn(struct AICA* A, uint8_t byte) {
+	if (A->midiInCount < AICA_MIDI_IN) {
+		A->midiIn[(A->midiInAt + A->midiInCount++) % AICA_MIDI_IN] = byte;
+	}
+	aicaRaise(A, 1u << 3);
+}
+
+// After a read at offset a: reading MIBUF takes its byte
+static inline void aicaMidiRead(struct AICA* A, uint32_t a) {
+	if ((a & (AICA_REGS_SIZE - 1)) == AICA_MIDI && A->midiInCount) {
+		A->midiInAt = (uint8_t) ((A->midiInAt + 1) % AICA_MIDI_IN);
+		--A->midiInCount;
+	}
 }
 
 // A write of size bytes at offset a, from the ARM or the main CPU: the bytes land in their place in the
@@ -193,6 +222,12 @@ static void aicaRegStore(struct AICA* A, uint32_t a, unsigned size, uint32_t v, 
 			aicaArmReset(A);
 		}
 		return;
+	case AICA_MOBUF:
+		aicaSetReg(A, r, word);
+		if (A->midi && (mask & 0xFF)) {
+			AICA_MIDI_OUT(A, (uint8_t) bits);
+		}
+		return;
 	case AICA_L: return;
 	case AICA_M:
 		if (!arm) {
@@ -212,13 +247,13 @@ static void aicaRegStore(struct AICA* A, uint32_t a, unsigned size, uint32_t v, 
 
 // ---- The ARM7DI
 
-// Its bus: the sound RAM at 0 (2 MB, repeated to H'7FFFFF) and the registers at H'800000, as the main
+// Its bus: the sound RAM at 0 (2 MB, or the arcade boards' 8, repeated to H'7FFFFF) and the registers at H'800000, as the main
 // CPU sees them at H'00800000 and H'00700000.
 static uint32_t aicaArmLoad(struct AICA* A, uint32_t a, unsigned size) {
 	a &= ~(size - 1);
 	if (a < 0x00800000) {
 		// (each size its own copy, which the compiler makes one load)
-		const uint8_t* p = &A->ram[a & (AICA_RAM_SIZE - 1)];
+		const uint8_t* p = &A->ram[a & A->ramMask];
 		if (size == 4) {
 			uint32_t v;
 			memcpy(&v, p, 4);
@@ -233,17 +268,20 @@ static uint32_t aicaArmLoad(struct AICA* A, uint32_t a, unsigned size) {
 	}
 	if (a < 0x00800000 + AICA_REGS_SIZE) {
 		uint32_t v = aicaRegWord(A, a & (AICA_REGS_SIZE - 4), true) >> ((a & 3) * 8);
+		aicaMidiRead(A, a);
 		return size == 4 ? v : v & (size == 2 ? 0xFFFFu : 0xFFu);
 	}
 	++A->armStrays;
 	A->armStrayAddress = a;
-	return 0;
+	// (the arcade boards' read high: their sound programs scan past the registers for the end of a
+	// table, as MAME has it)
+	return A->ramMask > (2u << 20) - 1 ? (size == 4 ? ~0u : size == 2 ? 0xFFFFu : 0xFFu) : 0;
 }
 
 static void aicaArmStore(struct AICA* A, uint32_t a, uint32_t v, unsigned size) {
 	a &= ~(size - 1);
 	if (a < 0x00800000) {
-		uint8_t* p = &A->ram[a & (AICA_RAM_SIZE - 1)];
+		uint8_t* p = &A->ram[a & A->ramMask];
 		if (size == 4) {
 			memcpy(p, &v, 4);
 		} else if (size == 2) {
@@ -373,6 +411,11 @@ static void aicaEvents(struct AICA* A) {
 
 // The clock starts at 00:00:00 on 1 January 2000 (50 years and 12 leap days after 1950) unless the
 // machine sets it. The ARM is held in reset.
+// The sound RAM's size (a power of 2, up to AICA_RAM_MAX), for the machine to set before its reset.
+static void aicaSetRamSize(struct AICA* A, uint32_t bytes) {
+	A->ramMask = bytes - 1;
+}
+
 // The ARM's decoded instructions all go, to be decoded again as they're run.
 static void aicaDecodedClear(struct AICA* A) {
 	for (unsigned i = 0; i < AICA_DECODE_SLOTS; ++i) {
@@ -382,11 +425,12 @@ static void aicaDecodedClear(struct AICA* A) {
 
 static void aicaReset(struct AICA* A) {
 	memset(A->regs, 0, sizeof(A->regs));
-	memset(A->ram, 0, sizeof(A->ram));
+	memset(A->ram, 0, (size_t) A->ramMask + 1);
 	aicaSetReg(A, AICA_ARMRST, 1);
 	A->rtc = (50u * 365 + 12) * 86400;
 	A->rtcSince = AICA_NOW(A);
 	A->rtcWritable = false;
+	A->midiInCount = A->midiInAt = 0;
 	uint32_t x = AICA_ARM_HZ, y = AICA_HZ;
 	while (y) {
 		uint32_t z = x % y;
@@ -424,7 +468,9 @@ static size_t aicaTakeSamples(struct AICA* A, int16_t* lr, size_t max) {
 // The registers at H'00700000 (a, the offset): a word read, and a write of size bytes
 static uint32_t aicaRead(struct AICA* A, uint32_t a) {
 	aicaCatchUp(A);
-	return aicaRegWord(A, a & (AICA_REGS_SIZE - 4), false);
+	uint32_t v = aicaRegWord(A, a & (AICA_REGS_SIZE - 4), false);
+	aicaMidiRead(A, a);
+	return v;
 }
 
 static void aicaWrite(struct AICA* A, uint32_t a, unsigned size, uint32_t v) {
@@ -437,14 +483,14 @@ static void aicaWrite(struct AICA* A, uint32_t a, unsigned size, uint32_t v) {
 static uint32_t aicaRamRead(struct AICA* A, uint32_t a) {
 	aicaCatchUp(A);
 	uint32_t v;
-	memcpy(&v, &A->ram[a & (AICA_RAM_SIZE - 4)], 4);
+	memcpy(&v, &A->ram[a & (A->ramMask & ~3u)], 4);
 	return v;
 }
 
 static void aicaRamWrite(struct AICA* A, uint32_t a, unsigned size, uint32_t v) {
 	aicaCatchUp(A);
 	if (!A->readOnly) {
-		memcpy(&A->ram[a & (AICA_RAM_SIZE - size)], &v, size);
+		memcpy(&A->ram[a & (A->ramMask & ~(size - 1))], &v, size);
 	}
 }
 

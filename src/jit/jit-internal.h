@@ -309,7 +309,7 @@ struct IdleLoop {
 // has been compiled from (for all 16 MB they would take 28 MB).
 enum {
 	SMC_PAGE_SHIFT = 16,
-	SMC_PAGES = DC_RAM_SIZE >> SMC_PAGE_SHIFT,
+	SMC_PAGES = DC_RAM_MAX >> SMC_PAGE_SHIFT,
 	SMC_PAGE_WORDS = 1 << (SMC_PAGE_SHIFT - 2),
 };
 struct SmcPage {

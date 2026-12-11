@@ -105,3 +105,33 @@ ignored ("not implemented on Dreamcast"). arqDC's drive, with no disc yet, follo
 H'FF000030 reads H'040205C1, "what a real SH7091 in a Dreamcast returns" (and H'040204D0 on one PAL
 console); later NAOMI BIOSes check it. The hardware manual's appendix J gives the SH7750's as
 H'040205xx. PRR (H'FF000044) reads 0.
+
+## The NAOMI's video RAM (`hw/pvr/pvr_mem.cpp`)
+
+The NAOMI has 16 MB of video RAM, two 8 MB halves. On the 32-bit path (H'05000000) the address's bit 23
+picks the half, the rest interleaved within it as the Dreamcast's 8 MB are; the 64-bit path's
+addresses just run on into the second half.
+
+## The NAOMI 2 (`hw/pvr/elan.cpp`, `hw/holly/holly_intc.cpp`)
+
+Two CLX2s, each rendering half the screen: the second's system block and registers at H'025F6800 and
+H'025F8000 (H'02000000 above the first's), its video RAM at H'07000000; area 2's H'085F6800 and
+H'085F8000 write both. Each has its own SB_ISTNRM (the address's bit 25 picks it) and interrupt masks;
+render-done and list-end interrupts are raised on both. The Elan (VideoLogic's geometry and lighting
+chip) has its registers at H'08800000 (H'00 reads H'E1AD0000, H'04 its revision H'10, H'0C the command
+queue's fill, H'74 interrupt status, cleared by writing ones), its command buffer at H'09000000 and its
+32 MB of RAM at H'0A000000.
+
+Each CLX2 draws the tiles its own region array names (the BIOS puts the first's and the second's at the
+same place in their own video RAM, the tiles between them like a chessboard's squares); an Elan
+texture DMA writes both CLX2s' video RAM.
+
+## The NAOMI's EEPROMs and drive board (`hw/naomi/naomi.cpp`, `naomi_flashrom.cpp`, `midiffb.cpp`)
+
+The BIOS keeps its settings (the game's ID, the screen's orientation, the cabinet's players, the
+coins) and the game's own in the MIE's EEPROM; the main board's EEPROM and the cartridge's X76F100 hold
+serials, read only. When the settings are another game's, Flycast writes them for the cartridge from
+its header, so that a vertical game or a 4-player one passes the BIOS's check without the test menu.
+A driving game's drive board is on the AICA's MIDI: 4-byte packets each way (a command, two 7-bit
+bytes, their XOR), the board answering every packet with the wheel's position; after a reset the game
+checks the wheel moves with the torque it asks for until it turns the motor off.

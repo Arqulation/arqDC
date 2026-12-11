@@ -21,8 +21,8 @@ set(ARQULATORS_TOOLS ON)
 add_subdirectory(arqulators)
 
 # The emulator
-add_library(arq_dc STATIC src/dc.c)
-target_include_directories(arq_dc PUBLIC src)
+add_library(arq_dc STATIC src/dc.c src/board/mie.c)
+target_include_directories(arq_dc PUBLIC src arqulators/cpu/z80)
 # The AICA's ARM is Arqulators' ARM core
 target_link_libraries(arq_dc PUBLIC m arqulators-arm)
 target_compile_options(arq_dc PRIVATE -O3)
@@ -40,9 +40,11 @@ endif()
 
 # Disc images (src/disc): GD-ROM and CD images, with Arqulators' disc library (CHDs with libchdr, zips
 # read in place, CD images)
-add_library(arq_dc_disc STATIC src/disc/gdimage.c)
+add_library(arq_dc_disc STATIC src/disc/gdimage.c src/board/romset.c)
 target_include_directories(arq_dc_disc PUBLIC src)
-target_link_libraries(arq_dc_disc PUBLIC arqulators-disc)
+target_link_libraries(arq_dc_disc PUBLIC arqulators-disc miniz)
+# (the arcade sets' zips are read with miniz)
+target_include_directories(arq_dc_disc PRIVATE arqulators/deps/libchdr/deps/miniz-3.1.1 arqulators/cpu/z80)
 target_compile_options(arq_dc_disc PRIVATE -O2)
 
 # The GPU renderer (src/gpu), on Arqulators' gfx: Vulkan, or GL and GLES 3.0. Its shaders are compiled to

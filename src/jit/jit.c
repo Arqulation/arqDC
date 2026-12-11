@@ -59,7 +59,7 @@ enum {
 
 static const uint32_t codeKindSpan[CODE_KINDS] = {
 	[CODE_BIOS] = DC_BIOS_SIZE,
-	[CODE_RAM] = DC_RAM_SIZE,
+	[CODE_RAM] = DC_RAM_MAX,
 };
 
 // Which memory an address's code lives in: the boot ROM in area 0 (whose upper half repeats the
@@ -81,13 +81,17 @@ int codeKindOf(struct DC* dc, uint32_t address) {
 	}
 }
 
+// The RAM's mask (16 MB, or a NAOMI's 32), as the machine the recompiler was made for has it: it's
+// made again when the system changes (dcSetSystem())
+static uint32_t codeRamMask = DC_RAM_SIZE - 1;
+
 // Returns an address's offset within the memory backing its kind, folding mirrors together.
 static uint32_t canonical(int kind, uint32_t address) {
 	switch (kind) {
 	case CODE_BIOS:
 		return address & (DC_BIOS_SIZE - 1);
 	case CODE_RAM:
-		return address & (DC_RAM_SIZE - 1);
+		return address & codeRamMask;
 	default:
 		return address;
 	}
@@ -181,7 +185,7 @@ static uint32_t smcIndex(uint32_t offset) {
 // The word of code at an offset in RAM.
 static uint32_t ramWord(struct DC* dc, uint32_t offset) {
 	uint32_t word;
-	memcpy(&word, dc->ram + (offset & (DC_RAM_SIZE - 4)), 4);
+	memcpy(&word, dc->ram + (offset & (dc->ramMask & ~3u)), 4);
 	return word;
 }
 
@@ -988,7 +992,7 @@ static struct Block* revive(struct DC* dc, uint32_t key) {
 
 // The block ends where a mirror or the memory would wrap, so its range stays contiguous.
 static uint32_t mirrorMask(int kind) {
-	return codeKindSpan[kind] - 1;
+	return kind == CODE_RAM ? codeRamMask : codeKindSpan[kind] - 1;
 }
 
 // Decodes an instruction for compiling: what it is, its operands, and what the recompiler does with
@@ -2394,8 +2398,9 @@ static void fastCreate(struct DC* dc, struct Jit* jit) {
 	bool ok = true;
 	for (uint32_t segment = 0; segment < 7 && ok; ++segment) {
 		uint8_t* const at = map + ((size_t) segment << 29);
-		for (uint32_t mirror = 0; mirror < 4 && ok; ++mirror) {
-			ok = mmap(at + 0x0C000000 + mirror * DC_RAM_SIZE, DC_RAM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, dc->memFd, ram) != MAP_FAILED;
+		uint32_t size = dc->ramMask + 1;
+		for (uint32_t mirror = 0; mirror < (64u << 20) / size && ok; ++mirror) {
+			ok = mmap(at + 0x0C000000 + mirror * size, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, dc->memFd, ram) != MAP_FAILED;
 		}
 		ok = ok && mmap(at, DC_BIOS_SIZE, PROT_READ, MAP_SHARED | MAP_FIXED, dc->memFd, bios) != MAP_FAILED;
 	}
@@ -2430,6 +2435,7 @@ bool jitInit(struct DC* dc) {
 		return false;
 	}
 	jit->dc = dc;
+	codeRamMask = dc->ramMask;
 	dc->jit = jit;
 	dc->jitCodeMap = dc->ramCode;
 	jit->irqReturn = ~0u;

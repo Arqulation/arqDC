@@ -37,12 +37,32 @@ static inline float taFloat(uint32_t v) {
 // A word of video RAM by its 32-bit path offset
 static inline uint32_t taRead(const struct Holly* H, uint32_t a) {
 	uint32_t v;
-	memcpy(&v, H->vram + hollyVram32(a & (HOLLY_VRAM_SIZE - 4)), 4);
+	memcpy(&v, H->vram + hollyVram32(a & (H->vramMask & ~3u)), 4);
 	return v;
 }
 
+// A word of the region array (at's bit 31: the NAOMI 2's second CLX2's, in its own video RAM)
+static inline uint32_t taRegion(const struct Holly* H, uint32_t at) {
+	if (at & 0x80000000) {
+		uint32_t v;
+		memcpy(&v, H->vramB + hollyVram32(at & (H->vramMask & ~3u)), 4);
+		return v;
+	}
+	return taRead(H, at);
+}
+
+// After the region array's last entry: true, and *region the second CLX2's array, when there's one
+// still to go (that array is where the first's is, in its own video RAM)
+static inline bool taRegionMore(const struct Holly* H, uint32_t* region) {
+	if (!H->vramB || (*region & 0x80000000)) {
+		return false;
+	}
+	*region = (HOLLY_PVR(H, PVR_REGION_BASE) & 0xFFFFFC) | 0x80000000;
+	return true;
+}
+
 static inline void taWrite(struct Holly* H, uint32_t a, uint32_t v) {
-	memcpy(H->vram + hollyVram32(a & (HOLLY_VRAM_SIZE - 4)), &v, 4);
+	memcpy(H->vram + hollyVram32(a & (H->vramMask & ~3u)), &v, 4);
 }
 
 // ---- The runs (holly.h's struct HollyTaRuns), for a renderer on the GPU
@@ -138,11 +158,11 @@ static void taRunBegin(struct Holly* H, unsigned list, unsigned across, unsigned
 	M->high = M->moreHigh = M->paramHigh = 0;
 	memcpy(M->start, H->taNext, across * down * sizeof(M->start[0]));
 	if (size) {
-		M->low = M->start[0] & (HOLLY_VRAM_SIZE - 4);
-		M->high = (M->start[across * down - 1] + size - 4) & (HOLLY_VRAM_SIZE - 4);
+		M->low = M->start[0] & (H->vramMask & ~3u);
+		M->high = (M->start[across * down - 1] + size - 4) & (H->vramMask & ~3u);
 		if (M->high < M->low) {
 			M->low = 0;
-			M->high = HOLLY_VRAM_SIZE - 4;
+			M->high = H->vramMask & ~3u;
 		}
 	}
 	memset(M->words, 0, across * down * sizeof(M->words[0]));
@@ -157,10 +177,10 @@ static inline void taRunBlock(struct Holly* H, struct HollyTaRun* M, uint32_t bl
 	if (!M) {
 		return;
 	}
-	uint32_t first = block & (HOLLY_VRAM_SIZE - 4), last = (block + size - 4) & (HOLLY_VRAM_SIZE - 4);
+	uint32_t first = block & (H->vramMask & ~3u), last = (block + size - 4) & (H->vramMask & ~3u);
 	if (last < first) {
 		first = 0;
-		last = HOLLY_VRAM_SIZE - 4;
+		last = H->vramMask & ~3u;
 	}
 	M->moreLow = first < M->moreLow ? first : M->moreLow;
 	M->moreHigh = last > M->moreHigh ? last : M->moreHigh;
@@ -174,7 +194,7 @@ static inline void taRunBlock(struct Holly* H, struct HollyTaRun* M, uint32_t bl
 // The video RAM's byte at at (a 64-bit path offset) written but by the lists: a usable run whose lists'
 // span it is in isn't any more
 static inline void hollyTaRunsWritten(struct HollyTaRuns* R, uint32_t at) {
-	uint32_t a = ((at >> 1) & 0x3FFFFC) | ((at & 4) << 20);  // its 32-bit path offset (hollyVram32())
+	uint32_t a = ((at >> 1) & 0x3FFFFC) | ((at & 4) << 20) | (at & 0x800000);  // its 32-bit path offset (hollyVram32())
 	if (a < R->low || a > R->high) {
 		return;
 	}
@@ -471,7 +491,7 @@ static uint32_t taStore(struct Holly* H, const uint32_t* words, unsigned n) {
 	uint32_t in = at & 0x3FFFFC;
 	if (in + 4 * n <= 0x400000) {
 		// (all in one of the two halves of the 32-bit path: each word 8 bytes on from the last)
-		uint8_t* p = H->vram + hollyVram32(at & (HOLLY_VRAM_SIZE - 4));
+		uint8_t* p = H->vram + hollyVram32(at & (H->vramMask & ~3u));
 		for (unsigned i = 0; i < n; ++i) {
 			memcpy(p + 8 * i, &words[i], 4);
 		}
@@ -482,10 +502,10 @@ static uint32_t taStore(struct Holly* H, const uint32_t* words, unsigned n) {
 	}
 	struct HollyTaRun* M = taRun(H);
 	if (M) {
-		uint32_t first = at & (HOLLY_VRAM_SIZE - 4), last = (at + 4 * (n - 1)) & (HOLLY_VRAM_SIZE - 4);
+		uint32_t first = at & (H->vramMask & ~3u), last = (at + 4 * (n - 1)) & (H->vramMask & ~3u);
 		if (last < first) {
 			first = 0;
-			last = HOLLY_VRAM_SIZE - 4;
+			last = H->vramMask & ~3u;
 		}
 		M->paramLow = first < M->paramLow ? first : M->paramLow;
 		M->paramHigh = last > M->paramHigh ? last : M->paramHigh;
@@ -873,7 +893,7 @@ static void hollyTaInput(struct Holly* H, uint32_t a, const uint32_t* block) {
 	if (a & 0x01000000) {
 		bool path32 = HOLLY_SB(H, (a & 0x02000000) ? SB_LMMODE1 : SB_LMMODE0) & 1;
 		for (unsigned i = 0; i < 8; ++i) {
-			uint32_t offset = (a + 4 * i) & (HOLLY_VRAM_SIZE - 1), at = path32 ? hollyVram32(offset) : offset;
+			uint32_t offset = (a + 4 * i) & H->vramMask, at = path32 ? hollyVram32(offset) : offset;
 			memcpy(H->vram + at, &block[i], 4);
 			HOLLY_VRAM_WRITTEN(H, at);
 		}
@@ -886,7 +906,7 @@ static void hollyTaInput(struct Holly* H, uint32_t a, const uint32_t* block) {
 static void hollyTaWrite(struct Holly* H, uint32_t a, unsigned size, uint32_t v) {
 	if (a & 0x01000000) {
 		bool path32 = HOLLY_SB(H, (a & 0x02000000) ? SB_LMMODE1 : SB_LMMODE0) & 1;
-		uint32_t offset = a & (HOLLY_VRAM_SIZE - 1), at = path32 ? hollyVram32(offset) : offset;
+		uint32_t offset = a & H->vramMask, at = path32 ? hollyVram32(offset) : offset;
 		memcpy(H->vram + at, &v, size);
 		HOLLY_VRAM_WRITTEN(H, at);
 		return;

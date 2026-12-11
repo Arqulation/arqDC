@@ -359,7 +359,7 @@ static uint8_t* emitMemRoutine(struct Jit* jit, struct Emitter* e, int kind, boo
 		toSlow[slowCount++] = aB(e, NULL);
 	}
 	patchHere(e, toRam);
-	aLogicImm(e, A_AND_IMM, 2, 0, DC_RAM_SIZE - 1);
+	aLogicImm(e, A_AND_IMM, 2, 0, jit->dc->ramMask);
 	fieldAddress(e, 3, OFF(ram));
 	if (store) {
 		aLdst(e, size == 4 ? L_STR : size == 2 ? L_STRH : L_STRB, 1, 3, 2, L_UXTW);
@@ -1179,7 +1179,7 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 		slow->access = NULL;
 		slow->pending = c->pending;
 		emitRamGuard(e, 4, slow->sites, &slow->siteCount);
-		aLogicImm(e, A_AND_IMM, 2, 0, DC_RAM_SIZE - 4);
+		aLogicImm(e, A_AND_IMM, 2, 0, c->dc->ramMask & ~3u);
 		if (!in->load) {
 			aLsrImm(e, 3, 2, 2);
 			fieldAddress(e, 4, OFF(ramCode));

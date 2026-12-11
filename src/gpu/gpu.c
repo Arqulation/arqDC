@@ -671,7 +671,7 @@ bool gpuRender(void* user, struct DC* dc) {
 		}
 		target = G->copy;
 	} else {
-		F = frameFor(G, sof1 & (HOLLY_VRAM_SIZE - 1), width, height);
+		F = frameFor(G, sof1 & dc->holly.vramMask, width, height);
 		target = F ? F->texture : NULL;
 	}
 	if (!G->depth || G->depthWidth < width || G->depthHeight < height) {

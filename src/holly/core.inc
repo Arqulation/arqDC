@@ -399,7 +399,7 @@ static const uint32_t coreMipPalette[11] = { 0x3, 0x4, 0x8, 0x18, 0x58, 0x158, 0
 static const uint32_t coreMipVq[11] = { 0x0, 0x1, 0x2, 0x6, 0x16, 0x56, 0x156, 0x556, 0x1556, 0x5556, 0x15556 };
 
 static inline uint32_t coreVram16(const struct Holly* H, uint32_t a) {
-	a &= HOLLY_VRAM_SIZE - 2;
+	a &= H->vramMask & ~1u;
 	return H->vram[a] | (uint32_t) H->vram[a + 1] << 8;
 }
 
@@ -430,10 +430,10 @@ static uint32_t coreTexelStored(const struct Holly* H, const struct CoreTexture*
 			// VQ: each index byte gives 2 by 4 texels (8 bits) or 4 by 4 (4 bits) from the code book
 			index = 0;  // not here yet (docs/OPEN.md 19)
 		} else if (format == 5) {
-			uint8_t pair = H->vram[(base + at / 2) & (HOLLY_VRAM_SIZE - 1)];
+			uint8_t pair = H->vram[(base + at / 2) & H->vramMask];
 			index = (at & 1 ? pair >> 4 : pair & 15) | ((tcw >> 21) & 63) << 4;
 		} else {
-			index = H->vram[(base + at) & (HOLLY_VRAM_SIZE - 1)] | ((tcw >> 25) & 3) << 8;
+			index = H->vram[(base + at) & H->vramMask] | ((tcw >> 25) & 3) << 8;
 		}
 		return index;
 	}
@@ -444,10 +444,10 @@ static uint32_t coreTexelStored(const struct Holly* H, const struct CoreTexture*
 		uint32_t index;
 		unsigned sub;
 		if (w == 1) {
-			index = H->vram[(base + 0x800 + (mip ? coreMipVq[0] : 0)) & (HOLLY_VRAM_SIZE - 1)];
+			index = H->vram[(base + 0x800 + (mip ? coreMipVq[0] : 0)) & H->vramMask];
 			sub = 3;
 		} else {
-			index = H->vram[(base + 0x800 + (mip ? coreMipVq[size] : 0) + coreTwiddle(u / 2, v / 2, w / 2, h / 2)) & (HOLLY_VRAM_SIZE - 1)];
+			index = H->vram[(base + 0x800 + (mip ? coreMipVq[size] : 0) + coreTwiddle(u / 2, v / 2, w / 2, h / 2)) & H->vramMask];
 			sub = (v & 1) | (u & 1) << 1;
 		}
 		t = coreVram16(H, base + index * 8 + sub * 2);
@@ -931,7 +931,7 @@ static void coreWritePixel(struct Holly* H, uint32_t a, bool path64, uint32_t co
 	default: v = c; bytes = 4; break;
 	}
 	for (unsigned i = 0; i < bytes; ++i) {
-		uint32_t at = (a + i) & (HOLLY_VRAM_SIZE - 1);
+		uint32_t at = (a + i) & H->vramMask;
 		at = path64 ? at : hollyVram32(at);
 		H->vram[at] = (uint8_t) (v >> (8 * i));
 		HOLLY_VRAM_WRITTEN(H, at);
@@ -1045,12 +1045,12 @@ static void hollyRender(struct Holly* H, struct HollyCore* C) {
 	}
 	C->screenWidth = C->screenHeight = 0;
 	// as many words of object lists as video RAM holds, a region entry counting as a tile's worth
-	C->budget = HOLLY_VRAM_SIZE / 4;
+	C->budget = (H->vramMask + 1) / 4;
 	while (C->budget >= CORE_PIXELS) {
 		C->budget -= CORE_PIXELS;
-		uint32_t control = taRead(H, region), list[5];
+		uint32_t control = taRegion(H, region), list[5];
 		for (unsigned i = 0; i < 5; ++i) {
-			list[i] = i < 4 || type2 ? taRead(H, region + 4 + 4 * i) : 0x80000000;
+			list[i] = i < 4 || type2 ? taRegion(H, region + 4 + 4 * i) : 0x80000000;
 		}
 		region += type2 ? 24 : 20;
 		struct CoreTile T = { (control >> 2) & 63, (control >> 8) & 63, half & 1 ? 0.5 : 0, half & 2 ? 0.5 : 0 };
@@ -1111,7 +1111,7 @@ static void hollyRender(struct Holly* H, struct HollyCore* C) {
 		if (!(control & 0x10000000)) {
 			coreFlush(H, C, &T, scaled && C->screen);
 		}
-		if (control & 0x80000000) {
+		if ((control & 0x80000000) && !taRegionMore(H, &region)) {
 			break;
 		}
 	}
@@ -1356,7 +1356,7 @@ static bool coreSceneMake(struct Holly* H, struct HollyCore* C, struct HollyScen
 }
 
 static void coreSceneOne(struct Holly* H, struct HollyCore* C, struct HollyScene* S, uint32_t p, unsigned k, unsigned header, unsigned vertexWords, const unsigned* index, unsigned corners, bool reverse, bool shadow, bool volumes, unsigned list, unsigned tx, unsigned ty) {
-	uint32_t key = (p & (HOLLY_VRAM_SIZE - 1)) << 3 | k;
+	uint32_t key = (p & H->vramMask) << 3 | k;
 	if (2 * (S->seenCount + 1) > S->seenSize) {
 		// the table grown: the keys put in again
 		uint32_t size = S->seenSize ? 2 * S->seenSize : 4096, oldSize = S->seenSize, *old = S->seen;
@@ -1410,11 +1410,11 @@ static void coreSceneList(struct Holly* H, struct HollyCore* C, struct HollyScen
 		memset(S->seen, 0, 2 * (size_t) S->seenSize * sizeof(*S->seen));
 	}
 	S->seenCount = 0;
-	C->budget = HOLLY_VRAM_SIZE / 4;
+	C->budget = (H->vramMask + 1) / 4;
 	while (C->budget >= CORE_PIXELS) {
 		C->budget -= CORE_PIXELS;
-		uint32_t control = taRead(H, region);
-		uint32_t pointer = slot < 4 || type2 ? taRead(H, region + 4 + 4 * slot) : 0x80000000;
+		uint32_t control = taRegion(H, region);
+		uint32_t pointer = slot < 4 || type2 ? taRegion(H, region + 4 + 4 * slot) : 0x80000000;
 		region += type2 ? 24 : 20;
 		unsigned tx = (control >> 2) & 63, ty = (control >> 8) & 63;
 		for (uint32_t a = pointer & 0xFFFFFC; !(pointer & 0x80000000) && C->budget; --C->budget) {
@@ -1447,7 +1447,7 @@ static void coreSceneList(struct Holly* H, struct HollyCore* C, struct HollyScen
 				}
 			}
 		}
-		if (control & 0x80000000) {
+		if ((control & 0x80000000) && !taRegionMore(H, &region)) {
 			break;
 		}
 	}
@@ -1475,10 +1475,10 @@ static bool coreSceneTaken(struct Holly* H, struct HollyCore* C, struct HollySce
 		uint32_t region = HOLLY_PVR(H, PVR_REGION_BASE) & 0xFFFFFC;
 		bool type2 = HOLLY_PVR(H, PVR_FPU_PARAM_CFG) & (1u << 21), last = false;
 		for (unsigned entries = 0; entries < HOLLY_TILES && !last; ++entries) {
-			uint32_t control = taRead(H, region);
-			uint32_t pointer = slot < 4 || type2 ? taRead(H, region + 4 + 4 * slot) : 0x80000000;
+			uint32_t control = taRegion(H, region);
+			uint32_t pointer = slot < 4 || type2 ? taRegion(H, region + 4 + 4 * slot) : 0x80000000;
 			region += type2 ? 24 : 20;
-			last = control & 0x80000000;
+			last = (control & 0x80000000) && !taRegionMore(H, &region);
 			if (pointer & 0x80000000) {
 				continue;
 			}
@@ -1517,11 +1517,11 @@ static bool coreSceneTaken(struct Holly* H, struct HollyCore* C, struct HollySce
 	unsigned tiles = M->across * M->down;
 	memset(named, 0, tiles);
 	uint64_t reads = 0;
-	for (unsigned budget = HOLLY_VRAM_SIZE / 4; budget >= CORE_PIXELS && !last; budget -= CORE_PIXELS) {
-		uint32_t control = taRead(H, region);
-		uint32_t pointer = slot < 4 || type2 ? taRead(H, region + 4 + 4 * slot) : 0x80000000;
+	for (unsigned budget = (H->vramMask + 1) / 4; budget >= CORE_PIXELS && !last; budget -= CORE_PIXELS) {
+		uint32_t control = taRegion(H, region);
+		uint32_t pointer = slot < 4 || type2 ? taRegion(H, region + 4 + 4 * slot) : 0x80000000;
 		region += type2 ? 24 : 20;
-		last = control & 0x80000000;
+		last = (control & 0x80000000) && !taRegionMore(H, &region);
 		reads += CORE_PIXELS;
 		if (pointer & 0x80000000) {
 			continue;
@@ -1534,7 +1534,7 @@ static bool coreSceneTaken(struct Holly* H, struct HollyCore* C, struct HollySce
 		named[t] = 1;
 		reads += M->words[t];
 	}
-	if (!last || reads > HOLLY_VRAM_SIZE / 4) {
+	if (!last || reads > (H->vramMask + 1) / 4) {
 		++R->why[HOLLY_WHY_LONG];
 		return false;
 	}
@@ -1555,7 +1555,7 @@ static bool coreSceneTaken(struct Holly* H, struct HollyCore* C, struct HollySce
 		}
 		bool shadow = !modifier && (P->bits & 8), volumes = shadow && selection;
 		unsigned skip = P->bits & 7, vertexWords = 3 + skip * (volumes ? 2 : 1), header = volumes ? 5 : 3, k = P->k;
-		uint32_t p = params + P->at * 4, key = (p & (HOLLY_VRAM_SIZE - 1)) << 3 | k;
+		uint32_t p = params + P->at * 4, key = (p & H->vramMask) << 3 | k;
 		unsigned strip[3] = { k, k + 1, k + 2 };
 		bool made = P->form == 0 ? coreSceneMake(H, C, S, p, header, vertexWords, strip, 3, k & 1, shadow, volumes, list, key)
 		                         : coreSceneMake(H, C, S, p, header, vertexWords, array, P->form == 1 ? 3 : 4, false, shadow, volumes, list, key);
@@ -1610,15 +1610,15 @@ static void hollyScene(struct Holly* H, struct HollyCore* C, struct HollyScene* 
 	bool type2 = HOLLY_PVR(H, PVR_FPU_PARAM_CFG) & (1u << 21), clear = false, preSort = false;
 	unsigned most[2] = { 0, 0 };
 	S->count = 0;
-	for (unsigned budget = HOLLY_VRAM_SIZE / 4; budget >= CORE_PIXELS; budget -= CORE_PIXELS) {
-		uint32_t control = taRead(H, region), translucent = taRead(H, region + 12);
+	for (unsigned budget = (H->vramMask + 1) / 4; budget >= CORE_PIXELS; budget -= CORE_PIXELS) {
+		uint32_t control = taRegion(H, region), translucent = taRegion(H, region + 12);
 		region += type2 ? 24 : 20;
 		unsigned tx = (control >> 2) & 63, ty = (control >> 8) & 63;
 		most[0] = tx > most[0] ? tx : most[0];
 		most[1] = ty > most[1] ? ty : most[1];
 		clear |= !(control & 0x40000000);
 		preSort |= type2 && (control & 0x20000000) && !(translucent & 0x80000000);
-		if (control & 0x80000000) {
+		if ((control & 0x80000000) && !taRegionMore(H, &region)) {
 			break;
 		}
 	}

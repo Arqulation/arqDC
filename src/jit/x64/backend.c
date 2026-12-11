@@ -314,7 +314,7 @@ static uint8_t* emitMemRoutine(struct Jit* jit, struct Emitter* e, int kind, boo
 	}
 	patchHere(e, toRam);
 	xMovRR(e, 4, RAX, RCX);
-	xAluI(e, X_AND, 4, R(RAX), DC_RAM_SIZE - 1);
+	xAluI(e, X_AND, 4, R(RAX), jit->dc->ramMask);
 	if (store) {
 		xStore(e, size, MI(R15, RAX, 1, OFF(ram)), RDX);
 		xShiftI(e, X_SHR, 4, R(RAX), 2);
@@ -1007,7 +1007,7 @@ static void emitFastAccess(struct Compiler* c, const struct Inst* in, int kind) 
 	if (kind >= MEM_STORE32) {
 		xMovRR(e, 4, RAX, RCX);
 		xShiftI(e, X_SHR, 4, R(RAX), 2);
-		xAluI(e, X_AND, 4, R(RAX), DC_RAM_SIZE / 4 - 1);
+		xAluI(e, X_AND, 4, R(RAX), c->dc->ramMask >> 2);
 		xAluI(e, X_CMP, 1, MI(R15, RAX, 1, OFF(ramCode)), 0);
 		slow->sites[slow->siteCount++] = xJcc(e, CC_NE, NULL);
 	}
@@ -1172,13 +1172,13 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 		slow->pending = c->pending;
 		emitRamGuard(e, 4, slow->sites, &slow->siteCount);
 		xMovRR(e, 4, RAX, RCX);
-		xAluI(e, X_AND, 4, R(RAX), DC_RAM_SIZE - 4);
+		xAluI(e, X_AND, 4, R(RAX), c->dc->ramMask & ~3u);
 		if (!in->load) {
 			xShiftI(e, X_SHR, 4, R(RAX), 2);
 			xAluI(e, X_CMP, 1, MI(R15, RAX, 1, OFF(ramCode)), 0);
 			slow->sites[slow->siteCount++] = xJcc(e, CC_NE, NULL);
 			xMovRR(e, 4, RAX, RCX);
-			xAluI(e, X_AND, 4, R(RAX), DC_RAM_SIZE - 4);
+			xAluI(e, X_AND, 4, R(RAX), c->dc->ramMask & ~3u);
 			xStore(e, 4, MI(R15, RAX, 1, OFF(ram)), RDX);
 		} else {
 			xLoad(e, 4, RAX, MI(R15, RAX, 1, OFF(ram)));

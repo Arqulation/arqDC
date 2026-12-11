@@ -101,8 +101,9 @@ enum {
 // Its two 4 MB banks: the 64-bit path (H'04000000) alternates between them a word at a time, the 32-bit
 // path (H'05000000) has bank 0's then bank 1's. VRAM is kept as the 64-bit path sees it; this is where
 // a 32-bit path offset is.
+// (A NAOMI's 16 MB is two such 8 MB halves: bit 23 picks the half as it is.)
 static inline uint32_t hollyVram32(uint32_t a) {
-	return ((a & 0x3FFFFC) << 1) | ((a >> 20) & 4) | (a & 3);
+	return ((a & 0x3FFFFC) << 1) | ((a >> 20) & 4) | (a & 0xFF800003);
 }
 
 // ---- The interrupt controller
@@ -114,7 +115,7 @@ static void hollyUpdateIrl(struct Holly* H) {
 	unsigned level = 0;
 	for (unsigned i = 0; i < 3 && !level; ++i) {
 		uint32_t m = SB_IML6NRM - 0x10 * i;
-		if ((nrm & HOLLY_SB(H, m)) | (ext & HOLLY_SB(H, m + 4)) | (err & HOLLY_SB(H, m + 8))) {
+		if ((nrm & HOLLY_SB(H, m)) | (ext & HOLLY_SB(H, m + 4)) | (err & HOLLY_SB(H, m + 8)) | (H->nrmB & H->imlB[i])) {
 			level = 6 - 2 * i;
 		}
 	}
@@ -123,6 +124,9 @@ static void hollyUpdateIrl(struct Holly* H) {
 
 static void hollyRaise(struct Holly* H, unsigned source) {
 	HOLLY_SB(H, SB_ISTNRM + 4 * (source >> 8)) |= 1u << (source & 31);
+	if (H->naomi2 && !(source >> 8)) {
+		H->nrmB |= 1u << (source & 31);
+	}
 	hollyUpdateIrl(H);
 }
 
@@ -399,7 +403,7 @@ static void hollyEvents(struct Holly* H) {
 static void hollyReset(struct Holly* H) {
 	memset(H->sb, 0, sizeof(H->sb));
 	memset(H->pvr, 0, sizeof(H->pvr));
-	memset(H->vram, 0, sizeof(H->vram));
+	memset(H->vram, 0, (size_t) H->vramMask + 1);
 	HOLLY_SB(H, SB_C2DSTAT) = 0x10000000;
 	HOLLY_SB(H, SB_SDSTAW) = HOLLY_SB(H, SB_SDBAAW) = 0x08000000;
 	HOLLY_SB(H, SB_TFREM) = 8;
@@ -417,6 +421,8 @@ static void hollyReset(struct Holly* H) {
 	HOLLY_PVR(H, PVR_PT_ALPHA_REF) = 0xFF;
 	HOLLY_PVR(H, PVR_ISP_FEED_CFG) = 0x100 << 14 | 0x200 << 4;
 	HOLLY_PVR(H, PVR_SPG_VBLANK_INT) = 21u << 16 | 260;
+	H->nrmB = 0;
+	memset(H->imlB, 0, sizeof(H->imlB));
 	H->lineStart = HOLLY_NOW(H) * 27;
 	H->line = 0;
 	H->field = 0;
@@ -715,7 +721,8 @@ static bool hollyPvrWrite(struct Holly* H, uint32_t r, uint32_t v) {
 		}
 		return true;
 	case PVR_TA_LIST_INIT:
-		H->pvr[r >> 2] = v & 0x80000000;
+		// a strobe: it reads 0 again at once (the NAOMI 2's BIOS checks it has)
+		H->pvr[r >> 2] = 0;
 		if (v & 0x80000000) {
 			hollyTaInit(H, false);
 		}

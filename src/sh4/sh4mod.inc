@@ -9,6 +9,7 @@
 // (14), the serial interfaces (15, 16), the user break controller (20) and the debug interface (21).
 // Part of sh4.inc; the machine sees them through:
 //   SH4_PORT_A(S)            the levels the board puts on port A's 16 pins (default: none, all high)
+//   SH4_PORT_A_WRITTEN(S)    port A's data or control written (default: nothing)
 //   SH4_SERIAL_OUT(S, byte)  a byte the SCIF sends (default: dropped)
 //   sh4SetIrl(S, level)      the interrupt level on the IRL pins, 0 (none) to 15
 //   sh4StopBy(S, clock)      the latest clock the CPU may run to before sh4Step() comes back to it
@@ -19,6 +20,9 @@
 
 #ifndef SH4_PORT_A
 #define SH4_PORT_A(S) 0xFFFFu
+#endif
+#ifndef SH4_PORT_A_WRITTEN
+#define SH4_PORT_A_WRITTEN(S) ((void) 0)
 #endif
 #ifndef SH4_SERIAL_OUT
 #define SH4_SERIAL_OUT(S, byte) ((void) 0)
@@ -418,8 +422,8 @@ static bool sh4ModuleWrite(struct SH4* S, uint32_t a, unsigned size, uint32_t v)
 			sh4ScheduleModules(S);
 		}
 		return true;
-	case 0xFF80002C: S->pctra = v; return true;
-	case 0xFF800030: S->pdtra = (uint16_t) v; return true;
+	case 0xFF80002C: S->pctra = v; SH4_PORT_A_WRITTEN(S); return true;
+	case 0xFF800030: S->pdtra = (uint16_t) v; SH4_PORT_A_WRITTEN(S); return true;
 	case 0xFF800040: S->pctrb = v; return true;
 	case 0xFF800044: S->pdtrb = (uint16_t) v; return true;
 	case 0xFF800048: S->gpioic = (uint16_t) v; return true;

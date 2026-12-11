@@ -19,7 +19,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-enum { HOLLY_VRAM_SIZE = 8 << 20 };
+// The video RAM: 8 MB, a NAOMI's 16 (vramMask)
+enum { HOLLY_VRAM_SIZE = 8 << 20, HOLLY_VRAM_MAX = 16 << 20 };
 
 // The tile accelerator's tiles: at most 40 across and 15 down (TA_GLOB_TILE_CLIP), 32 pixels square.
 enum { HOLLY_TILES = 40 * 15, HOLLY_TA_FULL = 0xFF };
@@ -123,8 +124,19 @@ struct Holly {
 	uint8_t taRoom[HOLLY_TILES];
 	uint32_t taPolygons;
 
-	// The video RAM, 8 MB, kept as the 64-bit path (H'04000000) sees it.
-	uint8_t vram[HOLLY_VRAM_SIZE];
+	// The NAOMI 2's second CLX2 (naomi2 set): its own SB_ISTNRM and normal interrupts' masks (levels 6,
+	// 4, 2), and its own video RAM (vramB, as vram is kept; H'06000000 and H'07000000; the DC's, saved
+	// with it, so the pointer is put back after a state's taken). The rest of it is the first's: it
+	// draws the same lists, the tiles its own region array names (the ones the first's doesn't).
+	uint8_t naomi2;
+	uint8_t spareB[3];
+	uint32_t nrmB, imlB[3];
+	uint8_t* vramB;
+
+	// The video RAM, kept as the 64-bit path (H'04000000) sees it: vramMask + 1 bytes of it (8 MB, a
+	// NAOMI's 16), which is what's saved. It stays last.
+	uint32_t vramMask;
+	uint8_t vram[HOLLY_VRAM_MAX];
 };
 
 // The renderer's scratch (core.inc), which isn't the machine's state: what a render works with. The
@@ -152,7 +164,7 @@ struct HollyCore {
 	// was last written. What was made from video RAM during render n is still good while none of its
 	// pages has a count of n or more.
 	uint32_t renders;
-	uint32_t written[HOLLY_VRAM_SIZE >> 12];
+	uint32_t written[HOLLY_VRAM_MAX >> 12];
 };
 
 // A render as a renderer on the GPU takes it (core.inc's hollyScene): the polygons of every tile's

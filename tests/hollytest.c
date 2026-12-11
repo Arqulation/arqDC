@@ -486,6 +486,7 @@ int main(void) {
 	if (!H) {
 		return 1;
 	}
+	H->vramMask = HOLLY_VRAM_SIZE - 1;  // a Dreamcast's
 	testRegisters(H);
 	testInterrupts(H);
 	testSpg(H);

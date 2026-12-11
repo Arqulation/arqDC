@@ -380,6 +380,7 @@ int main(void) {
 	if (!A) {
 		return 1;
 	}
+	aicaSetRamSize(A, 2 << 20);  // a Dreamcast's
 	testClock(A);
 	testTimers(A);
 	testInterrupts(A);

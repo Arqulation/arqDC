@@ -43,6 +43,7 @@
 #include <time.h>
 
 #include "dc.h"
+#include "board/romset.h"
 #include "disc/gdimage.h"
 #ifdef ARQ_DC_GPU
 #include "gfx-egl.h"
@@ -94,9 +95,9 @@ static uint8_t* readFile(const char* folder, const char* name, size_t* size) {
 }
 
 // The presses asked for: a button held for 6 fields from a field
-enum { PRESSES_MAX = 64, PRESS_FIELDS = 6 };
+enum { PRESSES_MAX = 64, PRESS_FIELDS = 6, PRESS_COIN = 1 << 16 };
 static struct {
-	uint16_t button;
+	uint32_t button;
 	long field;
 } presses[PRESSES_MAX];
 static unsigned pressCount;
@@ -130,9 +131,10 @@ static void showTally(const struct DCUnmapped* table, uint32_t count, const char
 static bool addPress(const char* arg) {
 	static const struct {
 		const char* name;
-		uint16_t button;
+		uint32_t button;
 	} names[] = { { "a", MAPLE_A }, { "b", MAPLE_B }, { "x", MAPLE_X }, { "y", MAPLE_Y }, { "start", MAPLE_START },
-	              { "up", MAPLE_UP }, { "down", MAPLE_DOWN }, { "left", MAPLE_LEFT }, { "right", MAPLE_RIGHT } };
+	              { "up", MAPLE_UP }, { "down", MAPLE_DOWN }, { "left", MAPLE_LEFT }, { "right", MAPLE_RIGHT },
+	              { "coin", PRESS_COIN } };
 	const char* at = strchr(arg, '@');
 	if (!at || pressCount == PRESSES_MAX) {
 		return false;
@@ -147,8 +149,8 @@ static bool addPress(const char* arg) {
 	return false;
 }
 
-static uint16_t buttonsAt(long field) {
-	uint16_t buttons = 0;
+static uint32_t buttonsAt(long field) {
+	uint32_t buttons = 0;
 	for (unsigned i = 0; i < pressCount; ++i) {
 		if (field >= presses[i].field && field < presses[i].field + PRESS_FIELDS) {
 			buttons |= presses[i].button;
@@ -310,7 +312,7 @@ static void showAicaWrite(void* user, uint32_t r, unsigned size, uint32_t v, boo
 
 // Writes the machine's state to path, saying so with the frame.
 static void saveState(const struct DC* dc, const char* path, long frame) {
-	size_t size = dcStateSize();
+	size_t size = dcStateSize(dc);
 	uint8_t* state = malloc(size);
 	FILE* out = state ? fopen(path, "wb") : NULL;
 	if (out) {
@@ -337,6 +339,7 @@ int main(int argc, char** argv) {
 	const char* wavPath = NULL;
 	long frames = 60, trace = 0;
 	bool traceRegs = false;
+	long traceUntil = -1;  // --trace-until: the trace stops at this PC, only its last lines printed
 	bool lcd = false;
 	bool jit = false;
 	bool leanFloat = false;
@@ -354,6 +357,9 @@ int main(int argc, char** argv) {
 	// --device, --socket and --vmu, done once the machine is made
 	const char* later[64][2];
 	unsigned laterCount = 0;
+	// --set zip: an arcade board's game, found in the zip by its files' CRCs (its BIOS in --bios's folder)
+	const char* setPath = NULL;
+	struct BoardImage set = { 0 };
 	for (int i = 1; i < argc; ++i) {
 		if (!strcmp(argv[i], "--bios") && i + 1 < argc) {
 			bios = argv[++i];
@@ -361,6 +367,8 @@ int main(int argc, char** argv) {
 			frames = strtol(argv[++i], NULL, 0);
 		} else if (!strcmp(argv[i], "--disc") && i + 1 < argc) {
 			discPath = argv[++i];
+		} else if (!strcmp(argv[i], "--set") && i + 1 < argc) {
+			setPath = argv[++i];
 		} else if (!strcmp(argv[i], "--press") && i + 1 < argc) {
 			if (!addPress(argv[++i])) {
 				bios = NULL;
@@ -412,6 +420,8 @@ int main(int argc, char** argv) {
 		} else if ((!strcmp(argv[i], "--trace") || !strcmp(argv[i], "--trace-regs")) && i + 1 < argc) {
 			traceRegs = !strcmp(argv[i], "--trace-regs");
 			trace = strtol(argv[++i], NULL, 0);
+		} else if (!strcmp(argv[i], "--trace-until") && i + 1 < argc) {
+			traceUntil = strtol(argv[++i], NULL, 16);
 		} else {
 			bios = NULL;
 			break;
@@ -430,19 +440,56 @@ int main(int argc, char** argv) {
 		return 1;
 	}
 	size_t size;
-	uint8_t* data = readFile(bios, "dc_boot.bin", &size);
-	if (!data || !dcLoadBios(dc, data, size)) {
+	if (setPath) {
+		char error[512];
+		if (!boardOpen(setPath, bios, &set, error, sizeof(error))) {
+			fprintf(stderr, "dcrun: %s\n", error);
+			return 1;
+		}
+		static const char* const systems[] = { "Dreamcast", "Atomiswave", "NAOMI", "NAOMI 2" };
+		printf("set: %s, board %d, key %08X, %zu MB of ROM, %u files, BIOS %d (the header's regions %02X)\n", systems[set.system],
+			set.board, (unsigned) set.key, set.romSize >> 20, set.files, set.biosNumber, set.headerRegions);
+		dcSetSystem(dc, set.system);
+		dcLoadBios(dc, set.bios, set.biosSize);
+		dcInsertCart(dc, set.rom, (uint32_t) set.romSize, set.board, set.key, set.id, set.mie);
+		if (set.eeprom && set.eepromSize == 128) {
+			// MAME's file is big-endian words
+			uint8_t e[128];
+			for (unsigned i = 0; i < 128; i += 2) {
+				e[i] = set.eeprom[i + 1];
+				e[i + 1] = set.eeprom[i];
+			}
+			dcLoadEeprom(dc, 0, e, sizeof(e));
+		}
+		if (set.bdEeprom) {
+			dcLoadEeprom(dc, 2, set.bdEeprom, set.bdEepromSize);
+		}
+		if (set.system != DC_SYSTEM_ATOMISWAVE && !set.mie) {
+			fprintf(stderr, "dcrun: no MIE boot ROM (its CRC is 9B197E35) in the BIOS's zip: no controls\n");
+		}
+	}
+	uint8_t* data = setPath ? NULL : readFile(bios, "dc_boot.bin", &size);
+	if (setPath) {
+		// (an arcade board's battery-backed RAM starts cleared)
+	} else if (!data || !dcLoadBios(dc, data, size)) {
 		fprintf(stderr, "dcrun: %s/dc_boot.bin isn't there or isn't 2 MB\n", bios);
 		return 1;
 	}
 	free(data);
 	data = flashPath ? readFile(NULL, flashPath, &size) : NULL;
+	if (setPath && !data) {
+		data = malloc(DC_FLASH_SIZE);
+		size = DC_FLASH_SIZE;
+		if (data) {
+			memset(data, 0, DC_FLASH_SIZE);
+		}
+	}
 	if (data && !dcLoadFlash(dc, data, size)) {
 		fprintf(stderr, "dcrun: %s isn't 128 KB; left out\n", flashPath);
 		free(data);
 		data = NULL;
 	}
-	if (!data) {
+	if (!data && !setPath) {
 		data = readFile(bios, "dc_flash.bin", &size);
 		if (data && !dcLoadFlash(dc, data, size)) {
 			fprintf(stderr, "dcrun: %s/dc_flash.bin isn't 128 KB; left out\n", bios);
@@ -482,7 +529,9 @@ int main(int argc, char** argv) {
 	}
 	region = region == DC_REGION_UNKNOWN ? dcAutoRegion(dc) : region;
 	int tv = !strcmp(tvName, "ntsc") ? DC_TV_NTSC : !strcmp(tvName, "pal") ? DC_TV_PAL : region == DC_REGION_EUROPE ? DC_TV_PAL : DC_TV_NTSC;
-	dcSetRegion(dc, region, tv);
+	if (!setPath) {
+		dcSetRegion(dc, region, tv);
+	}
 	printf("region: %s, %s (the disc is made for%s%s%s)\n", regionNames[region], tv == DC_TV_PAL ? "PAL" : "NTSC",
 		dcDiscRegions(dc) & 1 ? " Japan" : "", dcDiscRegions(dc) & 2 ? " the USA" : "", dcDiscRegions(dc) & 4 ? " Europe" : "");
 	dcReset(dc);
@@ -532,7 +581,7 @@ int main(int argc, char** argv) {
 	// a state loaded goes on from its frame, the presses and hashes counting from there as from power-on
 	long first = 0;
 	if (stateLoad) {
-		size_t size = dcStateSize(), got = 0;
+		size_t size = dcStateSize(dc), got = 0;
 		uint8_t* state = malloc(size);
 		FILE* f = state ? fopen(stateLoad, "rb") : NULL;
 		if (f) {
@@ -552,19 +601,37 @@ int main(int argc, char** argv) {
 			saveState(dc, stateSave, first);
 		}
 	}
+	// (with --trace-until, the lines kept in a ring and only the last 2^20 printed, at that PC)
+	enum { RING = 1 << 20, LINE = 176 };
+	char* ring = traceUntil >= 0 && trace ? malloc((size_t) RING * LINE) : NULL;
+	long ringAt = 0;
 	for (long i = 0; i < trace; ++i) {
 		uint32_t pc = dc->cpu.regs.pc;
 		uint16_t op = dcPeek(dc, pc);
-		printf("%08X  %04X  %-8s", (unsigned) pc, op, dcOpName(op));
+		char line[LINE];
+		int n = snprintf(line, sizeof(line), "%08X  %04X  %-8s", (unsigned) pc, op, dcOpName(op));
 		// with --trace-regs, the registers before it runs, and T
 		for (int r = 0; traceRegs && r < 16; ++r) {
-			printf(" %08X", (unsigned) dc->cpu.regs.r[r]);
+			n += snprintf(line + n, sizeof(line) - n, " %08X", (unsigned) dc->cpu.regs.r[r]);
 		}
 		if (traceRegs) {
-			printf(" T%u", (unsigned) (dc->cpu.regs.sr & 1));
+			snprintf(line + n, sizeof(line) - n, " T%u", (unsigned) (dc->cpu.regs.sr & 1));
 		}
-		printf("\n");
+		if (ring) {
+			memcpy(ring + (size_t) (ringAt++ % RING) * LINE, line, LINE);
+			if (pc == (uint32_t) traceUntil) {
+				break;
+			}
+		} else {
+			printf("%s\n", line);
+		}
 		dcStep(dc);
+	}
+	if (ring) {
+		for (long k = ringAt > RING ? ringAt - RING : 0; k < ringAt; ++k) {
+			printf("%s\n", ring + (size_t) (k % RING) * LINE);
+		}
+		free(ring);
 	}
 	FILE* wav = wavPath ? fopen(wavPath, "wb") : NULL;
 	if (wavPath && !wav) {
@@ -578,7 +645,7 @@ int main(int argc, char** argv) {
 	uint64_t soundSamples = 0, soundSquares = 0;
 	unsigned peak = 0;
 	long firstSound = -1;
-	uint8_t* ahead = runAhead ? malloc(dcStateSize()) : NULL;
+	uint8_t* ahead = runAhead ? malloc(dcStateSize(dc)) : NULL;
 	double aheadSave = 0, aheadLoad = 0, aheadRun = 0;
 	if (runAhead && !ahead) {
 		fprintf(stderr, "dcrun: no memory for the run-ahead's state\n");
@@ -589,7 +656,8 @@ int main(int argc, char** argv) {
 			dc->ioWatch = true;
 		}
 		if (pressCount) {
-			dcSetButtons(dc, 0, buttonsAt(f));
+			dcSetButtons(dc, 0, (uint16_t) buttonsAt(f));
+			dc->coins = buttonsAt(f) & PRESS_COIN ? 1 : 0;
 		}
 		if (ahead) {
 			double t0 = seconds();
@@ -598,7 +666,7 @@ int main(int argc, char** argv) {
 			dcRunFrame(dc);
 			dcTakeAudio(dc, sound, AICA_OUT_MAX);
 			double t2 = seconds();
-			if (!dcStateLoad(dc, ahead, dcStateSize())) {
+			if (!dcStateLoad(dc, ahead, dcStateSize(dc))) {
 				fprintf(stderr, "dcrun: the run-ahead's state didn't load\n");
 				return 1;
 			}
@@ -627,8 +695,8 @@ int main(int argc, char** argv) {
 		}
 		if (hashes > 0 && (f + 1) % hashes == 0) {
 			printf("frame %ld: %llu clocks, PC %08X, RAM %016llX, video RAM %016llX\n", f + 1, (unsigned long long) dc->cpu.cycles,
-				(unsigned) dc->cpu.regs.pc, (unsigned long long) hash(dc->ram, DC_RAM_SIZE),
-				(unsigned long long) hash(dc->holly.vram, HOLLY_VRAM_SIZE));
+				(unsigned) dc->cpu.regs.pc, (unsigned long long) hash(dc->ram, (size_t) dc->ramMask + 1),
+				(unsigned long long) hash(dc->holly.vram, (size_t) dc->holly.vramMask + 1));
 		}
 		if (stateSave && f + 1 == stateSaveAt) {
 			saveState(dc, stateSave, f + 1);
@@ -704,6 +772,22 @@ int main(int argc, char** argv) {
 	}
 	printf("  last exception EXPEVT %03X, interrupt INTEVT %03X\n", (unsigned) dc->cpu.expevt, (unsigned) dc->cpu.intevt);
 	const struct AICA* A = &dc->aica;
+	if (getenv("ARQDC_DUMP_SOUND")) {
+		// the sound RAM, for a look at the ARM's program
+		FILE* f = fopen(getenv("ARQDC_DUMP_SOUND"), "wb");
+		if (f) {
+			fwrite(A->ram, 1, (size_t) A->ramMask + 1, f);
+			fclose(f);
+		}
+	}
+	if (getenv("ARQDC_DUMP_EEPROM") && dc->system != DC_SYSTEM_DREAMCAST) {
+		// the NAOMI's main EEPROM, as its words' bytes stand (little-endian)
+		FILE* f = fopen(getenv("ARQDC_DUMP_EEPROM"), "wb");
+		if (f) {
+			fwrite(dcEeprom(dc, getenv("ARQDC_DUMP_MIE") ? 1 : 0, NULL), 1, 128, f);
+			fclose(f);
+		}
+	}
 	if (A->regs[0x2C00] & 1) {
 		printf("the AICA's ARM: held in reset\n");
 	} else {
@@ -850,5 +934,6 @@ int main(int argc, char** argv) {
 	}
 	dcDestroy(dc);
 	gdImageClose(disc);
+	boardClose(&set);
 	return 0;
 }

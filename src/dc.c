@@ -6,10 +6,12 @@
 #define _DEFAULT_SOURCE          // syscall
 
 #include "dc.h"
+#include "board/romset.h"
 #include "jit/jit.h"
 
 #include <math.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -81,7 +83,7 @@ static uint64_t dcG2Dma(struct DC* dc, unsigned channel);
 // The video RAM's byte at at (a 64-bit path offset) written: the textures a renderer on the GPU made from
 // its page go, and so does a tile accelerator's run whose lists it is in
 static inline void dcVramWritten(struct DC* dc, uint32_t at) {
-	at &= HOLLY_VRAM_SIZE - 1;
+	at &= dc->holly.vramMask;
 	dc->core.written[at >> 12] = dc->core.renders;
 	hollyTaRunsWritten(&dc->taRuns, at);
 }
@@ -90,7 +92,9 @@ static inline void dcVramWritten(struct DC* dc, uint32_t at) {
 #define AICA_SCHEDULE(A) dcSchedule(DC_OF_AICA(A))
 #define AICA_MAIN_INT(A, on) hollyExternal(&DC_OF_AICA(A)->holly, HOLLY_INT_AICA, on)
 #define AICA_CDDA(A, clock, lr) dcCdda(DC_OF_AICA(A), clock, lr)
+#define AICA_MIDI_OUT(A, byte) dcMidiOut(DC_OF_AICA(A), byte)
 static void dcCdda(struct DC* dc, uint64_t clock, int16_t lr[2]);
+static void dcMidiOut(struct DC* dc, uint8_t byte);
 #include "aica/aica.inc"
 #define GDROM_NOW(G) (DC_OF_GDROM(G)->cpu.cycles)
 #define GDROM_HZ DC_CPU_HZ
@@ -104,6 +108,9 @@ static inline bool dcDiscRead(struct DC* dc, uint32_t fad, uint8_t* sector) {
 }
 #include "gdrom/gdrom.inc"
 #include "flash/flash.inc"
+#include "board/board.inc"
+static inline uint32_t dcRead(struct DC* dc, uint32_t a, unsigned size);
+#include "board/elan.inc"
 
 // Where a physical address (29 bits) lands in the machine's memory, or NULL for a register or what
 // isn't there. Area 0 (its upper half a copy of the lower) holds the boot ROM, the flash, the registers
@@ -117,28 +124,75 @@ static inline uint8_t* dcMemory(struct DC* dc, uint32_t a, bool write) {
 			return write ? NULL : dc->bios + a;
 		}
 		if (a < 0x00220000) {
+			if (dc->system != DC_SYSTEM_DREAMCAST) {
+				// an arcade board's battery-backed RAM (NAOMI's 32 KB, repeated)
+				return dc->flash + ((a - 0x00200000) & (dc->system == DC_SYSTEM_ATOMISWAVE ? DC_FLASH_SIZE - 1 : 0x7FFF));
+			}
 			// read as it is until a command asks for something else; written through its commands
 			return write || !flashReadsArray(&dc->flashChip, dc->flash, dc->cpu.cycles) ? NULL : dc->flash + (a - 0x00200000);
 		}
 		return NULL;
 	case 1: {
-		uint32_t offset = a & (HOLLY_VRAM_SIZE - 1);
-		return dc->holly.vram + ((a >> 24) & 1 ? hollyVram32(offset) : offset);
+		uint32_t offset = a & dc->holly.vramMask;
+		// (H'06000000 on: the NAOMI 2's second CLX2's own, elsewhere the same)
+		uint8_t* vram = (a & 0x02000000) && dc->holly.vramB ? dc->holly.vramB : dc->holly.vram;
+		return vram + ((a >> 24) & 1 ? hollyVram32(offset) : offset);
 	}
-	case 3: return dc->ram + (a & (DC_RAM_SIZE - 1));
+	case 2:
+		// the NAOMI 2's Elan's RAM
+		return dc->elanRam && (a & 0x02000000) ? dc->elanRam + (a & (DC_ELAN_RAM_SIZE - 1)) : NULL;
+	case 3: return dc->ram + (a & dc->ramMask);
 	}
 	return NULL;
 }
 
 // The registers: a word's value, of which an access of 1 or 2 bytes takes its part. False when nothing
 // answers.
+// The NAOMI 2's second CLX2's system block and registers (H'025F6800, H'025F8000): its interrupt
+// status and masks its own, the rest read as the first's; what's written to it alone, but for those, it
+// doesn't need (it draws the same lists as the first).
+static bool dcClxBRead(struct DC* dc, uint32_t w, uint32_t* v) {
+	struct Holly* H = &dc->holly;
+	if (w == 0x005F6800 + SB_ISTNRM) {
+		*v = (H->nrmB & 0x3FFFFFFF) | (HOLLY_SB(H, SB_ISTEXT) ? 1u << 30 : 0) | (HOLLY_SB(H, SB_ISTERR) ? 1u << 31 : 0);
+		return true;
+	}
+	for (unsigned i = 0; i < 3; ++i) {
+		if (w == 0x005F6800 + SB_IML6NRM - 0x10 * i) {
+			*v = H->imlB[i];
+			return true;
+		}
+	}
+	return false;
+}
+
+static void dcClxBWrite(struct DC* dc, uint32_t w, uint32_t v) {
+	struct Holly* H = &dc->holly;
+	if (w == 0x005F6800 + SB_ISTNRM) {
+		H->nrmB &= ~(v & 0x003FFFFF);
+	}
+	for (unsigned i = 0; i < 3; ++i) {
+		if (w == 0x005F6800 + SB_IML6NRM - 0x10 * i) {
+			H->imlB[i] = v & 0x003FFFFF;
+		}
+	}
+	hollyUpdateIrl(H);
+}
+
 static bool dcIoRead(struct DC* dc, uint32_t a, uint32_t* v) {
 	switch (a >> 26) {
 	case 0: {
 		uint32_t w = a & 0x01FFFFFC;
-		if (w >= 0x005F7000 && w < 0x005F7100) {
-			*v = gdromRead(&dc->gdrom, w - 0x005F7000);
+		if ((a & 0x02000000) && dc->system == DC_SYSTEM_NAOMI2 && w >= 0x005F6800 && w < 0x005FA000 && dcClxBRead(dc, w, v)) {
 			return true;
+		}
+		if (w >= 0x005F7000 && w < 0x005F7100) {
+			// the G1 bus: the GD-ROM drive, or an arcade board's cartridge
+			*v = dc->system == DC_SYSTEM_DREAMCAST ? gdromRead(&dc->gdrom, w - 0x005F7000) : boardRead(dc, w - 0x005F7000);
+			return true;
+		}
+		if (w >= 0x00600000 && w < 0x00600800 && dc->system == DC_SYSTEM_ATOMISWAVE) {
+			return awIoRead(dc, w - 0x00600000, v);
 		}
 		if (w >= 0x005F6800 && w < 0x005F8000) {
 			return hollySbRead(&dc->holly, w - 0x005F6800, v);
@@ -160,6 +214,22 @@ static bool dcIoRead(struct DC* dc, uint32_t a, uint32_t* v) {
 		}
 		return false;
 	}
+	case 2:
+		// the NAOMI 2's area 2: both CLX2s' registers written together, the Elan's registers
+		if (dc->system == DC_SYSTEM_NAOMI2) {
+			uint32_t w = a & 0x03FFFFFC;
+			if (w >= 0x005F6800 && w < 0x005F8000) {
+				return hollySbRead(&dc->holly, w - 0x005F6800, v);
+			}
+			if (w >= 0x005F8000 && w < 0x005FA000) {
+				return hollyPvrRead(&dc->holly, w - 0x005F8000, v);
+			}
+			if (w >= 0x00800000 && w < 0x00800100) {
+				*v = elanRead(dc, w);
+				return true;
+			}
+		}
+		return false;
 	}
 	return false;
 }
@@ -168,6 +238,10 @@ static bool dcIoWrite(struct DC* dc, uint32_t a, unsigned size, uint32_t v) {
 	switch (a >> 26) {
 	case 0: {
 		uint32_t w = a & 0x01FFFFFC;
+		if ((a & 0x02000000) && dc->system == DC_SYSTEM_NAOMI2 && w >= 0x005F6800 && w < 0x005FA000) {
+			dcClxBWrite(dc, w, v);
+			return true;
+		}
 		if (w >= 0x00200000 && w < 0x00220000) {
 			// the flash takes a byte: a wider write gives it its lowest
 			flashWrite(&dc->flashChip, dc->flash, (a & 0x01FFFFFF) - 0x00200000, (uint8_t) v, dc->cpu.cycles);
@@ -182,7 +256,15 @@ static bool dcIoWrite(struct DC* dc, uint32_t a, unsigned size, uint32_t v) {
 			return true;
 		}
 		if (w >= 0x005F7000 && w < 0x005F7100) {
-			gdromWrite(&dc->gdrom, w - 0x005F7000, v);
+			if (dc->system == DC_SYSTEM_DREAMCAST) {
+				gdromWrite(&dc->gdrom, w - 0x005F7000, v);
+			} else {
+				boardWrite(dc, w - 0x005F7000, v);
+			}
+			return true;
+		}
+		if (w >= 0x00600000 && w < 0x00600800 && dc->system == DC_SYSTEM_ATOMISWAVE) {
+			awIoWrite(dc, w - 0x00600000, v);
 			return true;
 		}
 		// the other registers take a word; a smaller write lands in its place in it
@@ -203,6 +285,28 @@ static bool dcIoWrite(struct DC* dc, uint32_t a, unsigned size, uint32_t v) {
 		}
 		return false;
 	}
+	case 2:
+		// the NAOMI 2's area 2: both CLX2s' registers written together, the Elan's registers and its
+		// command buffer
+		if (dc->system == DC_SYSTEM_NAOMI2) {
+			uint32_t w = a & 0x03FFFFFC;
+			if (w >= 0x005F6800 && w < 0x005F8000) {
+				dcClxBWrite(dc, w & 0x01FFFFFC, v);
+				return hollySbWrite(&dc->holly, w - 0x005F6800, v);
+			}
+			if (w >= 0x005F8000 && w < 0x005FA000) {
+				return hollyPvrWrite(&dc->holly, w - 0x005F8000, v);
+			}
+			if (w >= 0x00800000 && w < 0x00800100) {
+				elanWrite(dc, w, v);
+				return true;
+			}
+			if (w >= 0x01000000 && w < 0x02000000) {
+				elanCommandWrite(dc, w, v);
+				return true;
+			}
+		}
+		return false;
 	case 4:
 		// the tile accelerator's area: its FIFO, the YUV converter, the paths to texture memory
 		hollyTaWrite(&dc->holly, a, size, v);
@@ -245,10 +349,13 @@ static inline void dcWrite(struct DC* dc, uint32_t a, unsigned size, uint32_t v)
 		memcpy(p, &v, size);
 		// a write into RAM that compiled code was made from, or into the video RAM that a renderer on the
 		// GPU may have made a texture from
-		if ((a >> 26) == 3 && dc->ramCode[(a & (DC_RAM_SIZE - 1)) >> 2]) {
+		if ((a >> 26) == 3 && dc->ramCode[(a & dc->ramMask) >> 2]) {
 			jitCodeWritten(dc, a, (int) size);
 		} else if ((a >> 26) == 1) {
 			dcVramWritten(dc, (uint32_t) (p - dc->holly.vram));
+		} else if ((a >> 26) == 0) {
+			// an arcade board's battery-backed RAM: for the frontend to save
+			dc->flashChip.changed = true;
 		}
 	} else if (!dcIoWrite(dc, a, size, v)) {
 		dcUnmapped(dc, a, size, true);
@@ -306,7 +413,20 @@ static inline uint16_t dcPortA(struct DC* dc) {
 	if (out1) {
 		pair &= (S->pdtra >> 1) & 1;
 	}
-	return (uint16_t) (0xFCFC | dc->cable << 8 | pair * 3);
+	uint16_t pins = (uint16_t) (0xFCFC | dc->cable << 8 | pair * 3);
+	if (dc->system == DC_SYSTEM_NAOMI || dc->system == DC_SYSTEM_NAOMI2) {
+		// the main board's EEPROM's data on pin 4
+		pins = (uint16_t) ((pins & ~0x10u) | (dc->board.mainEeprom.out ? 0x10 : 0));
+	}
+	return pins;
+}
+
+// The NAOMI's main board's EEPROM on port A: chip select pin 5, clock 2, data in 3
+static inline void dcPortAWritten(struct DC* dc) {
+	if (dc->system == DC_SYSTEM_NAOMI || dc->system == DC_SYSTEM_NAOMI2) {
+		uint16_t v = dc->cpu.pdtra;
+		eeprom93Lines(&dc->board.mainEeprom, v & 0x20, v & 0x04, v & 0x08);
+	}
 }
 
 static inline void dcSerialOut(struct DC* dc, uint8_t byte) {
@@ -358,7 +478,8 @@ static void dcGdDma(struct DC* dc) {
 		uint8_t data[2352];
 		uint32_t room = 0x100000 - (a & 0xFFFFF);
 		want = want < room ? want : room;
-		uint32_t n = gdromDmaTake(&dc->gdrom, data, want < sizeof(data) ? want : (uint32_t) sizeof(data));
+		uint32_t take = want < sizeof(data) ? want : (uint32_t) sizeof(data);
+		uint32_t n = dc->system == DC_SYSTEM_DREAMCAST ? gdromDmaTake(&dc->gdrom, data, take) : boardDmaTake(dc, data, take);
 		if (!n) {
 			return;
 		}
@@ -406,6 +527,23 @@ static void dcSqBurst(struct DC* dc, uint32_t a, const uint32_t* data) {
 // The Maple DMA reads its list and writes the replies in RAM, by physical address. A device that
 // doesn't answer costs the time SB_MSYS's bits 16-31 give, taken as 20 ns each (docs/OPEN.md 18).
 #define DC_OF_MAPLE(M) ((struct DC*) ((char*) (M) - offsetof(struct DC, maple)))
+
+// The NAOMI's MIE on port A: its reply (none without its boot ROM)
+static bool dcMapleExternal(struct DC* dc, unsigned port, const uint32_t* frame, unsigned words, uint32_t* reply, unsigned* out) {
+	if (port || (dc->system != DC_SYSTEM_NAOMI && dc->system != DC_SYSTEM_NAOMI2)) {
+		return false;
+	}
+	*out = dc->cart.mieRom ? mieFrame(&dc->board.mie, dc->cart.mieRom, &dc->arcadeIn, frame, words, reply, 256) : 0;
+	return true;
+}
+
+static void dcMapleExternalReset(struct DC* dc, unsigned port) {
+	if (!port && (dc->system == DC_SYSTEM_NAOMI || dc->system == DC_SYSTEM_NAOMI2)) {
+		mieMapleReset(&dc->board.mie);
+	}
+}
+#define MAPLE_EXTERNAL(M, port, frame, words, reply, out) dcMapleExternal(DC_OF_MAPLE(M), port, frame, words, reply, out)
+#define MAPLE_EXTERNAL_RESET(M, port) dcMapleExternalReset(DC_OF_MAPLE(M), port)
 #define MAPLE_READ(M, a) dcRead(DC_OF_MAPLE(M), (a) & 0x1FFFFFFC, 4)
 #define MAPLE_WRITE(M, a, v) dcWrite(DC_OF_MAPLE(M), (a) & 0x1FFFFFFC, 4, v)
 #include "maple/maple.inc"
@@ -440,6 +578,7 @@ static uint64_t dcMapleDma(struct DC* dc) {
 #define SH4_IO_READ(S, a, size) (dcUnmapped(DC_OF(S), a, size, false), 0u)
 #define SH4_IO_WRITE(S, a, size, v) dcUnmapped(DC_OF(S), a, size, true)
 #define SH4_PORT_A(S) dcPortA(DC_OF(S))
+#define SH4_PORT_A_WRITTEN(S) dcPortAWritten(DC_OF(S))
 #define SH4_SERIAL_OUT(S, byte) dcSerialOut(DC_OF(S), byte)
 #define SH4_SQ_BURST(S, a, data) dcSqBurst(DC_OF(S), a, data)
 #define SH4_ON_OTHER(S) (DC_OF(S)->idleProbing ? jitIdleOther(DC_OF(S)) : (void) 0)
@@ -495,6 +634,10 @@ struct DC* dcCreate(void) {
 			}
 		}
 		dcSetDevice(dc, 0, MAPLE_CONTROLLER);
+		dc->cart.type = -1;
+		dc->ramMask = DC_RAM_SIZE - 1;
+		dc->holly.vramMask = HOLLY_VRAM_SIZE - 1;
+		aicaSetRamSize(&dc->aica, 2 << 20);
 		dc->taRuns.current = -1;
 		dc->taRuns.walk = getenv("ARQDC_SCENEWALK") != NULL;
 		dc->taRuns.check = getenv("ARQDC_SCENECHECK") != NULL;
@@ -503,9 +646,88 @@ struct DC* dcCreate(void) {
 	return dc;
 }
 
+void dcSetSystem(struct DC* dc, int system) {
+	bool jit = dc->jit != NULL;
+	if (jit) {
+		// (its fast memory map and code tables follow the RAM's size)
+		dcSetRecompiler(dc, false);
+	}
+	dc->system = (uint8_t) system;
+	bool naomi = system == DC_SYSTEM_NAOMI || system == DC_SYSTEM_NAOMI2;
+	dc->ramMask = (naomi ? DC_RAM_MAX : DC_RAM_SIZE) - 1;
+	dc->holly.vramMask = (naomi ? HOLLY_VRAM_MAX : HOLLY_VRAM_SIZE) - 1;
+	dc->holly.naomi2 = system == DC_SYSTEM_NAOMI2;
+	if (system == DC_SYSTEM_NAOMI2 && !dc->elanRam) {
+		dc->elanRam = calloc(1, DC_ELAN_RAM_SIZE);
+		dc->holly.vramB = calloc(1, HOLLY_VRAM_MAX);
+	} else if (system != DC_SYSTEM_NAOMI2) {
+		free(dc->elanRam);
+		dc->elanRam = NULL;
+		free(dc->holly.vramB);
+		dc->holly.vramB = NULL;
+	}
+	aicaSetRamSize(&dc->aica, system == DC_SYSTEM_DREAMCAST ? 2 << 20 : AICA_RAM_MAX);
+	dc->aica.midi = system == DC_SYSTEM_NAOMI || system == DC_SYSTEM_NAOMI2;
+	if (system == DC_SYSTEM_DREAMCAST) {
+		dc->cart = (struct BoardCart) { .type = -1 };
+	}
+	dcReset(dc);
+	if (jit) {
+		dcSetRecompiler(dc, true);
+	}
+}
+
+void dcInsertCart(struct DC* dc, const uint8_t* rom, uint32_t size, int board, uint32_t key, uint32_t id, const uint8_t* mieRom) {
+	dc->cart = (struct BoardCart) { rom, size, key, board, 0, mieRom, id };
+	boardX76Blank(&dc->board.x76);
+	if (board == BOARD_AW) {
+		// the MPR area's start, from the header
+		dc->cart.mprOffset = awWord(&dc->cart, 0x58 / 2) | (uint32_t) awWord(&dc->cart, 0x5A / 2) << 16;
+	}
+	boardReset(dc);
+	boardEepromFit(dc);
+}
+
+bool dcLoadEeprom(struct DC* dc, int which, const uint8_t* data, size_t size) {
+	if (which == 2) {
+		if (size != sizeof(dc->board.x76.data)) {
+			return false;
+		}
+		memcpy(dc->board.x76.data, data, size);
+		return true;
+	}
+	struct Eeprom93* E = which ? &dc->board.mie.eeprom : &dc->board.mainEeprom;
+	if (size != sizeof(E->data)) {
+		return false;
+	}
+	memcpy(E->data, data, size);
+	if (which == 1) {
+		boardEepromFit(dc);
+	}
+	return true;
+}
+
+uint8_t* dcEeprom(struct DC* dc, int which, bool* changed) {
+	if (which == 2) {
+		if (changed) {
+			*changed = dc->board.x76.changed;
+			dc->board.x76.changed = 0;
+		}
+		return dc->board.x76.data;
+	}
+	struct Eeprom93* E = which ? &dc->board.mie.eeprom : &dc->board.mainEeprom;
+	if (changed) {
+		*changed = E->changed;
+		E->changed = 0;
+	}
+	return E->data;
+}
+
 void dcDestroy(struct DC* dc) {
 	if (dc) {
 		jitDeinit(dc);
+		free(dc->elanRam);
+		free(dc->holly.vramB);
 		free(dc->core.polys);
 		free(dc->core.screen);
 		free(dc->scene.polys);
@@ -555,7 +777,7 @@ static void dcResetParts(struct DC* dc) {
 	hollyReset(&dc->holly);
 	gdromReset(&dc->gdrom);
 	// the video RAM cleared: whatever a renderer made from it is gone
-	for (unsigned i = 0; i < HOLLY_VRAM_SIZE >> 12; ++i) {
+	for (unsigned i = 0; i < HOLLY_VRAM_MAX >> 12; ++i) {
 		dc->core.written[i] = dc->core.renders;
 	}
 	hollyTaRunsDrop(&dc->taRuns);
@@ -574,6 +796,7 @@ void dcReset(struct DC* dc) {
 	dc->serialLength = 0;
 	mapleReset(&dc->maple);
 	flashReset(&dc->flashChip);
+	boardReset(dc);
 	dcResetParts(dc);
 }
 
@@ -588,17 +811,30 @@ void dcReset(struct DC* dc) {
 // since, as on a console's own memory card. Left out: the boot ROM, which a state never changes, and
 // what isn't the machine's state (the recompiler's code, the renderer's scratch, what the runner is
 // shown).
-static const char dcStateTag[8] = "arqDC01";
+static const char dcStateTag[8] = "arqDC02";
 
 struct DCStateClocks {
 	uint64_t frames, limit, nextEvent;
 	uint8_t resetPending;
-	uint8_t spare[7];
+	// the system (DC_SYSTEM_*): a state loads only into the one it was saved from
+	uint8_t system;
+	uint8_t spare[6];
 };
 
-size_t dcStateSize(void) {
-	return sizeof(dcStateTag) + sizeof(struct SH4) + sizeof(struct DCStateClocks) + sizeof(struct Holly) + sizeof(struct AICA) +
-	       sizeof(struct GDROM) + sizeof(struct Maple) + DC_RAM_SIZE + DC_FLASH_SIZE + sizeof(struct FlashChip);
+// The AICA as a state has it: the struct up to its sound RAM, then as much of that as the system has
+static size_t dcAicaStateSize(const struct DC* dc) {
+	return offsetof(struct AICA, ram) + (size_t) dc->aica.ramMask + 1;
+}
+
+// And Holly: up to its video RAM, then the system's share of that
+static size_t dcHollyStateSize(const struct DC* dc) {
+	return offsetof(struct Holly, vram) + (size_t) dc->holly.vramMask + 1;
+}
+
+size_t dcStateSize(const struct DC* dc) {
+	return sizeof(dcStateTag) + sizeof(struct SH4) + sizeof(struct DCStateClocks) + dcHollyStateSize(dc) + dcAicaStateSize(dc) +
+	       sizeof(struct GDROM) + sizeof(struct Maple) + dc->ramMask + 1 + DC_FLASH_SIZE + sizeof(struct FlashChip) +
+	       (dc->system != DC_SYSTEM_DREAMCAST ? sizeof(struct Board) : 0) + (dc->elanRam ? DC_ELAN_RAM_SIZE + HOLLY_VRAM_MAX : 0);
 }
 
 static uint8_t* dcPut(uint8_t* p, const void* from, size_t size) {
@@ -612,15 +848,15 @@ static const uint8_t* dcTake(const uint8_t* p, void* to, size_t size) {
 }
 
 void dcStateSave(const struct DC* dc, void* data) {
-	struct DCStateClocks clocks = { dc->frames, dc->limit, dc->nextEvent, dc->resetPending, { 0 } };
+	struct DCStateClocks clocks = { dc->frames, dc->limit, dc->nextEvent, dc->resetPending, dc->system, { 0 } };
 	uint8_t* p = dcPut(data, dcStateTag, sizeof(dcStateTag));
 	p = dcPut(p, &dc->cpu, sizeof(dc->cpu));
 	p = dcPut(p, &clocks, sizeof(clocks));
-	p = dcPut(p, &dc->holly, sizeof(dc->holly));
+	p = dcPut(p, &dc->holly, dcHollyStateSize(dc));
 	// the AICA without what isn't the machine's: the runner's trace and the ARM's decoded instructions
 	// (a state loaded decodes them again)
 	uint8_t* aica = p;
-	p = dcPut(p, &dc->aica, sizeof(dc->aica));
+	p = dcPut(p, &dc->aica, dcAicaStateSize(dc));
 	memset(aica + offsetof(struct AICA, regTrace), 0, sizeof(dc->aica.regTrace));
 	memset(aica + offsetof(struct AICA, regTraceUser), 0, sizeof(dc->aica.regTraceUser));
 	memset(aica + offsetof(struct AICA, armDecoded), 0, sizeof(dc->aica.armDecoded));
@@ -636,17 +872,29 @@ void dcStateSave(const struct DC* dc, void* data) {
 			memset(maple + ((const uint8_t*) &V->lcdChanged - (const uint8_t*) &dc->maple), 0, sizeof(V->lcdChanged));
 		}
 	}
-	p = dcPut(p, dc->ram, DC_RAM_SIZE);
+	p = dcPut(p, dc->ram, (size_t) dc->ramMask + 1);
 	p = dcPut(p, dc->flash, DC_FLASH_SIZE);
 	dcPut(p, &dc->flashChip, sizeof(dc->flashChip));
 	memset(p + offsetof(struct FlashChip, changed), 0, sizeof(dc->flashChip.changed));
+	p += sizeof(dc->flashChip);
+	if (dc->system != DC_SYSTEM_DREAMCAST) {
+		dcPut(p, &dc->board, sizeof(dc->board));
+		memset(p + offsetof(struct Board, mainEeprom.changed), 0, 1);
+		memset(p + offsetof(struct Board, mie.eeprom.changed), 0, 1);
+		memset(p + offsetof(struct Board, x76.changed), 0, 1);
+		p += sizeof(dc->board);
+	}
+	if (dc->elanRam) {
+		p = dcPut(p, dc->elanRam, DC_ELAN_RAM_SIZE);
+		dcPut(p, dc->holly.vramB, HOLLY_VRAM_MAX);
+	}
 }
 
 // The RAM from a state: the compiled code made from a word that changes goes (what didn't change keeps
 // its code, so run-ahead doesn't compile everything again every frame).
 static void dcTakeRam(struct DC* dc, const uint8_t* from) {
 	enum { PAGE = 4096 };
-	for (uint32_t page = 0; page < DC_RAM_SIZE; page += PAGE) {
+	for (uint32_t page = 0; page <= dc->ramMask; page += PAGE) {
 		if (!memcmp(dc->ram + page, from + page, PAGE)) {
 			continue;
 		}
@@ -663,13 +911,15 @@ static void dcTakeRam(struct DC* dc, const uint8_t* from) {
 
 // Holly from a state: a texture a renderer on the GPU made from a video RAM page that changes goes.
 static void dcTakeHolly(struct DC* dc, const uint8_t* from) {
-	const struct Holly* H = (const struct Holly*) from;
-	for (uint32_t page = 0; page < HOLLY_VRAM_SIZE >> 12; ++page) {
-		if (memcmp(dc->holly.vram + (page << 12), H->vram + (page << 12), 1u << 12)) {
+	const uint8_t* vram = from + offsetof(struct Holly, vram);
+	for (uint32_t page = 0; page < (dc->holly.vramMask + 1) >> 12; ++page) {
+		if (memcmp(dc->holly.vram + (page << 12), vram + (page << 12), 1u << 12)) {
 			dc->core.written[page] = dc->core.renders;
 		}
 	}
-	memcpy(&dc->holly, H, sizeof(dc->holly));
+	uint8_t* vramB = dc->holly.vramB;
+	memcpy(&dc->holly, from, dcHollyStateSize(dc));
+	dc->holly.vramB = vramB;
 	hollyTaRunsDrop(&dc->taRuns);
 }
 
@@ -680,24 +930,32 @@ static bool dcDiffers(const void* now, const void* state, size_t size) {
 
 bool dcStateLoad(struct DC* dc, const void* data, size_t size) {
 	const uint8_t* p = data;
-	if (size < dcStateSize() || memcmp(p, dcStateTag, sizeof(dcStateTag))) {
+	if (size < dcStateSize(dc) || memcmp(p, dcStateTag, sizeof(dcStateTag))) {
+		return false;
+	}
+	struct DCStateClocks clocks;
+	memcpy(&clocks, p + sizeof(dcStateTag) + sizeof(struct SH4), sizeof(clocks));
+	if (clocks.system != dc->system) {
 		return false;
 	}
 	p += sizeof(dcStateTag);
 	p = dcTake(p, &dc->cpu, sizeof(dc->cpu));
-	struct DCStateClocks clocks;
-	p = dcTake(p, &clocks, sizeof(clocks));
+	p += sizeof(clocks);
 	dc->frames = clocks.frames;
 	dc->limit = clocks.limit;
 	dc->nextEvent = clocks.nextEvent;
 	dc->resetPending = clocks.resetPending;
+	// (the video RAM's size is the system's, as it was saved)
+	if (((const struct Holly*) p)->vramMask != dc->holly.vramMask) {
+		return false;
+	}
 	dcTakeHolly(dc, p);
-	p += sizeof(struct Holly);
+	p += dcHollyStateSize(dc);
 	// the AICA's trace stays the runner's, its ARM's instructions are decoded again, and its ARM's
 	// state is checked (one crafted could index past its tables)
 	void (*regTrace)(void*, uint32_t, unsigned, uint32_t, bool) = dc->aica.regTrace;
 	void* regTraceUser = dc->aica.regTraceUser;
-	p = dcTake(p, &dc->aica, sizeof(dc->aica));
+	p = dcTake(p, &dc->aica, dcAicaStateSize(dc));
 	dc->aica.regTrace = regTrace;
 	dc->aica.regTraceUser = regTraceUser;
 	aicaDecodedClear(&dc->aica);
@@ -723,11 +981,28 @@ bool dcStateLoad(struct DC* dc, const void* data, size_t size) {
 		}
 	}
 	dcTakeRam(dc, p);
-	p += DC_RAM_SIZE;
+	p += (size_t) dc->ramMask + 1;
 	bool flashChanged = dc->flashChip.changed || dcDiffers(dc->flash, p, DC_FLASH_SIZE);
 	p = dcTake(p, dc->flash, DC_FLASH_SIZE);
-	dcTake(p, &dc->flashChip, sizeof(dc->flashChip));
+	p = dcTake(p, &dc->flashChip, sizeof(dc->flashChip));
 	dc->flashChip.changed = flashChanged;
+	if (dc->system != DC_SYSTEM_DREAMCAST) {
+		// an EEPROM that comes back different is written again
+		bool changed[3] = {
+			dc->board.mainEeprom.changed || dcDiffers(dc->board.mainEeprom.data, p + offsetof(struct Board, mainEeprom.data), 128),
+			dc->board.mie.eeprom.changed || dcDiffers(dc->board.mie.eeprom.data, p + offsetof(struct Board, mie.eeprom.data), 128),
+			dc->board.x76.changed || dcDiffers(dc->board.x76.data, p + offsetof(struct Board, x76.data), sizeof(dc->board.x76.data)),
+		};
+		p = dcTake(p, &dc->board, sizeof(dc->board));
+		dc->board.mainEeprom.changed = changed[0];
+		dc->board.mie.eeprom.changed = changed[1];
+		dc->board.x76.changed = changed[2];
+		mieLoaded(&dc->board.mie);
+	}
+	if (dc->elanRam) {
+		p = dcTake(p, dc->elanRam, DC_ELAN_RAM_SIZE);
+		dcTake(p, dc->holly.vramB, HOLLY_VRAM_MAX);
+	}
 	return true;
 }
 
@@ -967,7 +1242,7 @@ static inline void dcRun(struct DC* dc) {
 }
 
 void dcRunFrame(struct DC* dc) {
-	uint64_t fields = dc->holly.fields;
+	uint64_t fields = dc->holly.fields, start = dc->cpu.cycles;
 	dc->limit = dc->cpu.cycles + 2 * DC_FRAME_CLOCKS;
 	dcSchedule(dc);
 	if (dc->jit) {
@@ -980,6 +1255,9 @@ void dcRunFrame(struct DC* dc) {
 	dc->limit = SH4_NEVER;
 	dcSchedule(dc);
 	++dc->frames;
+	if ((dc->system == DC_SYSTEM_NAOMI || dc->system == DC_SYSTEM_NAOMI2) && dc->cart.mieRom) {
+		mieRun(&dc->board.mie, dc->cart.mieRom, &dc->arcadeIn, dc->cpu.cycles - start);
+	}
 }
 
 double dcFieldRate(const struct DC* dc) {
@@ -1152,6 +1430,14 @@ void dcStep(struct DC* dc) {
 	dcRun(dc);
 }
 
+// What's on the AICA's MIDI: a NAOMI's drive board (board.inc), nothing on a Dreamcast's or an
+// Atomiswave's
+static void dcMidiOut(struct DC* dc, uint8_t byte) {
+	if (dc->system == DC_SYSTEM_NAOMI || dc->system == DC_SYSTEM_NAOMI2) {
+		boardDriveMidi(dc, byte);
+	}
+}
+
 static void dcCdda(struct DC* dc, uint64_t clock, int16_t lr[2]) {
 	gdromAudio(&dc->gdrom, clock, lr);
 }
@@ -1187,7 +1473,7 @@ bool dcFramebuffer(struct DC* dc, uint32_t* pixels, unsigned* width, unsigned* h
 		for (unsigned x = 0; x < w; ++x) {
 			uint32_t a = line + x * bytes[format], v = 0;
 			for (unsigned i = 0; i < bytes[format]; ++i) {
-				v |= (uint32_t) H->vram[hollyVram32((a + i) & (HOLLY_VRAM_SIZE - 1))] << (8 * i);
+				v |= (uint32_t) H->vram[hollyVram32((a + i) & H->vramMask)] << (8 * i);
 			}
 			uint32_t r, g, b;
 			switch (format) {
@@ -1216,7 +1502,7 @@ void dcFramebufferSpan(const struct DC* dc, unsigned field, uint32_t* first, uin
 	const struct Holly* H = &dc->holly;
 	uint32_t size = HOLLY_PVR(H, PVR_FB_R_SIZE);
 	uint32_t words = (size & 0x3FF) + 1, lines = ((size >> 10) & 0x3FF) + 1, skip = ((size >> 20) & 0x3FF);
-	*first = HOLLY_PVR(H, field ? PVR_FB_R_SOF2 : PVR_FB_R_SOF1) & (HOLLY_VRAM_SIZE - 1);
+	*first = HOLLY_PVR(H, field ? PVR_FB_R_SOF2 : PVR_FB_R_SOF1) & H->vramMask;
 	*end = *first + lines * (words + (skip ? skip - 1 : 0)) * 4;
 }
 
@@ -1248,11 +1534,12 @@ void dcTextureSpan(const struct DC* dc, uint32_t tcw, uint32_t tsp, uint32_t* fi
 }
 
 bool dcVramWrittenSince(const struct DC* dc, uint32_t first, uint32_t end, uint32_t render) {
-	if (end - first >= HOLLY_VRAM_SIZE) {
-		end = first + HOLLY_VRAM_SIZE;
+	uint32_t size = dc->holly.vramMask + 1;
+	if (end - first >= size) {
+		end = first + size;
 	}
 	for (uint32_t page = first >> 12; page <= (end - 1) >> 12; ++page) {
-		if ((int32_t) (dc->core.written[page & ((HOLLY_VRAM_SIZE >> 12) - 1)] - render) >= 0) {
+		if ((int32_t) (dc->core.written[page & (dc->holly.vramMask >> 12)] - render) >= 0) {
 			return true;
 		}
 	}

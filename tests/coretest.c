@@ -503,6 +503,7 @@ static void testMultipass(void) {
 
 int main(void) {
 	H = calloc(1, sizeof(*H));
+	H->vramMask = HOLLY_VRAM_SIZE - 1;  // a Dreamcast's
 	hollyReset(H);
 	testAddresses();
 	testBackground();

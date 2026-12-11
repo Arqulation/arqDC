@@ -19,7 +19,7 @@
 
 #include "arm.h"
 
-enum { AICA_RAM_SIZE = 2 << 20, AICA_REGS_SIZE = 0x8000, AICA_DECODE_SLOTS = 4096 };
+enum { AICA_RAM_MAX = 8 << 20, AICA_REGS_SIZE = 0x8000, AICA_DECODE_SLOTS = 4096 };
 // The slots; the DSP's steps; the stereo samples kept for the frontend (more than a frame's 882 at 50 Hz)
 enum { AICA_SLOTS = 64, AICA_DSP_STEPS = 128, AICA_OUT_MAX = 4096 };
 
@@ -83,6 +83,8 @@ struct AicaArm {
 	bool fetchSeq;
 };
 
+#define AICA_MIDI_IN 16  // the MIDI input's FIFO, bytes
+
 struct AICA {
 	// The registers as written, a 16-bit register in each 32-bit word's lower half; the timers' counts
 	// and the interrupts' pending bits are kept here too.
@@ -92,6 +94,10 @@ struct AICA {
 	uint32_t rtc;
 	uint64_t rtcSince;
 	bool rtcWritable;
+	// MIDI in: the bytes come (aicaMidiIn()) and not yet read, from midiIn[midiInAt] on
+	uint8_t midiIn[AICA_MIDI_IN];
+	uint8_t midiInCount, midiInAt;
+	bool midi;  // something's on MIDI (an arcade board's): set by the machine
 
 	// The sound side's time, in the ARM's clocks (64 a sample of 44.1 kHz), and the samples whose end
 	// it has passed; the machine's clock is turned into it by ratio[0] / ratio[1]. nextEvent is the
@@ -122,5 +128,8 @@ struct AICA {
 	int16_t out[AICA_OUT_MAX][2];
 	uint32_t outCount;
 	struct Inst armDecoded[AICA_DECODE_SLOTS];
-	uint8_t ram[AICA_RAM_SIZE];
+	// The sound RAM's size less 1: 2 MB on a Dreamcast, 8 MB on the arcade boards (aicaSetRamSize());
+	// only that much of ram[] is used, and saved. It stays last.
+	uint32_t ramMask;
+	uint8_t ram[AICA_RAM_MAX];
 };

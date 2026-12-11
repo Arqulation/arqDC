@@ -715,6 +715,13 @@ static uint32_t mapleMain(struct MaplePort* P, const struct MapleKind* K, uint32
 // word included); how many words, or 0 for none.
 static unsigned mapleAnswer(struct Maple* M, unsigned port, const uint32_t* frame, unsigned words, uint32_t* reply, uint64_t now) {
 	struct MaplePort* P = &M->port[port];
+#ifdef MAPLE_EXTERNAL
+	// a device the machine has in the port's place (the NAOMI's MIE)
+	unsigned external;
+	if (MAPLE_EXTERNAL(M, port, frame, words, reply, &external)) {
+		return external;
+	}
+#endif
 	if (P->device == MAPLE_NONE || P->device >= MAPLE_DEVICES) {
 		return 0;
 	}
@@ -806,6 +813,9 @@ static uint64_t mapleDma(struct Maple* M, uint32_t a, uint64_t timeout, uint64_t
 			} else if (!M->seized && pattern == 2) {
 				M->seized = (uint8_t) (port + 1);
 			} else if (!M->seized && pattern == 3) {
+#ifdef MAPLE_EXTERNAL_RESET
+				MAPLE_EXTERNAL_RESET(M, port);
+#endif
 				mapleResetPort(&M->port[port]);
 			}
 			clocks += MAPLE_WORD_CLOCKS;

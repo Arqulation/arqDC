@@ -214,7 +214,7 @@ static void aicaKeys(struct AICA* A) {
 static void aicaAdpcmTo(struct AICA* A, struct AicaSlot* S, uint32_t sa, uint32_t target) {
 	while (S->decoded == UINT32_MAX || S->decoded < target) {
 		uint32_t k = ++S->decoded;
-		uint8_t byte = A->ram[(sa + (k >> 1)) & (AICA_RAM_SIZE - 1)];
+		uint8_t byte = A->ram[(sa + (k >> 1)) & A->ramMask];
 		unsigned code = k & 1 ? byte >> 4 : byte & 15;
 		int32_t move = (int32_t) ((2 * (code & 7) + 1) * (uint32_t) S->adpcmStep) >> 3;
 		S->adpcmPrevious = S->adpcm;
@@ -227,9 +227,9 @@ static void aicaAdpcmTo(struct AICA* A, struct AicaSlot* S, uint32_t sa, uint32_
 static inline int32_t aicaPcm(const struct AICA* A, uint32_t sa, unsigned pcms, uint32_t i) {
 	if (pcms == 0) {
 		uint32_t a = (sa & ~1u) + 2 * i;
-		return (int16_t) (A->ram[a & (AICA_RAM_SIZE - 1)] | A->ram[(a + 1) & (AICA_RAM_SIZE - 1)] << 8);
+		return (int16_t) (A->ram[a & A->ramMask] | A->ram[(a + 1) & A->ramMask] << 8);
 	}
-	return (int8_t) A->ram[(sa + i) & (AICA_RAM_SIZE - 1)] * 256;
+	return (int8_t) A->ram[(sa + i) & A->ramMask] * 256;
 }
 
 // The LFO's waves at step p (0-255): ALFO from 0 (0 dB) to 255 (its depth), PLFO from -128 to 127.
@@ -334,7 +334,7 @@ static int32_t aicaFilter(struct AicaSlot* S, int32_t x, unsigned q) {
 static void aicaSlotSample(struct AICA* A, unsigned s, int32_t* left, int32_t* right, bool mono) {
 	struct AicaSlot* S = &A->slot[s];
 	unsigned play = aicaSlotReg(A, s, AICA_SLOT_PLAY), pcms = play >> 7 & 3, lfo = aicaSlotReg(A, s, AICA_SLOT_LFO);
-	uint32_t sa = ((play & 0x7F) << 16 | aicaSlotReg(A, s, AICA_SLOT_SA)) & (AICA_RAM_SIZE - 1);
+	uint32_t sa = ((play & 0x7F) << 16 | aicaSlotReg(A, s, AICA_SLOT_SA)) & A->ramMask;
 	uint32_t lsa = aicaSlotReg(A, s, AICA_SLOT_LSA), lea = aicaSlotReg(A, s, AICA_SLOT_LEA);
 
 	// the LFO: its phase (held at 0 while LFORE is set), a new noise value at each step
@@ -547,7 +547,7 @@ static void aicaDspRun(struct AICA* A) {
 		if ((i & 1) && (p->mrd || p->mwt)) {
 			uint32_t address = (aicaReg(A, AICA_MADRS + 4 * p->masa) & 0xFFFF) + (p->adreb ? D->adrsReg : 0) + p->nxadr;
 			address = p->table ? address & 0xFFFF : (address + D->mdec) & ringMask;
-			uint32_t at = (base + 2 * address) & (AICA_RAM_SIZE - 2);
+			uint32_t at = (base + 2 * address) & (A->ramMask & ~1u);
 			if (p->mrd) {
 				uint16_t v = (uint16_t) (A->ram[at] | A->ram[at + 1] << 8);
 				D->readNext = p->nofl ? (int16_t) v * 256 : aicaDspUnpack(v);
