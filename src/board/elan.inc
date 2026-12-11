@@ -31,13 +31,13 @@ enum {
 
 #define ELAN_RAM_MASK (DC_ELAN_RAM_SIZE - 1)
 
-#include "board/elantl.inc"
-
 static inline uint32_t elanWord(const struct DC* dc, uint32_t at) {
 	uint32_t v;
 	memcpy(&v, &dc->elanRam[at & ELAN_RAM_MASK & ~3u], 4);
 	return v;
 }
+
+#include "board/elantl.inc"
 
 // An ICH list's vertices' size, by its flags (0 for a kind it doesn't know)
 static unsigned elanVertexSize(uint32_t flags) {
