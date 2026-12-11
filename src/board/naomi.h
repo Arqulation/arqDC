@@ -76,8 +76,9 @@ struct Mie {
 	// The I/O board (837-13551): its address, the resets in a row, coin counters, outputs, coins seen
 	uint8_t ioAddress, ioResets, ioOutputs, coinsBefore;
 	uint16_t ioCoins[2];
-	// Clocks owed and run
+	// Clocks owed and run, and the CPU's clock it has been run up to
 	int64_t owed;
+	uint64_t synced;
 	struct Eeprom93 eeprom;
 };
 
@@ -91,7 +92,7 @@ void mieReset(struct Mie* M);
 unsigned mieFrame(struct Mie* M, const uint8_t* rom, const struct ArcadeInputs* in, const uint32_t* frame, unsigned words, uint32_t* reply, unsigned max);
 // The Maple line's reset pattern
 void mieMapleReset(struct Mie* M);
-// The MIE run for the CPU's clocks gone by (16 MHz against its 200)
-void mieRun(struct Mie* M, const uint8_t* rom, const struct ArcadeInputs* in, uint64_t cpuClocks);
+// The MIE run up to the CPU's clock (16 MHz against its 200)
+void mieRun(struct Mie* M, const uint8_t* rom, const struct ArcadeInputs* in, uint64_t cpuNow);
 // After a state is loaded
 void mieLoaded(struct Mie* M);

@@ -528,10 +528,14 @@ static void dcSqBurst(struct DC* dc, uint32_t a, const uint32_t* data) {
 // doesn't answer costs the time SB_MSYS's bits 16-31 give, taken as 20 ns each (docs/OPEN.md 18).
 #define DC_OF_MAPLE(M) ((struct DC*) ((char*) (M) - offsetof(struct DC, maple)))
 
-// The NAOMI's MIE on port A: its reply (none without its boot ROM)
+// The NAOMI's MIE on port A: its reply (none without its boot ROM). It is first run up to the CPU's
+// clock: a game that sends again at once when the MIE is busy gives it the time it has on the board.
 static bool dcMapleExternal(struct DC* dc, unsigned port, const uint32_t* frame, unsigned words, uint32_t* reply, unsigned* out) {
 	if (port || (dc->system != DC_SYSTEM_NAOMI && dc->system != DC_SYSTEM_NAOMI2)) {
 		return false;
+	}
+	if (dc->cart.mieRom) {
+		mieRun(&dc->board.mie, dc->cart.mieRom, &dc->arcadeIn, dc->cpu.cycles);
 	}
 	*out = dc->cart.mieRom ? mieFrame(&dc->board.mie, dc->cart.mieRom, &dc->arcadeIn, frame, words, reply, 256) : 0;
 	return true;
@@ -1243,7 +1247,7 @@ static inline void dcRun(struct DC* dc) {
 }
 
 void dcRunFrame(struct DC* dc) {
-	uint64_t fields = dc->holly.fields, start = dc->cpu.cycles;
+	uint64_t fields = dc->holly.fields;
 	dc->limit = dc->cpu.cycles + 2 * DC_FRAME_CLOCKS;
 	dcSchedule(dc);
 	if (dc->jit) {
@@ -1257,7 +1261,7 @@ void dcRunFrame(struct DC* dc) {
 	dcSchedule(dc);
 	++dc->frames;
 	if ((dc->system == DC_SYSTEM_NAOMI || dc->system == DC_SYSTEM_NAOMI2) && dc->cart.mieRom) {
-		mieRun(&dc->board.mie, dc->cart.mieRom, &dc->arcadeIn, dc->cpu.cycles - start);
+		mieRun(&dc->board.mie, dc->cart.mieRom, &dc->arcadeIn, dc->cpu.cycles);
 	}
 }
 

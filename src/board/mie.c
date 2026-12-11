@@ -655,10 +655,13 @@ static void mieCoins(struct Mie* M, const struct ArcadeInputs* in) {
 	M->coinsBefore = in->coins;
 }
 
-void mieRun(struct Mie* M, const uint8_t* rom, const struct ArcadeInputs* in, uint64_t cpuClocks) {
+void mieRun(struct Mie* M, const uint8_t* rom, const struct ArcadeInputs* in, uint64_t cpuNow) {
 	mieEnter(M, rom, in);
 	mieCoins(M, in);
-	M->owed += (int64_t) (cpuClocks * 2 / 25);
+	// (2 of its clocks for 25 of the CPU's: what is left over waits for the next time)
+	uint64_t steps = cpuNow > M->synced ? (cpuNow - M->synced) / 25 : 0;
+	M->synced = cpuNow > M->synced ? M->synced + steps * 25 : cpuNow;
+	M->owed += (int64_t) (steps * 2);
 	if (M->owed > MIE_CLOCK / 10) {
 		M->owed = MIE_CLOCK / 10;
 	}
