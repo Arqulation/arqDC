@@ -995,3 +995,63 @@ static void gdromWrite(struct GDROM* G, uint32_t r, uint32_t v) {
 		return;
 	}
 }
+
+// ---- A state
+
+// After a state is loaded: every index, size and flag brought into range, so that one crafted can't
+// make the drive read or write past its tables. A state this drive saved is left as it was.
+static void gdromLoaded(struct GDROM* G) {
+	// flags: any byte but 0 is true
+	bool* flags[] = { &G->intrq, &G->disc, &G->readDma };
+	for (unsigned i = 0; i < sizeof(flags) / sizeof(flags[0]); ++i) {
+		uint8_t b;
+		memcpy(&b, flags[i], 1);
+		*flags[i] = b != 0;
+	}
+	G->phase = G->phase <= GDROM_PHASE_DATA_OUT ? G->phase : GDROM_PHASE_COMMAND;
+	G->after = G->after <= GDROM_AFTER_SET_MODE ? G->after : GDROM_AFTER_STATUS;
+	G->task = G->task <= GDROM_TASK_SEEK ? G->task : GDROM_TASK_NONE;
+	G->unit = G->unit <= GDROM_UNIT_ERROR ? G->unit : GDROM_UNIT_NODISC;
+	// (6 when the packet's in; fewer while it's being taken)
+	G->packetWords = G->packetWords < (G->phase == GDROM_PHASE_PACKET ? 6 : 7) ? G->packetWords : 0;
+	// the table of contents: tracks 1 to 99, sessions that are there; a GD-ROM's high-density area
+	// from its second session's first track. One that isn't so goes (no disc's).
+	struct GDROMToc* T = &G->toc;
+	bool tocRight = T->first <= T->last && T->last <= 99 && (T->first || !T->last) && T->sessions <= GDROM_SESSIONS;
+	for (unsigned s = 0; s < GDROM_SESSIONS; ++s) {
+		tocRight &= T->sessionFirst[s] <= 99;
+	}
+	if (T->format == GDROM_FORMAT_GDROM) {
+		tocRight &= T->sessions >= 2 && T->sessionFirst[1] >= 1;
+	}
+	if (!tocRight) {
+		memset(T, 0, sizeof(*T));
+	}
+	// the buffer: its data inside it; data from the host only SET_MODE's (10 bytes at most)
+	G->bufferEnd = G->bufferEnd <= GDROM_BUFFER_SIZE ? G->bufferEnd : GDROM_BUFFER_SIZE;
+	if (G->phase == GDROM_PHASE_DATA_OUT) {
+		G->packet[2] = G->packet[2] <= 10 ? G->packet[2] : 10;
+		G->bufferEnd = G->bufferEnd <= 10u - G->packet[2] ? G->bufferEnd : 10u - G->packet[2];
+	}
+	G->bufferStart = G->bufferStart <= G->bufferEnd ? G->bufferStart : G->bufferEnd;
+	// the blocks waiting in it: no more than it holds (the one being read, what's left of it); else
+	// they go, and with them the data (block is read only while the host takes one)
+	G->blockFirst %= GDROM_BLOCKS;
+	G->blockCount = G->blockCount <= GDROM_BLOCKS ? G->blockCount : GDROM_BLOCKS;
+	uint64_t queued = 0;
+	for (unsigned i = 0; i < G->blockCount; ++i) {
+		queued += i || G->phase != GDROM_PHASE_DATA_IN ? G->blocks[(G->blockFirst + i) % GDROM_BLOCKS] : G->block;
+	}
+	if (queued > G->bufferEnd - G->bufferStart || (G->phase == GDROM_PHASE_DATA_IN && !G->blockCount)) {
+		G->blockCount = 0;
+		G->block = 0;
+		G->bufferStart = G->bufferEnd = 0;
+		G->phase = G->phase == GDROM_PHASE_DATA_IN ? GDROM_PHASE_COMMAND : G->phase;
+	}
+	// the earliest event: the earliest of them
+	uint64_t next = GDROM_NEVER;
+	for (unsigned i = 0; i < GDROM_EVENT_COUNT; ++i) {
+		next = G->eventAt[i] < next ? G->eventAt[i] : next;
+	}
+	G->nextEvent = next;
+}

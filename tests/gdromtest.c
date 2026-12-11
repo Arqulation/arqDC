@@ -438,6 +438,75 @@ static void testXaSectors(void) {
 	CHECK("as Mode 1: not that type", gdromSectorPart(0x24, false, raw, out), (uint64_t) -1);
 }
 
+// A state loaded: one the drive saved stays as it was; one crafted is brought into range, so the
+// registers that follow can't take the drive past its tables
+static void testLoaded(struct GDROM* G) {
+	struct GDROM* S = malloc(sizeof(*S));
+	if (!S) {
+		return;
+	}
+	// saved in the middle of a reply, the host taking it by PIO
+	static const uint8_t mode[12] = { 0x11, 0, 0, 0, 32 };
+	sendPacket(__LINE__, G, mode, false);
+	runWhileBusy(G);
+	gdromRead(G, GDROM_DATA);
+	memcpy(S, G, sizeof(*S));
+	gdromLoaded(S);
+	CHECK("a state saved mid-reply: as it was", memcmp(S, G, sizeof(*S)), 0);
+	uint8_t rest[32];
+	readPio(__LINE__, G, rest, sizeof(rest));
+	memcpy(S, G, sizeof(*S));
+	gdromLoaded(S);
+	CHECK("a state saved between commands: as it was", memcmp(S, G, sizeof(*S)), 0);
+	// a reply's data past the buffer
+	memcpy(S, G, sizeof(*S));
+	S->phase = GDROM_PHASE_DATA_IN;
+	S->bufferStart = 0x7FFFFF00;
+	S->bufferEnd = 0x7FFFFFFF;
+	S->block = 0x1000;
+	S->blockFirst = 200;
+	S->blockCount = 255;
+	gdromLoaded(S);
+	for (unsigned i = 0; i < 8; ++i) {
+		gdromRead(S, GDROM_DATA);
+	}
+	CHECK("crafted: the buffer's end inside it", S->bufferEnd <= GDROM_BUFFER_SIZE, 1);
+	CHECK("crafted: the blocks", S->blockFirst < GDROM_BLOCKS && S->blockCount <= GDROM_BLOCKS, 1);
+	// a packet's words past its 12 bytes, data from the host past SET_MODE's 10
+	memcpy(S, G, sizeof(*S));
+	S->phase = GDROM_PHASE_PACKET;
+	S->packetWords = 200;
+	gdromLoaded(S);
+	gdromWrite(S, GDROM_DATA, 0x1234);
+	CHECK("crafted: the packet's words", S->packetWords <= 6, 1);
+	memcpy(S, G, sizeof(*S));
+	S->phase = GDROM_PHASE_DATA_OUT;
+	S->after = GDROM_AFTER_SET_MODE;
+	S->packet[2] = 250;
+	S->bufferStart = 0;
+	S->bufferEnd = 0x20000;
+	gdromLoaded(S);
+	for (unsigned i = 0; i < 8; ++i) {
+		gdromWrite(S, GDROM_DATA, 0xFFFF);
+	}
+	CHECK("crafted: SET_MODE's data", S->bufferEnd <= 10, 1);
+	// a GD-ROM's table of contents without its second session, and flags that aren't 0 or 1
+	memcpy(S, G, sizeof(*S));
+	S->toc.sessionFirst[1] = 0;
+	S->toc.last = 250;
+	memset(&S->intrq, 7, 1);
+	memset(&S->disc, 9, 1);
+	gdromLoaded(S);
+	static const uint8_t single[12] = { 0x14, 0, 0, 0x01, 0x98 };
+	sendPacket(__LINE__, S, single, false);
+	runWhileBusy(S);
+	CHECK("crafted: the table of contents gone", S->toc.last, 0);
+	uint8_t b;
+	memcpy(&b, &S->disc, 1);
+	CHECK("crafted: a flag", b, 1);
+	free(S);
+}
+
 int main(void) {
 	struct GDROM* G = calloc(1, sizeof(*G));
 	if (!G) {
@@ -455,6 +524,7 @@ int main(void) {
 	testLid(G);
 	testTiming(G);
 	testXaSectors();
+	testLoaded(G);
 	printf("gdromtest: %d checks, %d failed\n", checks, failures);
 	free(G);
 	return failures != 0;

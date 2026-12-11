@@ -214,6 +214,9 @@ static struct GdImage* openChd(const char* path, char* error, size_t errorSize) 
 
 // ---- .gdi
 
+// A track's start or length, in sectors, past which no disc goes (a GD-ROM's 549150 sectors, and room)
+enum { GDI_FRAMES_MAX = 1 << 20 };
+
 // A .gdi: the number of tracks, then a line for each: its number, its first sector's LBA, its type
 // (4 data, 0 audio), its sectors' size, its file (in quotes if it has spaces) and an offset that
 // writers leave at 0. text is changed in place. Its files are found beside it, or in the .zip it came
@@ -225,10 +228,15 @@ static struct GdImage* openGdiText(char* text, const char* folder, struct InPlac
 	char* line = strtok(text, "\r\n");
 	int count = line ? atoi(line) : 0;
 	bool gd = false;
+	// (a disc has 99 tracks at most: the tables hold that many)
+	if (count < 1 || count > (int) (sizeof(g->tracks) / sizeof(g->tracks[0]))) {
+		snprintf(error, errorSize, "The GDI's track count can't be right: %d", count);
+		return dropImage(g);
+	}
 	for (int i = 0; i < count && (line = strtok(NULL, "\r\n")); ++i) {
 		int track = 0, type = 0, size = 0, used = 0;
 		long lba = 0;
-		if (sscanf(line, " %d %ld %d %d %n", &track, &lba, &type, &size, &used) < 4 || track < 1 || track > 99 || lba < 0 ||
+		if (sscanf(line, " %d %ld %d %d %n", &track, &lba, &type, &size, &used) < 4 || track < 1 || track > 99 || lba < 0 || lba > GDI_FRAMES_MAX ||
 		    (size != 2352 && size != 2048 && size != 2336)) {
 			snprintf(error, errorSize, "The GDI's track lines can't be read");
 			return dropImage(g);
@@ -257,11 +265,16 @@ static struct GdImage* openGdiText(char* text, const char* folder, struct InPlac
 			snprintf(error, errorSize, "The GDI's track %d file is missing: %s", track, name);
 			return dropImage(g);
 		}
+		int64_t frames = inPlaceFileSize(file) / size;
+		if (frames > GDI_FRAMES_MAX) {
+			snprintf(error, errorSize, "The GDI's track %d file is too big for a disc: %s", track, name);
+			return dropImage(g);
+		}
 		struct ImageTrack* t = &g->tracks[g->count++];
 		t->fad = (uint32_t) lba + GDROM_FAD_START;
 		t->layout = size == 2352 ? LAYOUT_RAW : size == 2048 ? LAYOUT_MODE1 : LAYOUT_MODE2;
 		t->size = t->stride = (uint16_t) size;
-		t->frames = (uint32_t) (inPlaceFileSize(file) / size);
+		t->frames = (uint32_t) frames;
 		t->file = file;
 		struct GDROMTrack* q = &g->toc.track[track];
 		q->fad = t->fad;

@@ -961,6 +961,7 @@ bool dcStateLoad(struct DC* dc, const void* data, size_t size) {
 	aicaDecodedClear(&dc->aica);
 	aicaArm_Loaded(&dc->aica);
 	p = dcTake(p, &dc->gdrom, sizeof(dc->gdrom));
+	gdromLoaded(&dc->gdrom);  // (checked too: one crafted could index past its buffer)
 	// the VMUs: a card or a screen that comes back different is written or drawn again
 	const struct Maple* M = (const struct Maple*) p;
 	bool cardChanged[MAPLE_PORTS][MAPLE_SOCKETS], lcdChanged[MAPLE_PORTS][MAPLE_SOCKETS];

@@ -272,6 +272,24 @@ int main(int argc, char** argv) {
 	CHECK("it hasn't a third", gdImageOpenIndex(path, 2, error, sizeof(error)) == NULL, 1);
 	snprintf(path, sizeof(path), "%s/disc.gdi", folder);
 	CHECK("a .gdi is one disc", gdImageCount(path), 1);
+	// a .gdi that says it has more tracks than a disc can: refused, its lines not read into the tables
+	static char many[200 * 40];
+	size_t n = (size_t) snprintf(many, sizeof(many), "150\r\n");
+	for (unsigned i = 0; i < 150; ++i) {
+		n += (size_t) snprintf(many + n, sizeof(many) - n, "%u %u 4 2048 track03.iso 0\r\n", i % 99 + 1, 45000 + i);
+	}
+	CHECK("150 tracks: written", writeFile("many.gdi", many, n), 1);
+	snprintf(path, sizeof(path), "%s/many.gdi", folder);
+	g = gdImageOpen(path, error, sizeof(error));
+	CHECK("150 tracks: refused", g == NULL, 1);
+	gdImageClose(g);
+	// a track's start no disc has
+	static const char far[] = "1\r\n1 4000000000 4 2048 track03.iso 0\r\n";
+	CHECK("a start past any disc: written", writeFile("far.gdi", far, sizeof(far) - 1), 1);
+	snprintf(path, sizeof(path), "%s/far.gdi", folder);
+	g = gdImageOpen(path, error, sizeof(error));
+	CHECK("a start past any disc: refused", g == NULL, 1);
+	gdImageClose(g);
 	printf("gdimagetest: %d checks, %d failed\n", checks, failures);
 	return failures != 0;
 }
