@@ -534,9 +534,19 @@ static void dcSqBurst(struct DC* dc, uint32_t a, const uint32_t* data) {
 
 // The NAOMI's MIE on port A: its reply (none without its boot ROM). It is first run up to the CPU's
 // clock: a game that sends again at once when the MIE is busy gives it the time it has on the board.
+static unsigned cardsFrame(struct DC* dc, unsigned port, const uint32_t* frame, unsigned words, uint32_t* reply);
+
 static bool dcMapleExternal(struct DC* dc, unsigned port, const uint32_t* frame, unsigned words, uint32_t* reply, unsigned* out) {
-	if (port || (dc->system != DC_SYSTEM_NAOMI && dc->system != DC_SYSTEM_NAOMI2)) {
+	if (dc->system != DC_SYSTEM_NAOMI && dc->system != DC_SYSTEM_NAOMI2) {
 		return false;
+	}
+	if (port) {
+		// a cabinet's card reader/writers on ports B and C
+		if (port > 2 || !dc->board.cards.present) {
+			return false;
+		}
+		*out = cardsFrame(dc, port, frame, words, reply);
+		return true;
 	}
 	if (dc->cart.mieRom) {
 		mieRun(&dc->board.mie, dc->cart.mieRom, &dc->arcadeIn, dc->cpu.cycles);
@@ -555,6 +565,7 @@ static void dcMapleExternalReset(struct DC* dc, unsigned port) {
 #define MAPLE_READ(M, a) dcRead(DC_OF_MAPLE(M), (a) & 0x1FFFFFFC, 4)
 #define MAPLE_WRITE(M, a, v) dcWrite(DC_OF_MAPLE(M), (a) & 0x1FFFFFFC, 4, v)
 #include "maple/maple.inc"
+#include "board/cards.inc"
 
 // The light gun: while a gun has the Maple line, its trigger pulled and pointing at the picture, it
 // sees the beam go by where it points and Holly latches its HV counter then. The place in the line is
@@ -694,6 +705,7 @@ void dcInsertCart(struct DC* dc, const uint8_t* rom, uint32_t size, int board, u
 	}
 	boardReset(dc);
 	boardEepromFit(dc);
+	cardsFit(dc);
 }
 
 bool dcLoadEeprom(struct DC* dc, int which, const uint8_t* data, size_t size) {

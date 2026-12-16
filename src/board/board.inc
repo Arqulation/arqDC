@@ -1076,7 +1076,9 @@ static void boardDriveMidi(struct DC* dc, uint8_t byte) {
 static void boardReset(struct DC* dc) {
 	struct Eeprom93 mainEeprom = dc->board.mainEeprom, mieEeprom = dc->board.mie.eeprom;
 	struct X76f100 x76 = dc->board.x76;
+	struct CardRw cards = dc->board.cards;
 	memset(&dc->board, 0, sizeof(dc->board));
+	dc->board.cards = cards;  // (the cards stay in)
 	memcpy(dc->board.x76.data, x76.data, sizeof(x76.data));
 	dc->board.x76.changed = x76.changed;
 	dc->board.x76.cs = 1;

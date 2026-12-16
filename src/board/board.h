@@ -88,6 +88,16 @@ struct DriveBoard {
 	int32_t position;
 };
 
+// A NAOMI cabinet's card reader/writers (cards.inc), one on each of Maple ports B and C: whether the
+// cabinet has them, and for each its card's 128 bytes, whether one is in and locked, and whether the
+// next read gives the whole card (a D4 came since the last D0) or its serial number alone
+struct CardRw {
+	uint8_t present;
+	uint8_t in[2], locked[2], whole[2];
+	uint8_t changed;
+	uint8_t data[2][128];
+};
+
 struct Board {
 	// The Atomiswave's board: the EPR offset (16-bit words, the program's area), the MPR file system's
 	// record index, first file's index and the file's offset (16-bit words), the mask ROM bank, and where
@@ -122,6 +132,8 @@ struct Board {
 	// The NAOMI's MIE (with its EEPROM and the I/O board), and the main board's EEPROM
 	struct Mie mie;
 	struct Eeprom93 mainEeprom;
+	// The NAOMI's card reader/writers
+	struct CardRw cards;
 };
 
 // The cartridge as loaded: not part of the machine's state
