@@ -3,11 +3,14 @@
 //
 // The medal and prize games talk to the board that takes their coins and pays them out in messages:
 // 'H', the command, the message's length in bytes (16 bits, low first, all of it counted), what it
-// carries, and the 8-bit sum of all the bytes before. The board answers in the same form. Here it's the
-// SWP board (the commands H'20-H'32), which answers once a well-formed message (its sum right) for it
-// comes: a game without one never sends such a message. What each command carries and its answer are
-// from Flycast's notes on the protocol; the answers' values are words, low byte first, the last word's
-// top byte left off.
+// carries, and the 8-bit sum of all the bytes before. The board answers in the same form. There are two
+// boards, each with commands of its own: the SWP board (H'20-H'32) and Sega's 837-14438 (H'40-H'4B). The
+// board is the one whose power-on command (H'20, or H'40/H'41) comes first in a well-formed message (its
+// sum right), and it answers from then on: a game without one never sends such a message. What each
+// command carries and its answer are from Flycast's notes on the protocol; the answers' values are
+// words, low byte first, the last word's top byte left off.
+//
+// The SWP board:
 //
 //   20 power on (its currency at byte 8)  10  the counts, settings and the board's error messages
 //   21 status                             11
@@ -19,12 +22,25 @@
 //   2A the settings (at 4, if 40 bytes)   1A  the settings
 //   29, 2F, 31, 32                        no answer
 //
-// The board sends some on its own too: 01 when a coin goes in (100 more credits), 03 when it pays a
+// The 837-14438:
+//
+//   40 version                            20  1.1, 3
+//   41 power on (its currency at byte 8)  21  the counts, settings, the currency's defaults and ranges
+//   42 status                             22
+//   43 a game starts (its bets at 4)      23  the game's number and the credits left
+//   44 a game ends                        24  the credits
+//   45 the test menu                      25
+//   4B the settings (at 4, if 44 bytes)   2B  the settings
+//   4A, 61, 62                            no answer
+//
+// Both boards send some on their own too: 01 when a coin goes in (100 more credits), 03 when they pay a
 // win out.
 
 enum {
 	HOPPER_SWP = 1,
+	HOPPER_14438 = 2,
 	HOPPER_ERRORS = 35,
+	HOPPER_FLOAT = 200,  // the 837-14438's most coins kept in the hopper
 };
 
 static void hopperDefaults(struct Hopper* P) {
@@ -51,6 +67,67 @@ static void hopperCurrency(struct Hopper* P, uint8_t currency) {
 	P->maxBet = pounds ? 100 : 10000;
 	P->minBet = medals ? 1000 : 100;
 	P->addBet = pounds ? 50 : 100;
+	P->totalCredit = P->minBet;
+}
+
+// The 837-14438's settings for each currency (medals, pounds, dollars, euros, tokens, any cash): the two
+// settings words (as hopperSettings() makes them), the most paid, the most credit, the hopper's size, the
+// most bet, the least, and a bet's step; then the ranges its test menu offers, 23 words
+static const uint32_t hopper14438Defaults[6][8] = {
+	{ 0x05010000, 0x01640100, 1999900, 1999900, 39900, 10000, 1000, 100 },
+	{ 0x100, 0x50000, 10000, 1999900, 39900, 100, 100, 50 },
+	{ 0x100, 0x50000, 10000, 1999900, 39900, 100, 100, 100 },
+	{ 0x100, 0x50000, 10000, 1999900, 39900, 100, 100, 100 },
+	{ 0, 0x01640000, 1999900, 1999900, 39900, 10000, 100, 100 },
+	{ 0x100, 0x50000, 10000, 1999900, 39900, 100, 100, 100 },
+};
+#define HOPPER_PAIR(a, b) ((uint32_t) (a) | (uint32_t) (b) << 16)
+static const uint32_t hopper14438Ranges[5][23] = {
+	// medals
+	{ 100, 10000, HOPPER_PAIR(100, 499), HOPPER_PAIR(500, 499), HOPPER_PAIR(500, 49), 50, 200, 0, 0, 0,
+	  HOPPER_PAIR(2000, 200), 100, 0, 100, 0, 0, 0, HOPPER_PAIR(100, 200), HOPPER_PAIR(300, 400),
+	  HOPPER_PAIR(500, 1000), HOPPER_PAIR(2000, 2500), HOPPER_PAIR(5000, 10000), 0 },
+	// pounds
+	{ 50, 100, HOPPER_PAIR(50, 5), HOPPER_PAIR(5, 499), HOPPER_PAIR(500, 19), 20, 70, 0, 0, 0,
+	  HOPPER_PAIR(70, 70), 0, 0, HOPPER_PAIR(5, 10), HOPPER_PAIR(20, 50), HOPPER_PAIR(50, 100), 200,
+	  HOPPER_PAIR(5, 10), HOPPER_PAIR(20, 50), HOPPER_PAIR(100, 200), HOPPER_PAIR(500, 1000), 0, 0 },
+	// dollars and any cash
+	{ 50, 100, HOPPER_PAIR(50, 5), HOPPER_PAIR(5, 499), HOPPER_PAIR(500, 19), 20, 200, 0, 0, 0,
+	  HOPPER_PAIR(200, 50), 10, 0, HOPPER_PAIR(5, 10), HOPPER_PAIR(20, 25), HOPPER_PAIR(50, 100),
+	  HOPPER_PAIR(200, 100), HOPPER_PAIR(5, 10), HOPPER_PAIR(20, 25), HOPPER_PAIR(50, 100),
+	  HOPPER_PAIR(200, 500), 1000, 0 },
+	// euros
+	{ 50, 100, HOPPER_PAIR(50, 5), HOPPER_PAIR(5, 499), HOPPER_PAIR(500, 19), 20, 200, 0, 0, 0,
+	  HOPPER_PAIR(200, 50), 10, 0, HOPPER_PAIR(5, 10), HOPPER_PAIR(20, 50), HOPPER_PAIR(50, 100),
+	  HOPPER_PAIR(200, 100), HOPPER_PAIR(5, 10), HOPPER_PAIR(20, 50), HOPPER_PAIR(100, 200),
+	  HOPPER_PAIR(500, 1000), 0, 0 },
+	// tokens
+	{ 100, 10000, HOPPER_PAIR(100, 499), HOPPER_PAIR(500, 499), HOPPER_PAIR(500, 19), 20, 200, 0, 0, 0,
+	  HOPPER_PAIR(200, 50), 10, 0, 100, 0, 0, 0, HOPPER_PAIR(100, 200), HOPPER_PAIR(300, 400),
+	  HOPPER_PAIR(500, 1000), HOPPER_PAIR(2000, 2500), HOPPER_PAIR(5000, 10000), 0 },
+};
+
+static const uint32_t* hopper14438Default(uint8_t currency) {
+	return hopper14438Defaults[currency < 6 ? currency : 0];
+}
+
+static void hopper14438Currency(struct Hopper* P, uint8_t currency) {
+	const uint32_t* d = hopper14438Default(currency);
+	P->currency = currency;
+	P->freePlay = d[0] & 1;
+	P->autoPayOut = d[0] >> 8 & 1;
+	P->twoWay = d[0] >> 16 & 1;
+	P->rate = (uint8_t) (d[0] >> 24);
+	P->autoExchange = d[1] & 1;
+	P->discrimination = d[1] >> 8 & 1;
+	P->base = d[1] >> 16 & 0xFF;
+	P->betButton = d[1] >> 24 & 1;
+	P->maxPay = d[2];
+	P->maxCredit = d[3];
+	P->size = d[4];
+	P->maxBet = d[5];
+	P->minBet = d[6];
+	P->addBet = d[7];
 	P->totalCredit = P->minBet;
 }
 
@@ -115,11 +192,120 @@ static void hopperWin(struct DC* dc, uint32_t value) {
 		return;
 	}
 	P->paid += value;
-	uint32_t w[9] = { 0 };
-	hopperCredits(P, w + 2);
-	w[6] = P->won;
-	w[7] = P->paid;
-	hopperSend(dc, 0x03, w, 9);
+	uint32_t w[10] = { 0 };
+	unsigned at = P->kind == HOPPER_14438;  // (that board's answers have a status word more)
+	hopperCredits(P, w + 2 + at);
+	w[6 + at] = P->won;
+	w[7 + at] = P->paid;
+	hopperSend(dc, 0x03, w, 9 + at);
+}
+
+// A bet: on credit 0 (the rest from credit 1), on credit 1 (the rest from credit 0), and premium (the
+// three words at 4)
+static void hopperBet(struct Hopper* P) {
+	for (unsigned i = 0; i < 2; ++i) {
+		uint32_t bet = hopperWord(P, 4 + 4 * i), *first = &P->credit[i], *other = &P->credit[1 - i];
+		if (*first >= bet) {
+			*first -= bet;
+		} else {
+			uint32_t rest = bet - *first;
+			*first = 0;
+			*other = *other > rest ? *other - rest : 0;
+		}
+	}
+	uint32_t premium = hopperWord(P, 12);
+	P->premium = P->premium > premium ? P->premium - premium : 0;
+}
+
+static void hopper14438Message(struct DC* dc) {
+	struct Hopper* P = &dc->board.hopper;
+	uint32_t w[0x1EA] = { 0 };
+	switch (P->message[1]) {
+	case 0x40:
+		w[0] = 0x00010001;
+		w[1] = 3;
+		hopperSend(dc, 0x20, w, 4);
+		break;
+	case 0x41: {
+		uint8_t currency = P->length > 8 ? P->message[8] : 0;
+		if (currency != P->currency) {
+			hopper14438Currency(P, currency);
+		}
+		w[0] = P->gameNumber;
+		w[4] = hopperSettings(P, 0);
+		w[5] = hopperSettings(P, 1);
+		w[7] = P->maxPay;
+		w[8] = P->maxCredit;
+		w[9] = P->size;
+		w[10] = P->maxBet;
+		w[11] = P->minBet;
+		w[12] = P->addBet;
+		w[13] = P->currency;
+		hopperCredits(P, w + 14);
+		w[0x2D] = P->won;
+		w[0x32] = P->paid;
+		w[0x33] = HOPPER_FLOAT;
+		w[0x37] = 0x80;  // the data port's protocol on for good
+		const uint32_t* d = hopper14438Default(P->currency);
+		w[0x1C0] = d[0];
+		w[0x1C1] = d[1];
+		memcpy(w + 0x1C3, d + 2, 6 * sizeof(uint32_t));
+		memcpy(w + 0x1C9, hopper14438Ranges[P->currency == 5 ? 2 : P->currency < 5 ? P->currency : 2], 23 * sizeof(uint32_t));
+		w[0x1E9] = 1;  // ready
+		hopperSend(dc, 0x21, w, 0x1EA);
+		P->started = 1;
+		break;
+	}
+	case 0x42:
+		hopperSend(dc, 0x22, w, 4);
+		break;
+	case 0x43:
+		hopperBet(P);
+		P->won = P->paid = 0;
+		w[0] = ++P->gameNumber;
+		hopperCredits(P, w + 4);
+		hopperSend(dc, 0x23, w, 0x1F);
+		break;
+	case 0x44:
+		w[0] = P->gameNumber;
+		hopperCredits(P, w + 1);
+		w[27] = 2;
+		hopperSend(dc, 0x24, w, 0x1E);
+		break;
+	case 0x45:
+		hopperSend(dc, 0x25, w, 0x3C);
+		break;
+	case 0x4B:
+		if (P->length == 0x2C) {
+			P->freePlay = P->message[4] & 1;
+			P->autoPayOut = P->message[5] & 1;
+			P->twoWay = P->message[6] & 1;
+			P->rate = P->message[7];
+			P->autoExchange = P->message[8] & 1;
+			P->discrimination = P->message[9] & 1;
+			P->base = P->message[10];
+			P->betButton = P->message[11] & 1;
+			P->maxPay = hopperWord(P, 16);
+			P->maxCredit = hopperWord(P, 20);
+			P->size = hopperWord(P, 24);
+			P->maxBet = hopperWord(P, 28);
+			P->minBet = hopperWord(P, 32);
+			P->addBet = hopperWord(P, 36);
+		}
+		w[0] = hopperSettings(P, 0);
+		w[1] = hopperSettings(P, 1);
+		w[3] = P->maxPay;
+		w[4] = P->maxCredit;
+		w[5] = P->size;
+		w[6] = P->maxBet;
+		w[7] = P->minBet;
+		w[8] = P->addBet;
+		w[9] = P->currency;
+		hopperSend(dc, 0x2B, w, 0xA);
+		break;
+	default:
+		break;  // (4A the switches, 61 and 62 acknowledgements)
+	}
 }
 
 static void hopperMessage(struct DC* dc) {
@@ -168,19 +354,7 @@ static void hopperMessage(struct DC* dc) {
 		hopperSend(dc, 0x11, w, 3);
 		break;
 	case 0x22: {
-		// the bets: on credit 0 (the rest from credit 1), on credit 1 (the rest from credit 0), and premium
-		for (unsigned i = 0; i < 2; ++i) {
-			uint32_t bet = hopperWord(P, 4 + 4 * i), *first = &P->credit[i], *other = &P->credit[1 - i];
-			if (*first >= bet) {
-				*first -= bet;
-			} else {
-				uint32_t rest = bet - *first;
-				*first = 0;
-				*other = *other > rest ? *other - rest : 0;
-			}
-		}
-		uint32_t premium = hopperWord(P, 12);
-		P->premium = P->premium > premium ? P->premium - premium : 0;
+		hopperBet(P);
 		P->won = P->paid = 0;
 		w[0] = ++P->gameNumber;
 		hopperCredits(P, w + 3);
@@ -261,9 +435,15 @@ static void hopperByte(struct DC* dc, uint8_t byte) {
 			sum = (uint8_t) (sum + P->message[i]);
 		}
 		uint8_t command = P->message[1];
-		if (sum == P->message[P->length - 1] && command >= 0x20 && command <= 0x32 && (P->kind || command == 0x20)) {
-			P->kind = HOPPER_SWP;
-			hopperMessage(dc);
+		if (sum == P->message[P->length - 1]) {
+			if (!P->kind) {
+				P->kind = command == 0x20 ? HOPPER_SWP : command == 0x40 || command == 0x41 ? HOPPER_14438 : 0;
+			}
+			if (P->kind == HOPPER_SWP && command >= 0x20 && command <= 0x32) {
+				hopperMessage(dc);
+			} else if (P->kind == HOPPER_14438 && ((command >= 0x40 && command <= 0x4B) || command == 0x61 || command == 0x62)) {
+				hopper14438Message(dc);
+			}
 		}
 		P->length = 0;
 	}
@@ -282,8 +462,9 @@ static bool hopperFrame(struct DC* dc) {
 		return false;
 	}
 	P->credit[0] += 100;
-	uint32_t w[7] = { 0 };
-	hopperCredits(P, w + 2);
-	hopperSend(dc, 0x01, w, 7);
+	uint32_t w[8] = { 0 };
+	unsigned at = P->kind == HOPPER_14438;
+	hopperCredits(P, w + 2 + at);
+	hopperSend(dc, 0x01, w, 7 + at);
 	return true;
 }
