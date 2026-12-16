@@ -55,6 +55,7 @@ enum {
 #define MAPLE_FUNCTION_STORAGE 0x02000000u     // FT1
 #define MAPLE_FUNCTION_LCD 0x04000000u         // FT2
 #define MAPLE_FUNCTION_TIMER 0x08000000u       // FT3
+#define MAPLE_FUNCTION_MICROPHONE 0x10000000u  // FT4
 #define MAPLE_FUNCTION_KEYBOARD 0x40000000u    // FT6
 #define MAPLE_FUNCTION_GUN 0x80000000u         // FT7
 #define MAPLE_FUNCTION_VIBRATION 0x00010000u   // FT8
@@ -176,6 +177,10 @@ static const struct MapleIdentity maplePackIdentity = {
 };
 static const struct MapleIdentity mapleFishingIdentity = {
 	{ 0, 0, 0x01, 0, 0x02, 0x01, 0, 0 }, 0xFF, 0, "Dreamcast Fishing Controller", 600, 2400, "Version 1.003,1998/12/01,315-6125-AJ ,"
+};
+// The microphone, as Flycast's notes have it (its name, current and definition block)
+static const struct MapleIdentity mapleMicrophoneIdentity = {
+	{ 0, 0, 0, 0x10, 0, 0, 0, 0xF0 }, 0xFF, 0, "MicDevice for Dreameye", 300, 300, ""
 };
 #define MAPLE_FISHING_UNIT 0x10
 
@@ -583,6 +588,50 @@ static void mapleResetDevice(struct MaplePort* P) {
 static void mapleResetSocket(struct MapleSocket* K) {
 	mapleVibrationReset(&K->vibration, &maplePackMotors);
 	mapleVmuReset(&K->vmu);
+	K->microphone = (struct MapleMicrophone) { .gain = 0x0F };
+}
+
+// ---- The microphone: its one command (H'0F, the function then a subcommand, its parameter and two
+// more bytes, from Flycast's notes): 1 the samples taken since the last (the status, gain, 0 and their
+// count, at most 240, then 16-bit samples), 2 its basic control (bit 7 sampling, bits 2-3 the rate: 1
+// for 8 kHz), 3 the gain; 4 and 5 taken. There's no sound to hear: its samples are silence.
+
+enum { MAPLE_MICROPHONE_COMMAND = 0x0F, MAPLE_MICROPHONE_MOST = 240 };
+
+static uint32_t mapleMicrophone(struct MapleMicrophone* C, const uint32_t* data, unsigned size, uint32_t* reply, unsigned* length, uint64_t now) {
+	if (size < 2) {
+		return MAPLE_REPLY_AGAIN;
+	}
+	uint8_t sub = (uint8_t) data[1], parameter = (uint8_t) (data[1] >> 8);
+	switch (sub) {
+	case 1: {
+		C->gain = parameter;
+		unsigned count = 0;
+		if (C->sampling && now > C->sampled) {
+			uint64_t rate = C->slow ? 8000 : 11025;
+			uint64_t due = (now - C->sampled) * rate / MAPLE_CPU_HZ;
+			count = due > MAPLE_MICROPHONE_MOST ? MAPLE_MICROPHONE_MOST : (unsigned) due;
+			C->sampled = due > MAPLE_MICROPHONE_MOST ? now : C->sampled + due * MAPLE_CPU_HZ / rate;
+		}
+		reply[1] = MAPLE_FUNCTION_MICROPHONE;
+		reply[2] = (uint32_t) ((C->sampling << 2) | C->slow) | (uint32_t) C->gain << 8 | (uint32_t) count << 24;
+		unsigned words = (count + 1) / 2;
+		memset(reply + 3, 0, words * 4);
+		*length = 2 + words;
+		return MAPLE_REPLY_DATA;
+	}
+	case 2:
+		C->slow = ((parameter >> 2) & 3) == 1;
+		if ((parameter >> 7) != C->sampling) {
+			C->sampling = parameter >> 7;
+			C->sampled = now;
+		}
+		return MAPLE_REPLY_OK;
+	case 3: C->gain = parameter; return MAPLE_REPLY_OK;
+	case 4:
+	case 5: return MAPLE_REPLY_OK;
+	default: return MAPLE_REPLY_BAD_FUNCTION;
+	}
 }
 
 static void mapleResetPort(struct MaplePort* P) {
@@ -740,7 +789,8 @@ static unsigned mapleAnswer(struct Maple* M, unsigned port, const uint32_t* fram
 		self = port << 6 | 0x20 | mapleUnits(P);
 	} else if ((to == 1 || to == 2) && to - 1 < K->sockets && P->socket[to - 1].device != MAPLE_EMPTY) {
 		socket = &P->socket[to - 1];
-		identity = socket->device == MAPLE_VMU ? &mapleVmuIdentity : &maplePackIdentity;
+		identity = socket->device == MAPLE_VMU ? &mapleVmuIdentity
+		         : socket->device == MAPLE_MICROPHONE ? &mapleMicrophoneIdentity : &maplePackIdentity;
 		self = port << 6 | to;
 	} else if (to == MAPLE_FISHING_UNIT && P->device == MAPLE_FISHING) {
 		identity = &mapleFishingIdentity;
@@ -761,6 +811,10 @@ static unsigned mapleAnswer(struct Maple* M, unsigned port, const uint32_t* fram
 			mapleResetDevice(P);
 		}
 		code = MAPLE_REPLY_OK;
+	} else if (socket && socket->device == MAPLE_MICROPHONE) {
+		code = command != MAPLE_MICROPHONE_COMMAND ? MAPLE_REPLY_BAD_COMMAND
+		     : size < 1 || data[0] != MAPLE_FUNCTION_MICROPHONE ? MAPLE_REPLY_BAD_FUNCTION
+		     : mapleMicrophone(&socket->microphone, data, size, reply, &length, now);
 	} else if (command < MAPLE_GET_CONDITION || command > MAPLE_SET_CONDITION) {
 		code = MAPLE_REPLY_BAD_COMMAND;
 	} else if (size < 1 || !data[0] || (data[0] & (data[0] - 1)) || !(data[0] & mapleFunctions(identity))) {

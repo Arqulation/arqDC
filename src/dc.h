@@ -163,8 +163,18 @@ void dcSetSystem(struct DC* dc, int system);
 // (romset.h's BOARD_*), key and ID, and the NAOMI's MIE's boot ROM (2 KB, kept by the caller).
 void dcInsertCart(struct DC* dc, const uint8_t* rom, uint32_t size, int board, uint32_t key, uint32_t id, const uint8_t* mieRom);
 // Whether the NAOMI's cabinet has an encoder board (837-13938, for rotary controls) at the far end of
-// its JVS line, before the usual I/O board (romset.h's BOARD_CONTROLS_ROTARY); none unless told.
-void dcSetEncoderBoard(struct DC* dc, bool fitted);
+// its JVS line, before the usual I/O board: 0, MIE_ENCODERS (romset.h's BOARD_CONTROLS_ROTARY) or
+// MIE_TURNTABLES (BOARD_CONTROLS_TURNTABLE); none unless told.
+void dcSetEncoderBoard(struct DC* dc, unsigned kind);
+// Whether the cabinet has a floor mat on its I/O board (romset.h's BOARD_CONTROLS_FLOOR_MAT)
+void dcSetFloorMat(struct DC* dc, bool fitted);
+// Which magnetic card reader/writer is on the CPU's serial port (board.h's KART_CR1231R for romset.h's
+// BOARD_CONTROLS_KART, KART_CRP1231BR for BOARD_CONTROLS_DRIVE_CARDS, 0 none), and the player's card
+// (dcKartCardSize() bytes, NULL for none) it takes when the game reads one. dcKartCard() is that card as
+// the game last wrote it (*changed: written since asked), NULL when it has never been.
+void dcSetKartCards(struct DC* dc, unsigned kind, const uint8_t* card);
+size_t dcKartCardSize(unsigned kind);
+const uint8_t* dcKartCard(struct DC* dc, bool* changed);
 // The NAOMI's EEPROMs (which: 0 the main board's, 1 the MIE's, 128 bytes each, the main board's 16-bit
 // words little-endian; 2 the cartridge's X76F100, 132 bytes as MAME keeps it): what they start with, and
 // what they hold now (*changed: written since asked)

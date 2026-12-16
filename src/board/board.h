@@ -111,6 +111,21 @@ struct Hopper {
 	uint8_t message[512];
 };
 
+// A magnetic card reader/writer on the CPU's serial port (kartcards.inc): which the cabinet has (0 none,
+// KART_CR1231R the kart cabinet's, KART_CRP1231BR the driving cabinets' with its dispenser), whether a
+// card is in, whether the frontend has the player's card (and whether the game wrote it since asked),
+// whether the shutter is open, the command coming in and the one waiting for its answer, and the card
+// (one track of KART_TRACK bytes on the first, three on the second)
+enum { KART_TRACK = 69, KART_CR1231R = 1, KART_CRP1231BR = 2 };
+struct KartCards {
+	uint8_t present, inserted, saved, changed;
+	uint8_t open, spare;
+	uint16_t length, waiting;
+	uint8_t in[256];
+	uint8_t command[256];
+	uint8_t data[3 * KART_TRACK];
+};
+
 // A NAOMI cabinet's card reader/writers (cards.inc), one on each of Maple ports B and C: whether the
 // cabinet has them, and for each its card's 128 bytes, whether one is in and locked, and whether the
 // next read gives the whole card (a D4 came since the last D0) or its serial number alone
@@ -160,6 +175,8 @@ struct Board {
 	// What the CPU's serial port has yet to receive, and the hopper board on it
 	struct BoardSerial serial;
 	struct Hopper hopper;
+	// or the kart cabinet's card reader on it
+	struct KartCards kart;
 };
 
 // The cartridge as loaded: not part of the machine's state

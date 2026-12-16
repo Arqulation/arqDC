@@ -195,7 +195,7 @@ static bool setDevice(struct DC* dc, const char* arg) {
 }
 
 static bool setSocket(struct DC* dc, const char* arg) {
-	static const char* const kinds[MAPLE_SOCKET_DEVICES] = { "empty", "vmu", "pack" };
+	static const char* const kinds[MAPLE_SOCKET_DEVICES] = { "empty", "vmu", "pack", "mic" };
 	unsigned port, socket;
 	const char* is = strchr(arg, '=');
 	if (!is || !portName(arg, &port, &socket)) {
@@ -458,7 +458,20 @@ int main(int argc, char** argv) {
 		dcSetSystem(dc, set.system);
 		dcLoadBios(dc, set.bios, set.biosSize);
 		dcInsertCart(dc, set.rom, (uint32_t) set.romSize, set.board, set.key, set.id, set.mie);
-		dcSetEncoderBoard(dc, set.controls == BOARD_CONTROLS_ROTARY);
+		dcSetEncoderBoard(dc, set.controls == BOARD_CONTROLS_ROTARY ? MIE_ENCODERS
+		                      : set.controls == BOARD_CONTROLS_TURNTABLE ? MIE_TURNTABLES : 0);
+		dcSetKartCards(dc, set.controls == BOARD_CONTROLS_KART ? KART_CR1231R
+		                    : set.controls == BOARD_CONTROLS_DRIVE_CARDS ? KART_CRP1231BR : 0, NULL);
+		dcSetFloorMat(dc, set.controls == BOARD_CONTROLS_FLOOR_MAT);
+		if (set.controls == BOARD_CONTROLS_MICROPHONE) {
+			dcSetDevice(dc, 1, MAPLE_CONTROLLER);
+			dcSetSocket(dc, 1, 0, MAPLE_MICROPHONE);
+		}
+		// the analog controls at rest (a wheel or stick centred, a pedal released)
+		for (unsigned c = 0; c < 8; ++c) {
+			uint8_t a = (uint8_t) (set.analog >> (8 * c));
+			dc->arcadeIn.analog[c] = a ? boardAnalog(a, 0) : 0x8000;
+		}
 		if (set.eeprom && set.eepromSize == 128) {
 			// MAME's file is big-endian words
 			uint8_t e[128];

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # mamesets.py MAME_SEGA_DIR OUT: the arcade sets' table (src/board/sets.inc) from MAME's Atomiswave and
 # NAOMI drivers (dc_atomiswave.cpp and naomi.cpp, LGPL-2.1+): for each set the ROMs it loads, where, and
-# how, by CRC-32; its board and key; the BIOS files of each system. Neither titles nor set names go into
-# the table: a set is found by the CRCs its zip holds.
+# how, by CRC-32; its board and key; a GD-ROM set's disc image's name; the BIOS files of each system.
+# Neither titles nor set names go into the table: a set is found by the CRCs its zip holds.
 #
 # The ROM macros are read as MAME's romload does: ROM_REGION opens a region, ROM_LOAD and its forms load
 # a file into it (ROM_CONTINUE goes on with the file's next part, ROM_RELOAD loads it again), ROM_COPY
@@ -27,11 +27,26 @@ MACHINES = {
 # The controls, from the machine and its input ports
 CONTROLS = {'aw1w': 'WHEEL', 'aw4c': 'FOUR', 'naomim2_gun': 'GUN', 'naomim2_kb': 'KEYBOARD',
             'naomigd_kb': 'KEYBOARD', 'naomim1_hop': 'HOPPER'}
+# The kart cabinets with a magnetic card reader/writer on the CPU's serial port (Flycast's notes), and
+# the driving cabinets with the card reader/writer/dispenser there (the GD-ROM sets and their clones)
+KART = {'clubkrt', 'clubkrta', 'clubkrtc', 'clubkrto'}
+# a Dreamcast controller with a microphone on Maple port B (Flycast's notes)
+MICROPHONE = {'kingrt66'}
+# a floor mat on the I/O board (Flycast's notes)
+FLOOR_MAT = {'soulsurf'}
+DRIVE_CARDS = {'initd', 'initdexp', 'initdv2j', 'initdv3j', 'initdv3e', 'inidv3cy'}
+# The NAOMI's analog channels: what each input's ports A0-A7 are (PORT_INCLUDE followed, a later port
+# of the same name in place of an earlier one), a byte each in the table: the kind (romset.h's
+# BOARD_ANALOG_*), H'10 the second player's, H'20 reversed
+ANALOG = {'IPT_PADDLE': 'WHEEL', 'IPT_PEDAL': 'ACCEL', 'IPT_PEDAL2': 'BRAKE', 'IPT_AD_STICK_X': 'X', 'IPT_AD_STICK_Y': 'Y',
+          'IPT_AD_STICK_Z': 'Z', 'IPT_LIGHTGUN_X': 'GUN_X', 'IPT_LIGHTGUN_Y': 'GUN_Y'}
+ANALOG_CODE = {'WHEEL': 1, 'ACCEL': 2, 'BRAKE': 3, 'X': 4, 'Y': 5, 'Z': 6, 'GUN_X': 7, 'GUN_Y': 8}
 # The cabinets with an 837-13938 encoder board before the 837-13551, as the driver's notes on the games
 # say (its machines don't). A medal game among them keeps its hopper: the hopper board is found by the
 # protocol the game speaks to it.
-ROTARY = {'otrigger', 'crackndj', 'crakndj2', 'shootpl', 'shootplm', 'shootplmp', 'kick4csh', 'dygolf',
-          'dygolfp'}
+ROTARY = {'otrigger', 'shootpl', 'shootplm', 'shootplmp', 'kick4csh', 'dygolf', 'dygolfp'}
+# the encoder board's first and third encoders on two turntables a motor turns
+TURNTABLE = {'crackndj', 'crakndj2'}
 
 
 def clean(text):
@@ -101,7 +116,7 @@ def sets(text):
     for m in re.finditer(r'ROM_START\s*\(\s*(\w+)\s*\)(.*?)ROM_END', text, re.S):
         name, body = m.group(1), m.group(2)
         regions, roms, params, biosRegions = {}, [], {}, {}
-        region, last = None, None
+        region, last, disk = None, None, None
         for macro, a in calls(body):
             p = args(a)
             if macro == 'ROM_SYSTEM_BIOS':
@@ -142,10 +157,50 @@ def sets(text):
             elif macro == 'ROM_COPY':
                 roms.append(dict(region=region, crc=0, offset=number(p[2]), length=number(p[3]), source=number(p[1]),
                                  how='COPY', bios=None, src=p[0].strip('"')))
+            elif macro == 'DISK_REGION':
+                region = p[0].strip('"')
+            elif (macro == 'DISK_IMAGE_READONLY' or macro == 'DISK_IMAGE') and region == 'gdrom':
+                disk = p[0].strip('"')  # (the GD-ROM's; a set may have another disk, a motion seat's)
             elif macro == 'ROM_PARAMETER':
                 params[p[0].strip('"').lstrip(':')] = p[1].strip('"')
-        found[name] = dict(regions=regions, roms=roms, params=params, biosRegions=biosRegions)
+        found[name] = dict(regions=regions, roms=roms, params=params, biosRegions=biosRegions, disk=disk)
     return found
+
+
+def inputs(text):
+    blocks = {}
+    for m in re.finditer(r'INPUT_PORTS_START\s*\(\s*(\w+)\s*\)(.*?)INPUT_PORTS_END', text, flags=re.S):
+        blocks[m.group(1)] = m.group(2)
+
+    def ports(name, seen=()):
+        out = {}
+        if name not in blocks or name in seen:
+            return out
+        port = None
+        for line in blocks[name].split('\n'):
+            inc = re.search(r'PORT_INCLUDE\s*\(\s*(\w+)\s*\)', line)
+            if inc:
+                out.update(ports(inc.group(1), seen + (name,)))
+                continue
+            start = re.search(r'PORT_START\s*\(\s*"(\w+)"\s*\)', line)
+            if start:
+                port = start.group(1)
+                if re.fullmatch(r'A[0-7]', port):
+                    out[port] = 0
+                continue
+            if port and re.fullmatch(r'A[0-7]', port) and not out[port]:
+                kind = re.search(r'\b(IPT_\w+)', line)
+                if kind and kind.group(1) in ANALOG:
+                    player = re.search(r'PORT_PLAYER\s*\(\s*(\d)', line)
+                    out[port] = (ANALOG_CODE[ANALOG[kind.group(1)]] | (0x10 if player and player.group(1) == '2' else 0)
+                                 | (0x20 if 'PORT_REVERSE' in line else 0))
+        return out
+
+    layout = {}
+    for name in blocks:
+        p = ports(name)
+        layout[name] = sum(p.get('A%d' % c, 0) << (8 * c) for c in range(8))
+    return layout
 
 
 def games(text):
@@ -157,9 +212,12 @@ def games(text):
 
 
 rows = []
+layouts = {}
 for f in ('dc_atomiswave.cpp', 'naomi.cpp'):
     text = read(src + '/' + f)
     s, g = sets(text), games(text)
+    if f == 'naomi.cpp':
+        layouts = inputs(clean(text))
     for name, d in s.items():
         if name not in g:
             continue
@@ -204,6 +262,17 @@ for f, name, d, game in rows:
     controls = CONTROLS.get(game['input'], CONTROLS.get(machine, 'STICKS'))
     if name in ROTARY or game['parent'] in ROTARY:
         controls = 'ROTARY'
+    if name in TURNTABLE or game['parent'] in TURNTABLE:
+        controls = 'TURNTABLE'
+    if name in KART:
+        controls = 'KART'
+    if name in DRIVE_CARDS or game['parent'] in DRIVE_CARDS:
+        controls = 'DRIVE_CARDS'
+    if name in MICROPHONE or game['parent'] in MICROPHONE:
+        controls = 'MICROPHONE'
+    if name in FLOOR_MAT or game['parent'] in FLOOR_MAT:
+        controls = 'FLOOR_MAT'
+    analog = layouts.get(game['input'], 0) if system != 'ATOMISWAVE' else 0
     size, fill = d['regions'].get('rom_board', (0, 0))
     params = d['params']
     key = params.get('rom_board:key') or params.get('rom_board:segam2crypt:key') or '0'
@@ -214,7 +283,7 @@ for f, name, d, game in rows:
         if not region or region == 'BIOS':
             continue
         romlist.append((region, r))
-    table.append(dict(system=system, board=board, controls=controls, size=size, fill=fill, key=int(key, 16) & 0xFFFFFFFF,
+    table.append(dict(system=system, board=board, controls=controls, analog=analog, disk=d['disk'], size=size, fill=fill, key=int(key, 16) & 0xFFFFFFFF,
                       id=int(rid, 16) & 0xFFFFFFFF, first=first, count=len(romlist) - first, root=root(name)))
 
 # the same BIOS file listed by several BIOS sets goes in once per system
@@ -247,7 +316,8 @@ with open(out, 'w') as o:
         o.write(rom(region, r).replace('\t{', '\t{ 0,', 1))
     o.write('};\n\nstatic const struct BoardSet boardSets[] = {\n')
     for t in table:
-        o.write('\t{ DC_SYSTEM_%s, BOARD_%s, BOARD_CONTROLS_%s, 0x%02X, %d, 0x%08X, 0x%08X, 0x%08X, %d, %d },\n' % (
-            t['system'], t['board'], t['controls'], t['fill'], t['root'], t['size'], t['key'], t['id'], t['first'], t['count']))
+        o.write('\t{ DC_SYSTEM_%s, BOARD_%s, BOARD_CONTROLS_%s, 0x%02X, %d, 0x%08X, 0x%08X, 0x%08X, %d, %d, 0x%016X, %s },\n' % (
+            t['system'], t['board'], t['controls'], t['fill'], t['root'], t['size'], t['key'], t['id'], t['first'], t['count'],
+            t['analog'], '"%s"' % t['disk'] if t['disk'] else 'NULL'))
     o.write('};\n')
 print('%d sets, %d ROM entries, %d BIOS entries' % (len(table), len(romlist), len(blist)))

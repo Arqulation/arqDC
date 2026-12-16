@@ -40,7 +40,7 @@ endif()
 
 # Disc images (src/disc): GD-ROM and CD images, with Arqulators' disc library (CHDs with libchdr, zips
 # read in place, CD images)
-add_library(arq_dc_disc STATIC src/disc/gdimage.c src/board/romset.c)
+add_library(arq_dc_disc STATIC src/disc/gdimage.c src/board/romset.c src/board/gdrom.c)
 target_include_directories(arq_dc_disc PUBLIC src)
 target_link_libraries(arq_dc_disc PUBLIC arqulators-disc miniz)
 # (the arcade sets' zips are read with miniz)

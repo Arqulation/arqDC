@@ -70,6 +70,10 @@ static void cardsFit(struct DC* dc) {
 	} else {
 		memcpy(h, C->rom, sizeof(h));
 	}
+	// The beetle card cabinets' card dispenser, on the I/O board (mie.c): the card games' and the
+	// earlier ones' that sold cards without the readers
+	dc->board.mie.dispenser = !memcmp(h + 0x30, "MKG TKOB", 8) || !memcmp(h + 0x30, "MUSHIKING", 9) ||
+	                          !memcmp(h + 0x30, "MUSHIUSA '04 1ST VER0.900-", 26);
 	if (memcmp(h + 0x30, "MKG TKOB", 8)) {
 		return;
 	}

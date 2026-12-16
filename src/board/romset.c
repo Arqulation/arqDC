@@ -9,6 +9,7 @@
 
 #include "board/romset.h"
 #include "board/m4.h"
+#include "board/gdrom.h"
 
 #include "board/board.h"
 #include "miniz.h"
@@ -37,6 +38,8 @@ struct BoardSet {
 	uint8_t system, board, controls, fill, biosSet;
 	uint32_t size, key, id;
 	uint16_t first, count;
+	uint64_t analog;
+	const char* disk;  // a GD-ROM set's disc image's name, NULL for others
 };
 
 struct BoardBiosRegion {
@@ -394,6 +397,97 @@ static unsigned boardHeaderRegions(const struct BoardImage* image) {
 	return memcmp(h, "NAOMI", 5) && memcmp(h, "Naomi2", 6) ? 0 : h[0x428];
 }
 
+// Whether two sets are made of the same files (a GD-ROM set's revisions share their PIC, and differ in
+// their discs)
+static bool boardSameFiles(const struct BoardSet* a, const struct BoardSet* b) {
+	if (a->count != b->count) {
+		return false;
+	}
+	for (unsigned i = 0; i < a->count; ++i) {
+		if (boardRoms[a->first + i].crc != boardRoms[b->first + i].crc) {
+			return false;
+		}
+	}
+	return true;
+}
+
+// A GD-ROM set's program: its disc image (<disc>.chd in a folder named as the zip, as MAME keeps it, or
+// beside the zip), of this set or of another made of the same files whose disc is there, decrypted with
+// its PIC's key into the cartridge's place. The board then reads it as a ROM board does.
+static bool boardGdrom(const char* path, int found, struct BoardImage* image, char* error, size_t errorSize) {
+	char base[4096];
+	snprintf(base, sizeof(base), "%s", path);
+	char* dot = strrchr(base, '.');
+	char* slash = strrchr(base, '/');
+	if (dot && (!slash || dot > slash)) {
+		*dot = 0;
+	}
+	char beside[4096];
+	snprintf(beside, sizeof(beside), "%s", path);
+	slash = strrchr(beside, '/');
+	if (slash) {
+		slash[1] = 0;
+	} else {
+		beside[0] = 0;
+	}
+	const char* disk = NULL;
+	char disc[4096 + 64] = "";
+	for (int pass = 0; pass < 2 && !disk; ++pass) {
+		for (unsigned k = 0; k < BOARD_SETS && !disk; ++k) {
+			const struct BoardSet* t = &boardSets[pass ? k : (unsigned) found];
+			if (!t->disk || (pass && !boardSameFiles(t, &boardSets[found]))) {
+				continue;
+			}
+			for (int where = 0; where < 2 && !disk; ++where) {
+				snprintf(disc, sizeof(disc), where ? "%s%s.chd" : "%s/%s.chd", where ? beside : base, t->disk);
+				FILE* f = fopen(disc, "rb");
+				if (f) {
+					fclose(f);
+					disk = t->disk;
+				}
+			}
+			if (!pass) {
+				break;
+			}
+		}
+	}
+	// or in another set's folder beside it (a clone's disc in its parent's, as MAME finds it)
+	const char* own = boardSets[found].disk;
+	DIR* d = own && !disk ? opendir(beside[0] ? beside : ".") : NULL;
+	for (struct dirent* e; d && !disk && (e = readdir(d));) {
+		if (e->d_name[0] == '.') {
+			continue;
+		}
+		snprintf(disc, sizeof(disc), "%s%s/%s.chd", beside, e->d_name, own);
+		FILE* f = fopen(disc, "rb");
+		if (f) {
+			fclose(f);
+			disk = own;
+		}
+	}
+	if (d) {
+		closedir(d);
+	}
+	if (!disk) {
+		snprintf(error, errorSize, "No GD-ROM image: %s.chd goes in a folder named as the zip.", boardSets[found].disk ? boardSets[found].disk : "?");
+		return false;
+	}
+	if (!image->pic) {
+		snprintf(error, errorSize, "The set has no PIC dump, which holds its GD-ROM's key.");
+		return false;
+	}
+	uint8_t* rom;
+	size_t size;
+	if (!gdromLoad(disc, image->pic, image->picSize, &rom, &size, error, errorSize)) {
+		return false;
+	}
+	free(image->rom);
+	image->rom = rom;
+	image->romSize = size;
+	image->board = BOARD_ROM;
+	return true;
+}
+
 bool boardOpen(const char* path, const char* systemDir, struct BoardImage* image, char* error, size_t errorSize) {
 	memset(image, 0, sizeof(*image));
 	struct Places places = { 0 };
@@ -412,6 +506,7 @@ bool boardOpen(const char* path, const char* systemDir, struct BoardImage* image
 	image->system = set->system;
 	image->board = set->board;
 	image->controls = set->controls;
+	image->analog = set->analog;
 	image->key = set->key;
 	image->id = set->id;
 	// the folder beside it, then the system folder (and its own folders for each system's BIOS)
@@ -488,6 +583,12 @@ bool boardOpen(const char* path, const char* systemDir, struct BoardImage* image
 			free(file);
 		}
 	}
+	// the GD-ROM board's program, from its disc
+	if (image->board == BOARD_GD && !boardGdrom(path, s, image, error, errorSize)) {
+		placesFree(&places);
+		boardClose(image);
+		return false;
+	}
 	// the M4 board's subkeys, from its PIC's readout
 	if (image->board == BOARD_M4 && image->pic && image->picSize >= 0x5E8) {
 		const uint8_t* p = image->pic;
@@ -522,4 +623,15 @@ void boardClose(struct BoardImage* image) {
 	free(image->bdEeprom);
 	free(image->mie);
 	memset(image, 0, sizeof(*image));
+}
+
+uint16_t boardAnalog(uint8_t channel, int position) {
+	unsigned kind = channel & BOARD_ANALOG_KIND;
+	uint16_t v;
+	if (kind == BOARD_ANALOG_ACCEL || kind == BOARD_ANALOG_BRAKE) {
+		v = (uint16_t) (position <= 0 ? 0 : position * 2 + 1);
+	} else {
+		v = (uint16_t) (position + 0x8000);
+	}
+	return channel & BOARD_ANALOG_REVERSE ? (uint16_t) ~v : v;
 }

@@ -1084,12 +1084,15 @@ static void boardReset(struct DC* dc) {
 	struct X76f100 x76 = dc->board.x76;
 	struct CardRw cards = dc->board.cards;
 	struct Hopper hopper = dc->board.hopper;
-	uint8_t encoderBoard = dc->board.mie.encoderBoard;
+	struct KartCards kart = dc->board.kart;
+	uint8_t encoderBoard = dc->board.mie.encoderBoard, dispenser = dc->board.mie.dispenser, floorMat = dc->board.mie.floorMat;
 	memset(&dc->board, 0, sizeof(dc->board));
 	dc->board.cards = cards;  // (the cards stay in)
 	dc->board.hopper = hopper;  // (and the hopper board keeps its counts and settings)
 	dc->board.hopper.started = 0;
 	dc->board.hopper.length = 0;
+	dc->board.kart = kart;  // (the card reader keeps its card)
+	dc->board.kart.length = 0;
 	memcpy(dc->board.x76.data, x76.data, sizeof(x76.data));
 	dc->board.x76.changed = x76.changed;
 	dc->board.x76.cs = 1;
@@ -1098,6 +1101,8 @@ static void boardReset(struct DC* dc) {
 	eeprom93Reset(&dc->board.mainEeprom);
 	dc->board.mie.eeprom = mieEeprom;
 	dc->board.mie.encoderBoard = encoderBoard;  // (the cabinet's I/O boards stay)
+	dc->board.mie.dispenser = dispenser;
+	dc->board.mie.floorMat = floorMat;
 	mieReset(&dc->board.mie);
 	dc->board.elan.instance = dc->board.elan.gmp = dc->board.elan.lightModel = ELAN_NONE;
 	dc->board.elan.reg30 = 0x31;

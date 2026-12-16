@@ -111,6 +111,7 @@ static inline bool dcDiscRead(struct DC* dc, uint32_t fad, uint8_t* sector) {
 #include "board/board.inc"
 static uint64_t dcSerialByte(const struct DC* dc);
 #include "board/hopper.inc"
+#include "board/kartcards.inc"
 static inline uint32_t dcRead(struct DC* dc, uint32_t a, unsigned size);
 #include "board/elan.inc"
 
@@ -494,7 +495,13 @@ static inline uint8_t dcSerialIn(struct DC* dc) {
 }
 
 static inline void dcSerialOut(struct DC* dc, uint8_t byte) {
-	hopperByte(dc, byte);
+	if (dc->board.kart.present == KART_CRP1231BR) {
+		sanwaByte(dc, byte);
+	} else if (dc->board.kart.present) {
+		kartByte(dc, byte);
+	} else {
+		hopperByte(dc, byte);
+	}
 	if (dc->serialLength == DC_SERIAL_KEPT) {
 		memmove(dc->serial, dc->serial + 1, DC_SERIAL_KEPT - 1);
 		--dc->serialLength;
@@ -765,9 +772,38 @@ void dcSetSystem(struct DC* dc, int system) {
 	}
 }
 
-void dcSetEncoderBoard(struct DC* dc, bool fitted) {
-	dc->board.mie.encoderBoard = fitted;
+void dcSetEncoderBoard(struct DC* dc, unsigned kind) {
+	dc->board.mie.encoderBoard = (uint8_t) kind;
 	dc->board.mie.encAddress = 0xFF;
+}
+
+size_t dcKartCardSize(unsigned kind) {
+	return kind == KART_CRP1231BR ? 3 * KART_TRACK : KART_TRACK;
+}
+
+void dcSetFloorMat(struct DC* dc, bool fitted) {
+	dc->board.mie.floorMat = fitted;
+}
+
+void dcSetKartCards(struct DC* dc, unsigned kind, const uint8_t* card) {
+	struct KartCards* K = &dc->board.kart;
+	memset(K, 0, sizeof(*K));
+	K->present = (uint8_t) kind;
+	if (card && kind) {
+		memcpy(K->data, card, dcKartCardSize(kind));
+		K->saved = 1;
+		// the driving cabinet's player's card is in its reader from the start
+		K->inserted = kind == KART_CRP1231BR;
+	}
+}
+
+const uint8_t* dcKartCard(struct DC* dc, bool* changed) {
+	struct KartCards* K = &dc->board.kart;
+	if (changed) {
+		*changed = K->changed;
+		K->changed = 0;
+	}
+	return K->saved ? K->data : NULL;
 }
 
 void dcInsertCart(struct DC* dc, const uint8_t* rom, uint32_t size, int board, uint32_t key, uint32_t id, const uint8_t* mieRom) {

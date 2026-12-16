@@ -49,6 +49,10 @@ struct ArcadeInputs {
 
 enum { MIE_TBUF = 8, MIE_RAM = 0x8800, JVS_BUFFER = 512, MIE_REPLY = 256 };
 
+// The encoder boards a cabinet can have: rotary encoders, or two of them on turntables that a motor
+// turns while the I/O board's output 3 (H'10) is on
+enum { MIE_ENCODERS = 1, MIE_TURNTABLES = 2 };
+
 struct Mie {
 	struct Z80 z80;
 	// its RAM: H'7800-H'7FFF, then H'8000-H'FFFF
@@ -79,8 +83,14 @@ struct Mie {
 	uint8_t ioAddress, ioResets, ioOutputs, coinsBefore;
 	uint16_t ioCoins[2];
 	// The encoder board (837-13938) some cabinets have at the line's far end, before the 837-13551 (kept
-	// through resets): there or not, its address, the resets in a row, its outputs
+	// through resets): there or not (MIE_ENCODERS, MIE_TURNTABLES), its address, the resets in a row,
+	// its outputs
 	uint8_t encoderBoard, encAddress, encResets, encOutputs;
+	// The turntables' turning by their motor, and what the player's turning was when last read
+	int16_t platter[2], platterHeld[2];
+	// A card dispenser on the I/O board's switches (kept through resets), and whether the test switch
+	// was seen held at the last read; a floor mat on them (kept too)
+	uint8_t dispenser, dispenserTest, floorMat;
 	// Clocks owed and run, and the CPU's clock it has been run up to
 	int64_t owed;
 	uint64_t synced;

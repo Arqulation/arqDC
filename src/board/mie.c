@@ -200,11 +200,31 @@ static unsigned ioCommand(struct Mie* M, const struct ArcadeInputs* in, const ui
 	case 0x20:
 		// the switches: the system byte, then each player's
 		if (n >= 3 && s[1] <= 2 && s[2] <= 2) {
+			uint8_t system = in->system;
+			uint16_t players[2] = { in->players[0], in->players[1] };
+			if (M->dispenser) {
+				// A card dispenser's lines: the first player's start when it's ready, right when it's
+				// empty, the second's start when a card has jammed. It's kept stocked and ready, but
+				// for while the test switch is held (the BIOS's menu takes start with it); the switch
+				// itself shows from the read after it's first seen.
+				if (!(system & 0x80)) {
+					players[0] |= 0x8000;
+					M->dispenserTest = 0;
+				} else if (!M->dispenserTest) {
+					M->dispenserTest = 1;
+					system &= 0x7F;
+				}
+				players[0] &= ~0x0400;
+				players[1] &= ~0x8000;
+			}
+			if (M->floorMat) {
+				players[0] |= 0x0020;  // the mat's connected line, on the first player's fifth button
+			}
 			*o++ = 1;
-			*o++ = in->system;
+			*o++ = system;
 			for (unsigned p = 0; p < s[1]; ++p) {
 				for (unsigned b = 0; b < s[2]; ++b) {
-					*o++ = (uint8_t) (in->players[p] >> (8 * (1 - b)));
+					*o++ = (uint8_t) (players[p] >> (8 * (1 - b)));
 				}
 			}
 			took = 3;
@@ -320,8 +340,18 @@ static unsigned encCommand(struct Mie* M, const struct ArcadeInputs* in, const u
 		if (n >= 2 && s[1] <= 4) {
 			*o++ = 1;
 			for (unsigned c = 0; c < s[1]; ++c) {
-				*o++ = (uint8_t) ((uint16_t) in->rotary[c] >> 8);
-				*o++ = (uint8_t) in->rotary[c];
+				int16_t count = in->rotary[c];
+				if (M->encoderBoard == MIE_TURNTABLES && !(c & 1)) {
+					// a turntable: its motor turns it on while the player's hand isn't turning it
+					unsigned t = c / 2;
+					if ((M->ioOutputs & 0x10) && count == M->platterHeld[t]) {
+						M->platter[t] = (int16_t) (M->platter[t] - 10);
+					}
+					M->platterHeld[t] = count;
+					count = (int16_t) (count + M->platter[t]);
+				}
+				*o++ = (uint8_t) ((uint16_t) count >> 8);
+				*o++ = (uint8_t) count;
 			}
 			took = 2;
 		}
@@ -714,10 +744,12 @@ static void mieEnter(struct Mie* M, const uint8_t* rom, const struct ArcadeInput
 
 void mieReset(struct Mie* M) {
 	struct Eeprom93 eeprom = M->eeprom;
-	uint8_t encoderBoard = M->encoderBoard;
+	uint8_t encoderBoard = M->encoderBoard, dispenser = M->dispenser, floorMat = M->floorMat;
 	memset(M, 0, sizeof(*M));
 	M->eeprom = eeprom;
 	M->encoderBoard = encoderBoard;
+	M->dispenser = dispenser;
+	M->floorMat = floorMat;
 	M->encAddress = 0xFF;
 	eeprom93Reset(&M->eeprom);
 	M->gpioDir = 0xFF;

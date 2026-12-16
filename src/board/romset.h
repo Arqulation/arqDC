@@ -32,12 +32,20 @@ enum {
 	BOARD_CONTROLS_KEYBOARD,  // keyboards
 	BOARD_CONTROLS_HOPPER,    // a medal game's hopper
 	BOARD_CONTROLS_ROTARY,    // rotary encoders: an encoder board (837-13938) before the I/O board
+	BOARD_CONTROLS_KART,      // the kart cabinet: a magnetic card reader/writer on the CPU's serial port
+	BOARD_CONTROLS_TURNTABLE,  // the encoder board's first and third encoders on motor-driven turntables
+	BOARD_CONTROLS_DRIVE_CARDS,  // a card reader/writer/dispenser (Sanwa's CRP-1231BR) on the serial port
+	BOARD_CONTROLS_MICROPHONE,   // a Dreamcast controller with a microphone on Maple port B
+	BOARD_CONTROLS_FLOOR_MAT,    // a floor mat, connected, on the I/O board
 };
 
 struct BoardImage {
 	int system;    // DC_SYSTEM_*
 	int board;     // BOARD_*
 	int controls;  // BOARD_CONTROLS_*
+	// What the NAOMI's analog channels are, a byte each from the first's: the kind (BOARD_ANALOG_*),
+	// BOARD_ANALOG_P2 the second player's, BOARD_ANALOG_REVERSE read the other way round
+	uint64_t analog;
 	uint32_t key;  // the board's key (BOARD_AW, BOARD_M1, BOARD_M2; an M4's its PIC's two subkeys), 0, or all ones for an M2 board that has none
 	uint32_t id;   // the cartridge's ID word (the M2 and M4 boards report it), 0 for none
 	// The cartridge's ROM as the board sees it, romSize bytes
@@ -62,6 +70,15 @@ struct BoardImage {
 	unsigned files, missing;
 	uint32_t firstMissing;
 };
+
+enum {
+	BOARD_ANALOG_NONE, BOARD_ANALOG_WHEEL, BOARD_ANALOG_ACCEL, BOARD_ANALOG_BRAKE, BOARD_ANALOG_X, BOARD_ANALOG_Y, BOARD_ANALOG_Z,
+	BOARD_ANALOG_GUN_X, BOARD_ANALOG_GUN_Y,
+	BOARD_ANALOG_KIND = 0x0F, BOARD_ANALOG_P2 = 0x10, BOARD_ANALOG_REVERSE = 0x20,
+};
+// A channel of that kind's value as the board reads it, from a control's position: an axis's (wheel, stick,
+// gun) -32768 to 32767, a pedal's 0 (released) to 32767
+uint16_t boardAnalog(uint8_t channel, int position);
 
 // Whether path is a zip that holds an arcade set's files (the most files of any set).
 bool boardIsSet(const char* path);

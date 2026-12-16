@@ -37,7 +37,7 @@ enum {
 };
 
 // What a socket has
-enum { MAPLE_EMPTY, MAPLE_VMU, MAPLE_VIBRATION, MAPLE_SOCKET_DEVICES };
+enum { MAPLE_EMPTY, MAPLE_VMU, MAPLE_VIBRATION, MAPLE_MICROPHONE, MAPLE_SOCKET_DEVICES };
 
 // The controllers' buttons, a 1 for each pressed (the bus sends them inverted). The bits are FT0's: the
 // first 8 its first byte, the rest its second. A device sends only the ones it has. The gun's trigger
@@ -108,10 +108,18 @@ struct MapleVmu {
 	uint8_t alarm[4];
 };
 
+// The microphone: whether it's sampling, at 8 kHz (or 11.025), its amplifier's gain, and the CPU's clock
+// its samples have been taken up to
+struct MapleMicrophone {
+	uint8_t sampling, slow, gain, spare;
+	uint64_t sampled;
+};
+
 struct MapleSocket {
 	uint8_t device;  // MAPLE_EMPTY and the others
 	struct MapleVibration vibration;
 	struct MapleVmu vmu;
+	struct MapleMicrophone microphone;
 };
 
 // The most keys the keyboard keeps, in the order they went down; it sends 6
