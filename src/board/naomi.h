@@ -43,6 +43,8 @@ struct ArcadeInputs {
 	uint8_t coins;
 	uint8_t test, service;
 	uint16_t analog[8];
+	// The rotary encoders' counts (a cabinet with an 837-13938 board), as the frontend turns them
+	int16_t rotary[4];
 };
 
 enum { MIE_TBUF = 8, MIE_RAM = 0x8800, JVS_BUFFER = 512, MIE_REPLY = 256 };
@@ -76,6 +78,9 @@ struct Mie {
 	// The I/O board (837-13551): its address, the resets in a row, coin counters, outputs, coins seen
 	uint8_t ioAddress, ioResets, ioOutputs, coinsBefore;
 	uint16_t ioCoins[2];
+	// The encoder board (837-13938) some cabinets have at the line's far end, before the 837-13551 (kept
+	// through resets): there or not, its address, the resets in a row, its outputs
+	uint8_t encoderBoard, encAddress, encResets, encOutputs;
 	// Clocks owed and run, and the CPU's clock it has been run up to
 	int64_t owed;
 	uint64_t synced;

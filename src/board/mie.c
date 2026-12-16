@@ -12,7 +12,8 @@
 // test and service buttons and the EEPROM's data), H'08 their directions (a bit set: input), H'10-H'15
 // the JVS serial port's data, destination, line control and status, H'30 the interrupts enabled, H'50 the
 // Maple interrupt's level, H'70 those pending (an interrupt's vector is H'F2 + 2 x its level), H'90 the
-// JVS line's control (bit 0 falling: a message sent), H'91 its sense lines. A frame from Maple goes into
+// JVS line's control (bit 0 falling: a message sent), H'91 its sense lines (H'8C, bit 1 set once the board
+// nearest the MIE has its address). A frame from Maple goes into
 // the transfer buffer and raises the Maple interrupt; the program sets the control register's transmit
 // bit with its reply there, which goes back 20 us later. MAME's notes (mie.cpp) are the source, its
 // patch of the boot ROM's RAM test too, which the BIOS doesn't wait for after a reset.
@@ -262,8 +263,95 @@ static unsigned ioCommand(struct Mie* M, const struct ArcadeInputs* in, const ui
 	return took;
 }
 
+// ---- The encoder board (Sega's 837-13938): a player of 9 switches, 4 rotary encoders, 8 outputs. In the
+// cabinets that have one it sits at the line's far end, so it takes the first address. What it reports
+// is from Flycast's notes on the board.
+
+static const char encName[] = "SEGA ENTERPRISES,LTD.;837-13938 ENCORDER BD  ;Ver0.01;99/08";
+
+// As ioCommand(), for the encoder board
+static unsigned encCommand(struct Mie* M, const struct ArcadeInputs* in, const uint8_t* s, unsigned n, uint8_t** d, uint8_t resets) {
+	uint8_t* o = *d;
+	unsigned took = 0;
+	switch (s[0]) {
+	case 0xF0:
+		if (n >= 2 && s[1] == 0xD9) {
+			M->encResets = (uint8_t) (resets + 1);
+			if (M->encResets == 2) {
+				M->encAddress = 0xFF;
+				M->encResets = 0;
+				M->encOutputs = 0;
+			}
+			took = 2;
+		}
+		break;
+	case 0x10:
+		*o++ = 1;
+		memcpy(o, encName, sizeof(encName));
+		o += sizeof(encName);
+		took = 1;
+		break;
+	case 0x11: *o++ = 1; *o++ = 0x11; took = 1; break;
+	case 0x12: *o++ = 1; *o++ = 0x20; took = 1; break;
+	case 0x13: *o++ = 1; *o++ = 0x10; took = 1; break;
+	case 0x14: {
+		static const uint8_t features[] = { 0x01, 1, 9, 0, 0x04, 4, 0, 0, 0x12, 8, 0, 0, 0x00 };
+		*o++ = 1;
+		memcpy(o, features, sizeof(features));
+		o += sizeof(features);
+		took = 1;
+		break;
+	}
+	case 0x20:
+		// the system byte, then the player's switches (the first player's, as the other board has them)
+		if (n >= 3 && s[1] <= 1 && s[2] <= 2) {
+			*o++ = 1;
+			*o++ = in->system;
+			for (unsigned p = 0; p < s[1]; ++p) {
+				for (unsigned b = 0; b < s[2]; ++b) {
+					*o++ = (uint8_t) (in->players[0] >> (8 * (1 - b)));
+				}
+			}
+			took = 3;
+		}
+		break;
+	case 0x23:
+		// the encoders' counts, 16 bits each
+		if (n >= 2 && s[1] <= 4) {
+			*o++ = 1;
+			for (unsigned c = 0; c < s[1]; ++c) {
+				*o++ = (uint8_t) ((uint16_t) in->rotary[c] >> 8);
+				*o++ = (uint8_t) in->rotary[c];
+			}
+			took = 2;
+		}
+		break;
+	case 0x32:
+		if (n >= 2 && s[1] <= 1 && n >= 2u + s[1]) {
+			if (s[1]) {
+				M->encOutputs = s[2];
+			}
+			*o++ = 1;
+			took = 2u + s[1];
+		}
+		break;
+	case 0x38:
+		if (n >= 3 && s[1] <= 8) {
+			uint8_t m = (uint8_t) (0x80 >> s[1]);
+			M->encOutputs = s[2] == 0 ? M->encOutputs & ~m : s[2] == 1 ? M->encOutputs | m : M->encOutputs ^ m;
+			*o++ = 1;
+			took = 3;
+		}
+		break;
+	default:
+		return ~0u;
+	}
+	*d = o;
+	return took;
+}
+
 // A message on the line (decoded: destination, length, its commands): the reply (decoded too) in
-// M->jvsRecv
+// M->jvsRecv. A message to every board (H'FF) is answered by the one nearest the MIE.
 static void ioMessage(struct Mie* M, const struct ArcadeInputs* in) {
 	const uint8_t* s = M->jvsSend;
 	unsigned n = M->jvsSendSize;
@@ -282,19 +370,31 @@ static void ioMessage(struct Mie* M, const struct ArcadeInputs* in) {
 	unsigned size = n - 2;
 	uint8_t* r = M->jvsRecv + 2;
 	unsigned replied = 0;
+	bool toEncoder = M->encoderBoard && dest != 0xFF && dest == M->encAddress;
 	if (size == 2 && body[0] == 0xF1) {
-		// the address set, to the board without one
-		M->ioAddress = body[1];
+		// the address set, to the board without one furthest along the line
+		if (M->encoderBoard && M->encAddress == 0xFF) {
+			M->encAddress = body[1];
+		} else {
+			M->ioAddress = body[1];
+		}
 		r[0] = 1;
 		r[1] = 1;
 		replied = 2;
-	} else if (dest == 0xFF || dest == M->ioAddress) {
-		uint8_t resets = M->ioResets;
+	} else if (dest == 0xFF || dest == M->ioAddress || toEncoder) {
+		uint8_t resets = M->ioResets, encResets = M->encResets;
 		M->ioResets = 0;
+		M->encResets = 0;
+		if (dest == 0xFF && M->encoderBoard && size == 2 && body[0] == 0xF0) {
+			// a reset reaches every board; the encoder board's answer is lost under the other's
+			uint8_t scratch[8], *e = scratch;
+			encCommand(M, in, body, size, &e, encResets);
+		}
 		uint8_t* d = r;
 		*d++ = 1;
 		for (unsigned at = 0; at < size;) {
-			unsigned took = ioCommand(M, in, body + at, size - at, &d, resets);
+			unsigned took = toEncoder ? encCommand(M, in, body + at, size - at, &d, encResets)
+				: ioCommand(M, in, body + at, size - at, &d, resets);
 			if (took == ~0u) {
 				d = r;
 				*d++ = 2;  // an unknown command
@@ -614,8 +714,11 @@ static void mieEnter(struct Mie* M, const uint8_t* rom, const struct ArcadeInput
 
 void mieReset(struct Mie* M) {
 	struct Eeprom93 eeprom = M->eeprom;
+	uint8_t encoderBoard = M->encoderBoard;
 	memset(M, 0, sizeof(*M));
 	M->eeprom = eeprom;
+	M->encoderBoard = encoderBoard;
+	M->encAddress = 0xFF;
 	eeprom93Reset(&M->eeprom);
 	M->gpioDir = 0xFF;
 	M->mapleIrqLevel = 0xFF;

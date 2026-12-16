@@ -27,6 +27,11 @@ MACHINES = {
 # The controls, from the machine and its input ports
 CONTROLS = {'aw1w': 'WHEEL', 'aw4c': 'FOUR', 'naomim2_gun': 'GUN', 'naomim2_kb': 'KEYBOARD',
             'naomigd_kb': 'KEYBOARD', 'naomim1_hop': 'HOPPER'}
+# The cabinets with an 837-13938 encoder board before the 837-13551, as the driver's notes on the games
+# say (its machines don't). A medal game among them keeps its hopper: the hopper board is found by the
+# protocol the game speaks to it.
+ROTARY = {'otrigger', 'crackndj', 'crakndj2', 'shootpl', 'shootplm', 'shootplmp', 'kick4csh', 'dygolf',
+          'dygolfp'}
 
 
 def clean(text):
@@ -197,6 +202,8 @@ for f, name, d, game in rows:
         continue
     system, board = MACHINES[machine]
     controls = CONTROLS.get(game['input'], CONTROLS.get(machine, 'STICKS'))
+    if name in ROTARY or game['parent'] in ROTARY:
+        controls = 'ROTARY'
     size, fill = d['regions'].get('rom_board', (0, 0))
     params = d['params']
     key = params.get('rom_board:key') or params.get('rom_board:segam2crypt:key') or '0'

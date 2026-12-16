@@ -31,6 +31,7 @@ enum {
 	BOARD_CONTROLS_GUN,       // light guns
 	BOARD_CONTROLS_KEYBOARD,  // keyboards
 	BOARD_CONTROLS_HOPPER,    // a medal game's hopper
+	BOARD_CONTROLS_ROTARY,    // rotary encoders: an encoder board (837-13938) before the I/O board
 };
 
 struct BoardImage {

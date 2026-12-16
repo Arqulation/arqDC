@@ -765,6 +765,11 @@ void dcSetSystem(struct DC* dc, int system) {
 	}
 }
 
+void dcSetEncoderBoard(struct DC* dc, bool fitted) {
+	dc->board.mie.encoderBoard = fitted;
+	dc->board.mie.encAddress = 0xFF;
+}
+
 void dcInsertCart(struct DC* dc, const uint8_t* rom, uint32_t size, int board, uint32_t key, uint32_t id, const uint8_t* mieRom) {
 	dc->cart = (struct BoardCart) { rom, size, key, board, 0, mieRom, id };
 	boardX76Blank(&dc->board.x76);

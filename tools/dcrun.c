@@ -458,6 +458,7 @@ int main(int argc, char** argv) {
 		dcSetSystem(dc, set.system);
 		dcLoadBios(dc, set.bios, set.biosSize);
 		dcInsertCart(dc, set.rom, (uint32_t) set.romSize, set.board, set.key, set.id, set.mie);
+		dcSetEncoderBoard(dc, set.controls == BOARD_CONTROLS_ROTARY);
 		if (set.eeprom && set.eepromSize == 128) {
 			// MAME's file is big-endian words
 			uint8_t e[128];

@@ -1084,6 +1084,7 @@ static void boardReset(struct DC* dc) {
 	struct X76f100 x76 = dc->board.x76;
 	struct CardRw cards = dc->board.cards;
 	struct Hopper hopper = dc->board.hopper;
+	uint8_t encoderBoard = dc->board.mie.encoderBoard;
 	memset(&dc->board, 0, sizeof(dc->board));
 	dc->board.cards = cards;  // (the cards stay in)
 	dc->board.hopper = hopper;  // (and the hopper board keeps its counts and settings)
@@ -1096,6 +1097,7 @@ static void boardReset(struct DC* dc) {
 	dc->board.mainEeprom.wide = 1;
 	eeprom93Reset(&dc->board.mainEeprom);
 	dc->board.mie.eeprom = mieEeprom;
+	dc->board.mie.encoderBoard = encoderBoard;  // (the cabinet's I/O boards stay)
 	mieReset(&dc->board.mie);
 	dc->board.elan.instance = dc->board.elan.gmp = dc->board.elan.lightModel = ELAN_NONE;
 	dc->board.elan.reg30 = 0x31;
