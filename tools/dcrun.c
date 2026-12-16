@@ -6,7 +6,7 @@
 //       [--press button@frame ...] [--clock now|seconds] [--device port=kind ...] [--socket A1=kind ...]
 //       [--vmu A1=file ...] [--lcd] [--flash file] [--wav file.wav] [--aica-writes n] [--jit] [--hashes n]
 //       [--gpu vulkan|gl] [--lean-float] [--scale n] [--state-save frame:file] [--state-load file] [--runahead] [--io-from frame]
-//       [--region auto|japan|usa|europe] [--tv auto|ntsc|pal]
+//       [--region auto|japan|usa|europe] [--tv auto|ntsc|pal] [--reset frame]
 // Runs the Dreamcast headless from its boot ROM (dc_boot.bin, and dc_flash.bin if it is there, in the
 // folder given), with a disc in the drive if one is given (src/disc/gdimage.h's kinds), and says where
 // the CPU got to: its registers, and the addresses it read or wrote that no part of the machine
@@ -28,6 +28,9 @@
 // --region and --tv set the console's region and TV standard as the core's options do (auto: the flash's
 // region when the disc is made for it, else one the disc is made for; the region's standard), in the
 // machine's flash alone: a --flash file keeps its own code.
+// --reset turns the machine off and on again at the frame given: the RAM cleared, the flash or an arcade
+// board's battery-backed RAM and its EEPROMs kept (a game's second power-on, after its first wrote its
+// settings).
 // --lcd shows port A's first VMU's screen at the end, as it is stored (a game's reads turned half round:
 // the VMU sits upside down in a controller).
 // --jit runs the SH-4 recompiler (src/jit) where it can; --hashes shows, every n frames, the clocks, the
@@ -360,6 +363,7 @@ int main(int argc, char** argv) {
 	// --set zip: an arcade board's game, found in the zip by its files' CRCs (its BIOS in --bios's folder)
 	const char* setPath = NULL;
 	struct BoardImage set = { 0 };
+	long resetAt = -1;
 	for (int i = 1; i < argc; ++i) {
 		if (!strcmp(argv[i], "--bios") && i + 1 < argc) {
 			bios = argv[++i];
@@ -369,6 +373,8 @@ int main(int argc, char** argv) {
 			discPath = argv[++i];
 		} else if (!strcmp(argv[i], "--set") && i + 1 < argc) {
 			setPath = argv[++i];
+		} else if (!strcmp(argv[i], "--reset") && i + 1 < argc) {
+			resetAt = strtol(argv[++i], NULL, 0);
 		} else if (!strcmp(argv[i], "--press") && i + 1 < argc) {
 			if (!addPress(argv[++i])) {
 				bios = NULL;
@@ -430,7 +436,7 @@ int main(int argc, char** argv) {
 	if (!bios) {
 		fprintf(stderr, "usage: dcrun --bios folder [--disc image] [--frames n] [--trace n] [--trace-regs n] [--shot file.ppm] [--packets] [--press button@frame ...] [--clock now|seconds]\n"
 			"             [--device A=controller|arcade|twin|racing|pedals|fishing|gun|mouse|keyboard|none ...] [--socket A1=vmu|pack|empty ...] [--vmu A1=file ...] [--lcd] [--flash file] [--wav file.wav] [--aica-writes n] [--jit] [--hashes n]\n"
-			"             [--region auto|japan|usa|europe] [--tv auto|ntsc|pal]\n"
+			"             [--region auto|japan|usa|europe] [--tv auto|ntsc|pal] [--reset frame]\n"
 			"             [--gpu vulkan|gl] [--lean-float] [--scale n] [--state-save frame:file] [--state-load file] [--runahead] [--io-from frame]\n");
 		return 2;
 	}
@@ -652,6 +658,9 @@ int main(int argc, char** argv) {
 		return 1;
 	}
 	for (long f = first; f < frames; ++f) {
+		if (f == resetAt) {
+			dcReset(dc);
+		}
 		if (f == ioFrom || (f == first && ioFrom >= 0 && ioFrom < first)) {
 			dc->ioWatch = true;
 		}
