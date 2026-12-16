@@ -31,13 +31,13 @@ enum {
 
 #define ELAN_RAM_MASK (DC_ELAN_RAM_SIZE - 1)
 
-#include "board/elantl.inc"
-
 static inline uint32_t elanWord(const struct DC* dc, uint32_t at) {
 	uint32_t v;
 	memcpy(&v, &dc->elanRam[at & ELAN_RAM_MASK & ~3u], 4);
 	return v;
 }
+
+#include "board/elantl.inc"
 
 // An ICH list's vertices' size, by its flags (0 for a kind it doesn't know)
 static unsigned elanVertexSize(uint32_t flags) {
@@ -125,7 +125,7 @@ static uint32_t elanCommand(struct DC* dc, uint32_t at, const uint32_t* w, int32
 	case ELAN_MODEL:
 		// a model: its polygons' state, and its list
 		elanTlModel(dc, w, true);
-		if (depth < 8) {
+		if (depth < 32) {
 			elanRun(dc, w[4] & 0x1FFFFFF8, (int32_t) w[6], depth + 1, NULL);
 		}
 		elanTlModel(dc, w, false);
@@ -161,7 +161,7 @@ static uint32_t elanCommand(struct DC* dc, uint32_t at, const uint32_t* w, int32
 			}
 			E->reg74 |= 1;
 			E->dma = 1;
-		} else if (depth < 8) {
+		} else if (depth < 32) {
 			elanRun(dc, offset & ELAN_RAM_MASK, (int32_t) size, depth + 1, NULL);
 		}
 		return 32;
@@ -174,7 +174,10 @@ static uint32_t elanCommand(struct DC* dc, uint32_t at, const uint32_t* w, int32
 
 // A list of commands: in its RAM at at, size bytes, or the 32 the CPU wrote (inline32)
 static void elanRun(struct DC* dc, uint32_t at, int32_t size, unsigned depth, const uint32_t* inline32) {
-	while (size >= 32) {
+	// (a list's last command a link to another list: that list goes on in its place, which is how a
+	// program chains its lists, however many; the commands one run takes are counted, in case a chain
+	// goes round)
+	for (uint32_t taken = 0; size >= 32 && taken < (1u << 22); ++taken) {
 		uint32_t w[8];
 		if (inline32) {
 			memcpy(w, inline32, 32);
@@ -182,6 +185,12 @@ static void elanRun(struct DC* dc, uint32_t at, int32_t size, unsigned depth, co
 			memcpy(w, &dc->elanRam[at & ELAN_RAM_MASK & ~3u], 32);
 		} else {
 			return;
+		}
+		if (!inline32 && size == 32 && (w[0] & 0x08000000) && !dc->holly.taHalf && ((w[0] >> 8) & 0xF) == ELAN_LINK
+			&& !(w[1] & 0xA0000000)) {
+			at = w[1] & ELAN_RAM_MASK;
+			size = (int32_t) w[3];
+			continue;
 		}
 		uint32_t used = elanCommand(dc, inline32 ? HOLLY_TA_NONE : at, w, size, depth);
 		if (!used || inline32) {

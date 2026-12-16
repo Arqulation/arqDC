@@ -61,7 +61,8 @@ struct Elan {
 	uint32_t modelParam, modelTsp, modelPcw;
 	uint8_t inModel;
 	uint8_t dma;  // the command being run started a texture DMA
-	uint8_t spare[2];
+	uint8_t userClip;  // the last model's user clip (PCW bits 16-17)
+	uint8_t spare[1];
 };
 
 // The NAOMI cartridge's X76F100 (a serial EEPROM behind two 64-bit passwords): what it holds (its answer
