@@ -11,11 +11,20 @@
 //   SH4_PORT_A(S)            the levels the board puts on port A's 16 pins (default: none, all high)
 //   SH4_PORT_A_WRITTEN(S)    port A's data or control written (default: nothing)
 //   SH4_SERIAL_OUT(S, byte)  a byte the SCIF sends (default: dropped)
+//   SH4_SERIAL_WAITING(S)    how many bytes have reached the SCIF and wait for it to receive them
+//                            (default: none)
+//   SH4_SERIAL_IN(S)         the first of them, taken (default: 0)
+//   SH4_SERIAL_IDLE(S)       whether the line has been quiet 15 bit times since the last byte reached
+//                            the SCIF (default: yes)
+//   SH4_SERIAL_NEXT(S)       the clock the next byte reaches the SCIF, or the line turns quiet
+//                            (default: UINT64_MAX, never)
+//   sh4SerialArrived(S)      the bytes on their way changed: the receive interrupt and the clock the
+//                            next one arrives looked at again
 //   sh4SetIrl(S, level)      the interrupt level on the IRL pins, 0 (none) to 15
 //   sh4StopBy(S, clock)      the latest clock the CPU may run to before sh4Step() comes back to it
 //
-// Not here yet: the watchdog and the real-time clock counting, DMA transfers, the serial interfaces'
-// receiving and their interrupts, ICR.IRLM (the IRL pins as four separate interrupts), NMI, the user
+// Not here yet: the watchdog and the real-time clock counting, DMA transfers, the SCI's receiving and
+// its interrupts, the SCIF's errors and break, sending taking time, ICR.IRLM (the IRL pins as four separate interrupts), NMI, the user
 // break, the GPIO interrupt. A timer counts from its start, not from the prescaler's phase.
 
 #ifndef SH4_PORT_A
@@ -27,6 +36,22 @@
 #ifndef SH4_SERIAL_OUT
 #define SH4_SERIAL_OUT(S, byte) ((void) 0)
 #endif
+#ifndef SH4_SERIAL_WAITING
+#define SH4_SERIAL_WAITING(S) 0u
+#endif
+#ifndef SH4_SERIAL_IN
+#define SH4_SERIAL_IN(S) 0u
+#endif
+#ifndef SH4_SERIAL_IDLE
+#define SH4_SERIAL_IDLE(S) 1
+#endif
+#ifndef SH4_SERIAL_NEXT
+#define SH4_SERIAL_NEXT(S) UINT64_MAX
+#endif
+
+// SCSCR2's bits and SCFSR2's (16.2.5, 16.2.7)
+enum { SH4_SCIF_TIE = 1u << 7, SH4_SCIF_RIE = 1u << 6, SH4_SCIF_RE = 1u << 4 };
+enum { SH4_SCIF_TEND = 1u << 6, SH4_SCIF_TDFE = 1u << 5, SH4_SCIF_RDF = 1u << 1, SH4_SCIF_DR = 1u << 0 };
 
 // TCR's bits (12.2.6), and RTCSR's (13.2.11)
 enum { SH4_TCR_UNIE = 1u << 5, SH4_TCR_UNF = 1u << 8, SH4_TCR_ICPF = 1u << 9 };
@@ -159,6 +184,29 @@ static uint64_t sh4TimerNext(struct SH4* S, unsigned n) {
 	return t->since + ((uint64_t) t->tcnt + 1) * sh4TimerPeriod(S, n);
 }
 
+// ---- The SCIF's receiving (16)
+//
+// What waits to be received is in the receive FIFO, 16 bytes of it, while the receiver's on (SCSCR2.RE):
+// SCFDR2's low bits count it, and SCFSR2 has RDF once it holds as many as SCFCR2.RTRG asks for (1, 4, 8
+// or 14), DR while it holds fewer and the line has been quiet 15 bit times since the last byte came
+// (the end of what was sent, for a CPU waiting on a FIFO that doesn't fill up). Both follow the FIFO
+// rather than being kept: what the CPU clears comes back while the bytes are still there. So do TDFE
+// and TEND, as sending takes no time: the transmit FIFO's always empty, and the last byte sent.
+
+static unsigned sh4ScifReceived(struct SH4* S) {
+	if (!(S->scscr2 & SH4_SCIF_RE)) {
+		return 0;
+	}
+	unsigned n = SH4_SERIAL_WAITING(S);
+	return n < 16 ? n : 16;
+}
+
+static uint16_t sh4ScifStatus(struct SH4* S) {
+	static const uint8_t trigger[4] = { 1, 4, 8, 14 };
+	unsigned n = sh4ScifReceived(S);
+	return (uint16_t) ((S->scfsr2 & ~(SH4_SCIF_RDF | SH4_SCIF_DR)) | SH4_SCIF_TEND | SH4_SCIF_TDFE | (n >= trigger[(S->scfcr2 >> 6) & 3] ? SH4_SCIF_RDF : n && SH4_SERIAL_IDLE(S) ? SH4_SCIF_DR : 0));
+}
+
 // ---- The interrupt controller (19)
 
 // The request to take: the highest level, and among equal levels the first in table 19.5's order (IRL,
@@ -182,6 +230,11 @@ static void sh4UpdateInterrupts(struct SH4* S) {
 	SH4_REQUEST((S->tmu[2].tcr & SH4_TCR_ICPF) && (S->tmu[2].tcr & 0xC0) == 0xC0, (S->ipr[0] >> 4) & 15, 0x460);
 	SH4_REQUEST((S->rtcsr & SH4_RTCSR_CMF) && (S->rtcsr & SH4_RTCSR_CMIE), (S->ipr[1] >> 8) & 15, 0x580);
 	SH4_REQUEST((S->rtcsr & SH4_RTCSR_OVF) && (S->rtcsr & SH4_RTCSR_OVIE), (S->ipr[1] >> 8) & 15, 0x5A0);
+	if (S->scscr2 & (SH4_SCIF_RIE | SH4_SCIF_TIE)) {
+		uint16_t status = sh4ScifStatus(S);
+		SH4_REQUEST((S->scscr2 & SH4_SCIF_RIE) && (status & (SH4_SCIF_RDF | SH4_SCIF_DR)), (S->ipr[2] >> 4) & 15, 0x720);
+		SH4_REQUEST((S->scscr2 & SH4_SCIF_TIE) && (status & SH4_SCIF_TDFE), (S->ipr[2] >> 4) & 15, 0x760);
+	}
 #undef SH4_REQUEST
 	S->interruptLevel = (uint8_t) level;
 	S->interruptCode = (uint16_t) code;
@@ -196,7 +249,15 @@ static void sh4ScheduleModules(struct SH4* S) {
 		next = t < next ? t : next;
 	}
 	uint64_t r = sh4RefreshNext(S);
-	S->nextEvent = r < next ? r : next;
+	next = r < next ? r : next;
+	uint64_t serial = SH4_SERIAL_NEXT(S);
+	S->nextEvent = serial < next ? serial : next;
+}
+
+// The bytes on their way to the SCIF changed (the machine's SH4_SERIAL_WAITING() and SH4_SERIAL_NEXT())
+static inline void sh4SerialArrived(struct SH4* S) {
+	sh4UpdateInterrupts(S);
+	sh4ScheduleModules(S);
 }
 
 // At nextEvent: the counters brought up to date, the requests and the next event worked out again.
@@ -333,14 +394,19 @@ static uint32_t sh4ModuleRead(struct SH4* S, uint32_t a, unsigned size, bool* kn
 	case 0xFFE00014: return S->scrdr1;
 	case 0xFFE00018: return S->scscmr1;
 	case 0xFFE0001C: return S->scsptr1;
-	// SCIF (16.2): sending takes no time, and nothing is received
+	// SCIF (16.2): sending takes no time (the transmit FIFO's always empty)
 	case 0xFFE80000: return S->scsmr2;
 	case 0xFFE80004: return S->scbrr2;
 	case 0xFFE80008: return S->scscr2;
-	case 0xFFE80010: return S->scfsr2;
-	case 0xFFE80014: return 0;
+	case 0xFFE80010: return sh4ScifStatus(S);
+	case 0xFFE80014: {
+		// SCFRDR2: the receive FIFO's first byte (when it's empty, what's there is undefined: 0)
+		uint32_t v = sh4ScifReceived(S) ? SH4_SERIAL_IN(S) & 0xFF : 0;
+		sh4SerialArrived(S);
+		return v;
+	}
 	case 0xFFE80018: return S->scfcr2;
-	case 0xFFE8001C: return 0;  // SCFDR2: both FIFOs empty
+	case 0xFFE8001C: return sh4ScifReceived(S);  // SCFDR2: the receive FIFO's count
 	case 0xFFE80020: return S->scsptr2;
 	case 0xFFE80024: return S->sclsr2;
 	// H-UDI (21.2)
@@ -477,13 +543,20 @@ static bool sh4ModuleWrite(struct SH4* S, uint32_t a, unsigned size, uint32_t v)
 	case 0xFFE0001C: S->scsptr1 = (uint8_t) v; return true;
 	case 0xFFE80000: S->scsmr2 = (uint16_t) (v & 0x7B); return true;
 	case 0xFFE80004: S->scbrr2 = (uint8_t) v; return true;
-	case 0xFFE80008: S->scscr2 = (uint16_t) (v & 0xFA); return true;
+	case 0xFFE80008:
+		S->scscr2 = (uint16_t) (v & 0xFA);
+		sh4UpdateInterrupts(S);
+		return true;
 	case 0xFFE8000C:
 		// sent at once: the FIFO is empty again, and the end of sending flagged
 		SH4_SERIAL_OUT(S, (uint8_t) v);
 		S->scfsr2 |= 0x60;
+		sh4SerialArrived(S);  // (what's sent may be answered)
 		return true;
-	case 0xFFE80010: S->scfsr2 = (uint16_t) sh4ClearOnly(S->scfsr2, v, 0xF3); return true;
+	case 0xFFE80010:
+		S->scfsr2 = (uint16_t) sh4ClearOnly(S->scfsr2, v, 0xF3);
+		sh4UpdateInterrupts(S);
+		return true;
 	case 0xFFE80018: S->scfcr2 = (uint16_t) (v & 0x07FF & ~6); return true;  // RFRST and TFRST read as 0
 	case 0xFFE80020: S->scsptr2 = (uint16_t) (v & 0xF3); return true;
 	case 0xFFE80024: S->sclsr2 = (uint16_t) sh4ClearOnly(S->sclsr2, v, 1); return true;

@@ -1083,8 +1083,12 @@ static void boardReset(struct DC* dc) {
 	struct Eeprom93 mainEeprom = dc->board.mainEeprom, mieEeprom = dc->board.mie.eeprom;
 	struct X76f100 x76 = dc->board.x76;
 	struct CardRw cards = dc->board.cards;
+	struct Hopper hopper = dc->board.hopper;
 	memset(&dc->board, 0, sizeof(dc->board));
 	dc->board.cards = cards;  // (the cards stay in)
+	dc->board.hopper = hopper;  // (and the hopper board keeps its counts and settings)
+	dc->board.hopper.started = 0;
+	dc->board.hopper.length = 0;
 	memcpy(dc->board.x76.data, x76.data, sizeof(x76.data));
 	dc->board.x76.changed = x76.changed;
 	dc->board.x76.cs = 1;

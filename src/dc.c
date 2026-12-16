@@ -109,6 +109,8 @@ static inline bool dcDiscRead(struct DC* dc, uint32_t fad, uint8_t* sector) {
 #include "gdrom/gdrom.inc"
 #include "flash/flash.inc"
 #include "board/board.inc"
+static uint64_t dcSerialByte(const struct DC* dc);
+#include "board/hopper.inc"
 static inline uint32_t dcRead(struct DC* dc, uint32_t a, unsigned size);
 #include "board/elan.inc"
 
@@ -435,7 +437,64 @@ static inline void dcPortAWritten(struct DC* dc) {
 	}
 }
 
+// The CPU's serial port receiving what an arcade board's device on it has sent (struct BoardSerial):
+// the bytes come one after another at the line's rate, the first at the queue's clock
+
+// A byte's time on the line in CPU clocks: a start bit, 7 or 8 data bits, a parity bit or none, 1 or
+// 2 stop bits, each 32 x (SCBRR2 + 1) x 4^CKS peripheral clocks (16.3.2), 4 CPU clocks each
+static uint64_t dcSerialByte(const struct DC* dc) {
+	unsigned smr = dc->cpu.scsmr2;
+	unsigned bits = 1 + ((smr & 0x40) ? 7 : 8) + ((smr & 0x20) ? 1 : 0) + ((smr & 0x08) ? 2 : 1);
+	return (uint64_t) bits * 32u * (dc->cpu.scbrr2 + 1u) * (1u << (2 * (smr & 3))) * 4u;
+}
+
+static inline unsigned dcSerialWaiting(struct DC* dc) {
+	const struct BoardSerial* Q = &dc->board.serial;
+	if (dc->system == DC_SYSTEM_DREAMCAST || !Q->count || dc->cpu.cycles < Q->at) {
+		return 0;
+	}
+	uint64_t arrived = 1 + (dc->cpu.cycles - Q->at) / dcSerialByte(dc);
+	return arrived < Q->count ? (unsigned) arrived : Q->count;
+}
+
+// When the line turns quiet: 15 bit times (1.5 bytes' worth) after the last byte reached the SCIF
+static inline uint64_t dcSerialQuiet(struct DC* dc) {
+	const struct BoardSerial* Q = &dc->board.serial;
+	uint64_t byte = dcSerialByte(dc);
+	return Q->at + (Q->count ? Q->count - 1u : 0u) * byte + byte * 3 / 2;
+}
+
+static inline bool dcSerialIdle(struct DC* dc) {
+	return dc->system == DC_SYSTEM_DREAMCAST || !dc->board.serial.count || dc->cpu.cycles >= dcSerialQuiet(dc);
+}
+
+static inline uint64_t dcSerialNext(struct DC* dc) {
+	unsigned arrived = dcSerialWaiting(dc);
+	const struct BoardSerial* Q = &dc->board.serial;
+	if (dc->system == DC_SYSTEM_DREAMCAST || !Q->count) {
+		return UINT64_MAX;
+	}
+	if (arrived < Q->count) {
+		return Q->at + arrived * dcSerialByte(dc);
+	}
+	uint64_t quiet = dcSerialQuiet(dc);
+	return dc->cpu.cycles < quiet ? quiet : UINT64_MAX;
+}
+
+static inline uint8_t dcSerialIn(struct DC* dc) {
+	struct BoardSerial* Q = &dc->board.serial;
+	if (!dcSerialWaiting(dc)) {
+		return 0;
+	}
+	uint8_t v = Q->queue[Q->head];
+	Q->head = (uint16_t) ((Q->head + 1) % BOARD_SERIAL_QUEUE);
+	--Q->count;
+	Q->at += dcSerialByte(dc);
+	return v;
+}
+
 static inline void dcSerialOut(struct DC* dc, uint8_t byte) {
+	hopperByte(dc, byte);
 	if (dc->serialLength == DC_SERIAL_KEPT) {
 		memmove(dc->serial, dc->serial + 1, DC_SERIAL_KEPT - 1);
 		--dc->serialLength;
@@ -537,6 +596,7 @@ static void dcSqBurst(struct DC* dc, uint32_t a, const uint32_t* data) {
 // The NAOMI's MIE on port A: its reply (none without its boot ROM). It is first run up to the CPU's
 // clock: a game that sends again at once when the MIE is busy gives it the time it has on the board.
 static unsigned cardsFrame(struct DC* dc, unsigned port, const uint32_t* frame, unsigned words, uint32_t* reply);
+static inline void sh4SerialArrived(struct SH4* S);
 
 static bool dcMapleExternal(struct DC* dc, unsigned port, const uint32_t* frame, unsigned words, uint32_t* reply, unsigned* out) {
 	if (dc->system != DC_SYSTEM_NAOMI && dc->system != DC_SYSTEM_NAOMI2) {
@@ -552,6 +612,9 @@ static bool dcMapleExternal(struct DC* dc, unsigned port, const uint32_t* frame,
 	}
 	if (dc->cart.mieRom) {
 		mieRun(&dc->board.mie, dc->cart.mieRom, &dc->arcadeIn, dc->cpu.cycles);
+	}
+	if (hopperFrame(dc)) {
+		sh4SerialArrived(&dc->cpu);
 	}
 	*out = dc->cart.mieRom ? mieFrame(&dc->board.mie, dc->cart.mieRom, &dc->arcadeIn, frame, words, reply, 256) : 0;
 	return true;
@@ -601,6 +664,10 @@ static uint64_t dcMapleDma(struct DC* dc) {
 #define SH4_PORT_A(S) dcPortA(DC_OF(S))
 #define SH4_PORT_A_WRITTEN(S) dcPortAWritten(DC_OF(S))
 #define SH4_SERIAL_OUT(S, byte) dcSerialOut(DC_OF(S), byte)
+#define SH4_SERIAL_WAITING(S) dcSerialWaiting(DC_OF(S))
+#define SH4_SERIAL_IN(S) dcSerialIn(DC_OF(S))
+#define SH4_SERIAL_NEXT(S) dcSerialNext(DC_OF(S))
+#define SH4_SERIAL_IDLE(S) dcSerialIdle(DC_OF(S))
 #define SH4_SQ_BURST(S, a, data) dcSqBurst(DC_OF(S), a, data)
 #define SH4_ON_OTHER(S) (DC_OF(S)->idleProbing ? jitIdleOther(DC_OF(S)) : (void) 0)
 #define SH4_LEAN_FLOAT(S) (DC_OF(S)->leanFloat)
@@ -708,6 +775,7 @@ void dcInsertCart(struct DC* dc, const uint8_t* rom, uint32_t size, int board, u
 	boardReset(dc);
 	boardEepromFit(dc);
 	cardsFit(dc);
+	hopperDefaults(&dc->board.hopper);
 }
 
 bool dcLoadEeprom(struct DC* dc, int which, const uint8_t* data, size_t size) {

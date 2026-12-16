@@ -88,6 +88,28 @@ struct DriveBoard {
 	int32_t position;
 };
 
+// What a device on the CPU's serial port (the SCIF) has sent and the CPU hasn't received yet: count
+// bytes from head, round the queue, the first reaching the CPU at clock at and the rest following at
+// the line's rate
+enum { BOARD_SERIAL_QUEUE = 2048 };
+struct BoardSerial {
+	uint64_t at;
+	uint16_t head, count;
+	uint8_t queue[BOARD_SERIAL_QUEUE];
+};
+
+// A NAOMI medal cabinet's hopper board (hopper.inc), on the CPU's serial port: which board it is (0
+// none), whether the game has powered it on, the coin input as it was, its settings and its counts
+// (kept by the board, as its battery-backed RAM keeps them), and the message coming in
+struct Hopper {
+	uint8_t kind, started, coinsBefore, currency;
+	uint8_t freePlay, autoPayOut, twoWay, rate, autoExchange, discrimination, betButton, spare;
+	uint32_t credit[2], totalCredit, premium, gameNumber, base;
+	uint32_t maxPay, maxCredit, size, maxBet, minBet, addBet, paid, won;
+	uint16_t length, expected;
+	uint8_t message[512];
+};
+
 // A NAOMI cabinet's card reader/writers (cards.inc), one on each of Maple ports B and C: whether the
 // cabinet has them, and for each its card's 128 bytes, whether one is in and locked, and whether the
 // next read gives the whole card (a D4 came since the last D0) or its serial number alone
@@ -134,6 +156,9 @@ struct Board {
 	struct Eeprom93 mainEeprom;
 	// The NAOMI's card reader/writers
 	struct CardRw cards;
+	// What the CPU's serial port has yet to receive, and the hopper board on it
+	struct BoardSerial serial;
+	struct Hopper hopper;
 };
 
 // The cartridge as loaded: not part of the machine's state
