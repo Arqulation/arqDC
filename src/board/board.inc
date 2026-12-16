@@ -820,6 +820,12 @@ static uint32_t naomiRead(struct DC* dc, uint32_t offset) {
 	case 0x34:
 		// the M4 board's ID (its bit 7: the EPR ROM, IC7, on)
 		return dc->cart.type == BOARD_M4 ? dc->cart.id & 0xFF80 : 0xFFFF;
+	case 0x50:
+	case 0x54:
+		// the multi-board link's offset and data, which a board with no link reads as 1 (Flycast's
+		// notes): its BIOS and games take that for a board on its own, rather than waiting half a minute
+		// for the others to sync
+		return 1;
 	case 0x7C:
 		return x76Read(&B->x76);
 	}

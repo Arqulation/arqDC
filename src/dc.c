@@ -114,8 +114,10 @@ static inline uint32_t dcRead(struct DC* dc, uint32_t a, unsigned size);
 
 // Where a physical address (29 bits) lands in the machine's memory, or NULL for a register or what
 // isn't there. Area 0 (its upper half a copy of the lower) holds the boot ROM, the flash, the registers
-// and the sound RAM (which goes through the AICA, for its ARM to catch up first); area 1 the video RAM
-// by its two paths; area 3 the RAM, mirrored.
+// and the sound RAM (H'00800000-H'00FFFFFF, which goes through the AICA, for its ARM to catch up
+// first), then the G2 bus's expansion devices (H'01000000-H'01FFFFFF: none here, so nothing answers,
+// as on a NAOMI that isn't linked to other boards); area 1 the video RAM by its two paths; area 3 the
+// RAM, mirrored.
 static inline uint8_t* dcMemory(struct DC* dc, uint32_t a, bool write) {
 	switch (a >> 26) {
 	case 0:
@@ -200,7 +202,7 @@ static bool dcIoRead(struct DC* dc, uint32_t a, uint32_t* v) {
 		if (w >= 0x005F8000 && w < 0x005FA000) {
 			return hollyPvrRead(&dc->holly, w - 0x005F8000, v);
 		}
-		if (w >= 0x00800000) {
+		if (w >= 0x00800000 && w < 0x01000000) {
 			*v = aicaRamRead(&dc->aica, w);
 			return true;
 		}
@@ -247,7 +249,7 @@ static bool dcIoWrite(struct DC* dc, uint32_t a, unsigned size, uint32_t v) {
 			flashWrite(&dc->flashChip, dc->flash, (a & 0x01FFFFFF) - 0x00200000, (uint8_t) v, dc->cpu.cycles);
 			return true;
 		}
-		if (w >= 0x00800000) {
+		if (w >= 0x00800000 && w < 0x01000000) {
 			aicaRamWrite(&dc->aica, a, size, v);
 			return true;
 		}
