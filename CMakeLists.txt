@@ -136,7 +136,7 @@ if(ARQ_DC_FSCA)
 endif()
 
 # The libretro core, with Arqulators' libretro pieces
-add_library(arq_dc_libretro SHARED libretro/libretro.c libretro/controls.c libretro/vmu.c)
+add_library(arq_dc_libretro SHARED libretro/libretro.c libretro/controls.c libretro/vmu.c libretro/arcade.c)
 target_link_libraries(arq_dc_libretro arq_dc arq_dc_disc arqulators-libretro)
 if(ARQ_DC_GPU)
 	target_link_libraries(arq_dc_libretro arq_dc_gpu)
@@ -152,7 +152,7 @@ if(ARQ_DC_APP)
 		list(APPEND APP_LIBS arq_dc_gpu)
 	endif()
 	arqulators_app(arq_dc-app DESCRIPTOR ${CMAKE_CURRENT_SOURCE_DIR}/app.cmake
-		SOURCES libretro/libretro.c libretro/controls.c libretro/vmu.c app/hooks.c
+		SOURCES libretro/libretro.c libretro/controls.c libretro/vmu.c libretro/arcade.c app/hooks.c
 		INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/libretro
 		LIBS ${APP_LIBS} VULKAN_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/arqulators/deps/vulkan/include)
 	set_target_properties(arq_dc-app PROPERTIES LINKER_LANGUAGE ${ARQ_DC_LINKER_LANGUAGE})

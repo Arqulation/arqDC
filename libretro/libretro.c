@@ -1,6 +1,7 @@
 /* Copyright (c) 2026 Magnominus
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
+#include "arcade.h"
 #include "controls.h"
 #include "dc.h"
 #include "disc/gdimage.h"
@@ -28,7 +29,8 @@
 // kinds; none: the BIOS's own screens). The picture is the framebuffer as it stands in video RAM, which
 // the software renderer draws, or with the Vulkan or OpenGL renderer the GPU's render of it (src/gpu) in
 // the frontend's own picture, at the resolution the options say; the first VMU's screen is on it or
-// beside it if the options say.
+// beside it if the options say. An Atomiswave, NAOMI or NAOMI 2 set's zip runs that board instead
+// (arcade.c), its BIOS from its zip.
 
 #ifndef ARQ_DC_VERSION
 #define ARQ_DC_VERSION "0.1"
@@ -234,7 +236,8 @@ static void readOptions(void) {
 	static const struct OptionChoice sockets[] = { { "VMU", MAPLE_VMU }, { "Vibration Pack", MAPLE_VIBRATION }, { "Empty", MAPLE_EMPTY } };
 	vmuPlace = (unsigned) optionChoice(environ_cb, "arq_dc_vmu_screen", places, 6, VMU_SCREEN_OFF);
 	vmuSize = (unsigned) optionChoice(environ_cb, "arq_dc_vmu_screen_size", sizes, 3, VMU_SCREEN_MEDIUM);
-	for (unsigned port = 0; port < MAPLE_PORTS; ++port) {
+	// (an arcade board's controls have no sockets)
+	for (unsigned port = 0; port < MAPLE_PORTS && !arcadeLoaded(); ++port) {
 		for (unsigned socket = 0; socket < MAPLE_SOCKETS; ++socket) {
 			char key[32];
 			snprintf(key, sizeof(key), "arq_dc_socket_%c%u", 'A' + port, socket + 1);
@@ -617,7 +620,9 @@ void retro_set_controller_port_device(unsigned port, unsigned device) {
 void retro_reset(void) {
 	if (dc) {
 		dc->cable = (uint8_t) cableOption();
-		applyRegion(false);
+		if (!arcadeLoaded()) {
+			applyRegion(false);
+		}
 		dcReset(dc);
 	}
 }
@@ -629,22 +634,34 @@ bool retro_load_game(const struct retro_game_info* game) {
 		return false;
 	}
 	size_t size;
-	uint8_t* bios = arqSystemFile(environ_cb, "dc/dc_boot.bin", &size);
-	if (!bios) {
-		arqLoadError(environ_cb, log_cb, "arqDC", "dc/dc_boot.bin, the Dreamcast's BIOS, isn't in the system folder");
-		return false;
-	}
+	bool arcade = game && game->path && arcadeIsSet(game->path);
 	dc = dcCreate();
-	if (!dc || !dcLoadBios(dc, bios, size)) {
-		free(bios);
-		arqLoadError(environ_cb, log_cb, "arqDC", dc ? "dc/dc_boot.bin isn't 2 MB" : "no memory for the machine");
-		dcDestroy(dc);
-		dc = NULL;
+	if (!dc) {
+		arqLoadError(environ_cb, log_cb, "arqDC", "no memory for the machine");
 		return false;
 	}
-	free(bios);
+	if (arcade) {
+		char error[512];
+		if (!arcadeOpen(dc, game->path, environ_cb, error, sizeof(error))) {
+			arqLoadError(environ_cb, log_cb, "arqDC", "%s", error);
+			dcDestroy(dc);
+			dc = NULL;
+			return false;
+		}
+		snprintf(gamePath, sizeof(gamePath), "%s", game->path);
+	} else {
+		uint8_t* bios = arqSystemFile(environ_cb, "dc/dc_boot.bin", &size);
+		if (!bios || !dcLoadBios(dc, bios, size)) {
+			arqLoadError(environ_cb, log_cb, "arqDC", bios ? "dc/dc_boot.bin isn't 2 MB" : "dc/dc_boot.bin, the Dreamcast's BIOS, isn't in the system folder");
+			free(bios);
+			dcDestroy(dc);
+			dc = NULL;
+			return false;
+		}
+		free(bios);
+	}
 	askRenderer();
-	uint8_t* flash = arqSystemFile(environ_cb, "dc/dc_flash.bin", &size);
+	uint8_t* flash = arcade ? NULL : arqSystemFile(environ_cb, "dc/dc_flash.bin", &size);
 	if (flash && !dcLoadFlash(dc, flash, size) && log_cb) {
 		log_cb(RETRO_LOG_WARN, "arqDC: dc/dc_flash.bin isn't 128 KB; left out\n");
 	}
@@ -652,7 +669,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 	controlsStart(dc, environ_cb);
 	discs = listed = discIndex = 0;
 	lidOpen = false;
-	if (game && game->path) {
+	if (game && game->path && !arcade) {
 		char error[512];
 		snprintf(gamePath, sizeof(gamePath), "%s", game->path);
 		disc = gdImageOpenIndex(gamePath, 0, error, sizeof(error));
@@ -689,11 +706,15 @@ bool retro_load_game(const struct retro_game_info* game) {
 			*dot = 0;
 		}
 	}
-	vmuOpen(dc, environ_cb, log_cb, name[0] ? name : NULL);
-	openFlash();
-	memcpy(flashCode[0], dc->flash + DC_FLASH_SYSTEM, DC_FLASH_REGION_CODE);
-	memcpy(flashCode[1], dc->flash + DC_FLASH_SYSTEM_COPY, DC_FLASH_REGION_CODE);
-	applyRegion(true);
+	if (arcade) {
+		arcadeDescribe(environ_cb);
+	} else {
+		vmuOpen(dc, environ_cb, log_cb, name[0] ? name : NULL);
+		openFlash();
+		memcpy(flashCode[0], dc->flash + DC_FLASH_SYSTEM, DC_FLASH_REGION_CODE);
+		memcpy(flashCode[1], dc->flash + DC_FLASH_SYSTEM_COPY, DC_FLASH_REGION_CODE);
+		applyRegion(true);
+	}
 	shown = 1;
 	aspect = 4.0f / 3.0f;
 	return true;
@@ -705,11 +726,15 @@ bool retro_load_game_special(unsigned type, const struct retro_game_info* info, 
 }
 
 void retro_unload_game(void) {
-	if (dc) {
+	if (dc && arcadeLoaded()) {
+		arcadeSave(dc, true);
+		dcSetRenderer(dc, NULL, NULL);
+	} else if (dc) {
 		vmuSave(dc, true);
 		saveFlash(true);
 		dcSetRenderer(dc, NULL, NULL);
 	}
+	arcadeClose();
 	controlsStop();
 	dcDestroy(dc);
 	dc = NULL;
@@ -726,11 +751,16 @@ void retro_run(void) {
 	if (dc) {
 		readOptions();
 		controlsRead(dc, input_state_cb, shown);
+		arcadeRead(dc, input_state_cb);
 		dcRunFrame(dc);
 		followRate();
 		controlsRumble(dc);
-		vmuSave(dc, false);
-		saveFlash(false);
+		if (arcadeLoaded()) {
+			arcadeSave(dc, false);
+		} else {
+			vmuSave(dc, false);
+			saveFlash(false);
+		}
 	}
 	unsigned width = WIDTH, height = HEIGHT;
 #ifdef ARQ_DC_GPU
