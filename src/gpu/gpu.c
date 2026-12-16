@@ -767,6 +767,13 @@ bool gpuRender(void* user, struct DC* dc) {
 
 // ---- The picture
 
+// Where a 32-bit path offset's word is by the 64-bit path, near enough to say which pages a span takes:
+// in each 8 MB, the offsets below 4 MB are the even words, twice as far, and those above the odd ones
+// (a NAOMI's 16 MB are two such)
+static uint32_t path64(uint32_t a) {
+	return (a & 0xFF800000u) | ((a & 0x3FFFFFu) << 1);
+}
+
 bool gpuShow(struct Gpu* G, struct DC* dc, GfxTexture* target) {
 	GfxDevice* D = G->device;
 	unsigned width, height;
@@ -784,9 +791,8 @@ bool gpuShow(struct Gpu* G, struct DC* dc, GfxTexture* target) {
 		if (!F->texture || F->address != first) {
 			continue;
 		}
-		// (the 32-bit path's offsets below 4 MB are the 64-bit path's even words: twice as far)
-		bool written = dcVramWrittenSince(dc, 2 * (first & 0x3FFFFF), 2 * (end & 0x3FFFFF), F->render);
-		written |= interlaced && dcVramWrittenSince(dc, 2 * (first2 & 0x3FFFFF), 2 * (end2 & 0x3FFFFF), F->render);
+		bool written = dcVramWrittenSince(dc, path64(first), path64(end - 1) + 8, F->render);
+		written |= interlaced && dcVramWrittenSince(dc, path64(first2), path64(end2 - 1) + 8, F->render);
 		if (written) {
 			break;
 		}
