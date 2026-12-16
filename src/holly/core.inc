@@ -1035,6 +1035,34 @@ static int coreBackground(struct Holly* H, struct HollyCore* C) {
 	return coreSetup(H, C, params + ((tag >> 3) & 0x1FFFFF) * 4, volumes ? 5 : 3, vertexWords, index, 3, false, shadow, volumes, TA_LIST_OPAQUE, true);
 }
 
+// The NAOMI 2's two region arrays for a render (C->second, C->namedFirst): the tiles the first CLX2's
+// names, and whether the second's (where the first's is, in its own video RAM) is walked after it. The
+// BIOS and games split the tiles between the two like a chessboard's squares; when the first's names
+// every tile within its extent, the second's has none to add (as many entries as video RAM holds, as
+// the walks take).
+static void hollyRegions(const struct Holly* H, struct HollyCore* C) {
+	memset(C->namedFirst, 0, sizeof(C->namedFirst));
+	C->second = false;
+	if (!H->vramB) {
+		return;
+	}
+	uint32_t region = HOLLY_PVR(H, PVR_REGION_BASE) & 0xFFFFFC;
+	unsigned step = HOLLY_PVR(H, PVR_FPU_PARAM_CFG) & (1u << 21) ? 24 : 20, most[2] = { 0, 0 }, count = 0;
+	for (unsigned budget = (H->vramMask + 1) / 4 / CORE_PIXELS; budget; --budget) {
+		uint32_t control = taRegion(H, region);
+		unsigned tx = (control >> 2) & 63, ty = (control >> 8) & 63;
+		count += !(C->namedFirst[ty] >> tx & 1);
+		C->namedFirst[ty] |= 1ull << tx;
+		most[0] = tx > most[0] ? tx : most[0];
+		most[1] = ty > most[1] ? ty : most[1];
+		region += step;
+		if (control & 0x80000000) {
+			C->second = count < (most[0] + 1) * (most[1] + 1);
+			return;
+		}
+	}
+}
+
 static void hollyRender(struct Holly* H, struct HollyCore* C) {
 	uint32_t region = HOLLY_PVR(H, PVR_REGION_BASE) & 0xFFFFFC, scaler = HOLLY_PVR(H, PVR_SCALER_CTL);
 	bool type2 = HOLLY_PVR(H, PVR_FPU_PARAM_CFG) & (1u << 21);
@@ -1044,14 +1072,17 @@ static void hollyRender(struct Holly* H, struct HollyCore* C) {
 		C->screen = calloc(CORE_SCREEN_WIDTH * CORE_SCREEN_HEIGHT, 4);
 	}
 	C->screenWidth = C->screenHeight = 0;
+	hollyRegions(H, C);
 	// as many words of object lists as video RAM holds, a region entry counting as a tile's worth
 	C->budget = (H->vramMask + 1) / 4;
 	while (C->budget >= CORE_PIXELS) {
 		C->budget -= CORE_PIXELS;
 		uint32_t control = taRegion(H, region), list[5];
+		bool others = taRegionOthers(C, region, control);
 		for (unsigned i = 0; i < 5; ++i) {
-			list[i] = i < 4 || type2 ? taRegion(H, region + 4 + 4 * i) : 0x80000000;
+			list[i] = !others && (i < 4 || type2) ? taRegion(H, region + 4 + 4 * i) : 0x80000000;
 		}
+		control |= others ? 0x50000000 : 0;  // (no depth clear, no flush)
 		region += type2 ? 24 : 20;
 		struct CoreTile T = { (control >> 2) & 63, (control >> 8) & 63, half & 1 ? 0.5 : 0, half & 2 ? 0.5 : 0 };
 		C->count = 0;
@@ -1111,7 +1142,7 @@ static void hollyRender(struct Holly* H, struct HollyCore* C) {
 		if (!(control & 0x10000000)) {
 			coreFlush(H, C, &T, scaled && C->screen);
 		}
-		if ((control & 0x80000000) && !taRegionMore(H, &region)) {
+		if ((control & 0x80000000) && !taRegionMore(H, C, &region)) {
 			break;
 		}
 	}
@@ -1414,7 +1445,7 @@ static void coreSceneList(struct Holly* H, struct HollyCore* C, struct HollyScen
 	while (C->budget >= CORE_PIXELS) {
 		C->budget -= CORE_PIXELS;
 		uint32_t control = taRegion(H, region);
-		uint32_t pointer = slot < 4 || type2 ? taRegion(H, region + 4 + 4 * slot) : 0x80000000;
+		uint32_t pointer = (slot < 4 || type2) && !taRegionOthers(C, region, control) ? taRegion(H, region + 4 + 4 * slot) : 0x80000000;
 		region += type2 ? 24 : 20;
 		unsigned tx = (control >> 2) & 63, ty = (control >> 8) & 63;
 		for (uint32_t a = pointer & 0xFFFFFC; !(pointer & 0x80000000) && C->budget; --C->budget) {
@@ -1447,7 +1478,7 @@ static void coreSceneList(struct Holly* H, struct HollyCore* C, struct HollyScen
 				}
 			}
 		}
-		if ((control & 0x80000000) && !taRegionMore(H, &region)) {
+		if ((control & 0x80000000) && !taRegionMore(H, C, &region)) {
 			break;
 		}
 	}
@@ -1476,9 +1507,9 @@ static bool coreSceneTaken(struct Holly* H, struct HollyCore* C, struct HollySce
 		bool type2 = HOLLY_PVR(H, PVR_FPU_PARAM_CFG) & (1u << 21), last = false;
 		for (unsigned entries = 0; entries < HOLLY_TILES && !last; ++entries) {
 			uint32_t control = taRegion(H, region);
-			uint32_t pointer = slot < 4 || type2 ? taRegion(H, region + 4 + 4 * slot) : 0x80000000;
+			uint32_t pointer = (slot < 4 || type2) && !taRegionOthers(C, region, control) ? taRegion(H, region + 4 + 4 * slot) : 0x80000000;
 			region += type2 ? 24 : 20;
-			last = (control & 0x80000000) && !taRegionMore(H, &region);
+			last = (control & 0x80000000) && !taRegionMore(H, C, &region);
 			if (pointer & 0x80000000) {
 				continue;
 			}
@@ -1519,9 +1550,9 @@ static bool coreSceneTaken(struct Holly* H, struct HollyCore* C, struct HollySce
 	uint64_t reads = 0;
 	for (unsigned budget = (H->vramMask + 1) / 4; budget >= CORE_PIXELS && !last; budget -= CORE_PIXELS) {
 		uint32_t control = taRegion(H, region);
-		uint32_t pointer = slot < 4 || type2 ? taRegion(H, region + 4 + 4 * slot) : 0x80000000;
+		uint32_t pointer = (slot < 4 || type2) && !taRegionOthers(C, region, control) ? taRegion(H, region + 4 + 4 * slot) : 0x80000000;
 		region += type2 ? 24 : 20;
-		last = (control & 0x80000000) && !taRegionMore(H, &region);
+		last = (control & 0x80000000) && !taRegionMore(H, C, &region);
 		reads += CORE_PIXELS;
 		if (pointer & 0x80000000) {
 			continue;
@@ -1610,15 +1641,23 @@ static void hollyScene(struct Holly* H, struct HollyCore* C, struct HollyScene* 
 	bool type2 = HOLLY_PVR(H, PVR_FPU_PARAM_CFG) & (1u << 21), clear = false, preSort = false;
 	unsigned most[2] = { 0, 0 };
 	S->count = 0;
+	hollyRegions(H, C);
 	for (unsigned budget = (H->vramMask + 1) / 4; budget >= CORE_PIXELS; budget -= CORE_PIXELS) {
 		uint32_t control = taRegion(H, region), translucent = taRegion(H, region + 12);
+		if (taRegionOthers(C, region, control)) {
+			region += type2 ? 24 : 20;
+			if ((control & 0x80000000) && !taRegionMore(H, C, &region)) {
+				break;
+			}
+			continue;
+		}
 		region += type2 ? 24 : 20;
 		unsigned tx = (control >> 2) & 63, ty = (control >> 8) & 63;
 		most[0] = tx > most[0] ? tx : most[0];
 		most[1] = ty > most[1] ? ty : most[1];
 		clear |= !(control & 0x40000000);
 		preSort |= type2 && (control & 0x20000000) && !(translucent & 0x80000000);
-		if ((control & 0x80000000) && !taRegionMore(H, &region)) {
+		if ((control & 0x80000000) && !taRegionMore(H, C, &region)) {
 			break;
 		}
 	}

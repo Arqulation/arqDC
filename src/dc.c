@@ -352,7 +352,11 @@ static inline void dcWrite(struct DC* dc, uint32_t a, unsigned size, uint32_t v)
 		if ((a >> 26) == 3 && dc->ramCode[(a & dc->ramMask) >> 2]) {
 			jitCodeWritten(dc, a, (int) size);
 		} else if ((a >> 26) == 1) {
-			dcVramWritten(dc, (uint32_t) (p - dc->holly.vram));
+			// (not the NAOMI 2's second CLX2's, which no texture is made from)
+			uint8_t* B = dc->holly.vramB;
+			if (!B || p < B || p >= B + HOLLY_VRAM_MAX) {
+				dcVramWritten(dc, (uint32_t) (p - dc->holly.vram));
+			}
 		} else if ((a >> 26) == 0) {
 			// an arcade board's battery-backed RAM: for the frontend to save
 			dc->flashChip.changed = true;

@@ -159,6 +159,11 @@ struct HollyCore {
 	uint32_t* screen;
 	unsigned screenWidth, screenHeight;
 	uint32_t budget;
+	// The NAOMI 2's two region arrays, for this render (holly.inc's hollyRegions()): whether the walks
+	// go on into the second CLX2's, and the tiles the first's names (a bit for each, by row), which the
+	// second's entries leave alone
+	bool second;
+	uint64_t namedFirst[64];
 	// For a renderer on the GPU, which keeps textures made from video RAM: renders counts the renders
 	// begun, and written[] has, for each 4 KB of video RAM (by its 64-bit path offset), the count when it
 	// was last written. What was made from video RAM during render n is still good while none of its

@@ -51,14 +51,22 @@ static inline uint32_t taRegion(const struct Holly* H, uint32_t at) {
 	return taRead(H, at);
 }
 
-// After the region array's last entry: true, and *region the second CLX2's array, when there's one
-// still to go (that array is where the first's is, in its own video RAM)
-static inline bool taRegionMore(const struct Holly* H, uint32_t* region) {
-	if (!H->vramB || (*region & 0x80000000)) {
+// After the region array's last entry: true, and *region the second CLX2's array, when this render
+// takes it (C->second); that array is where the first's is, in its own video RAM
+static inline bool taRegionMore(const struct Holly* H, const struct HollyCore* C, uint32_t* region) {
+	if (!C->second || (*region & 0x80000000)) {
 		return false;
 	}
 	*region = (HOLLY_PVR(H, PVR_REGION_BASE) & 0xFFFFFC) | 0x80000000;
 	return true;
+}
+
+// Whether the region array's entry at region (its control word control) is one the render leaves alone:
+// the second CLX2's, for a tile the first's names. Each CLX2 writes the tiles it draws into its own video
+// RAM, and the picture shows each tile from the one whose array names it, so what the second draws
+// there (a game's first entry, a flush of nothing, say) isn't seen.
+static inline bool taRegionOthers(const struct HollyCore* C, uint32_t region, uint32_t control) {
+	return (region & 0x80000000) && (C->namedFirst[(control >> 8) & 63] >> ((control >> 2) & 63) & 1);
 }
 
 static inline void taWrite(struct Holly* H, uint32_t a, uint32_t v) {
