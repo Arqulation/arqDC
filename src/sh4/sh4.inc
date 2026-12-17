@@ -103,6 +103,9 @@ static bool sh4DecodeInit(void) {
 			x = (x - free) & free;
 		} while (x);
 	}
+	// H'0000 isn't one of the manual's, but the chip runs it as a NOP: games have it in a delay slot,
+	// where an illegal instruction would stop them
+	sh4OpOf[0x0000] = SH4_OP_NOP;
 	done = true;
 	return ok;
 }
