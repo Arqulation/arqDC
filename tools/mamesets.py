@@ -286,10 +286,11 @@ for f, name, d, game in rows:
     table.append(dict(system=system, board=board, controls=controls, analog=analog, disk=d['disk'], size=size, fill=fill, key=int(key, 16) & 0xFFFFFFFF,
                       id=int(rid, 16) & 0xFFFFFFFF, first=first, count=len(romlist) - first, root=root(name)))
 
-# the same BIOS file listed by several BIOS sets goes in once per system
+# the same BIOS file listed twice by one BIOS goes in once (a file several BIOS sets share goes in once
+# for each, as an entry names one BIOS)
 seen, blist = set(), []
 for sysname, r in bioses:
-    k = (sysname, r['crc'], r['offset'], r['source'], r['region'])
+    k = (sysname, r['crc'], r['offset'], r['source'], r['region'], r['bios'])
     if k not in seen:
         seen.add(k)
         blist.append((sysname, r))
