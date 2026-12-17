@@ -27,8 +27,10 @@ enum { HOPPER_KEPT = offsetof(struct Hopper, length) };
 static uint8_t hopperSaved[HOPPER_KEPT];
 static uint8_t nvmemSaved[DC_FLASH_SIZE];
 static size_t nvmemSize;
+// Saving: once what's kept has changed (dirty), when it has been quiet for 2 s, or 10 s after the first
+// change kept no later (a game may keep its battery-backed RAM changing all the time)
 static bool dirty;
-static unsigned quiet;
+static unsigned quiet, waiting;
 // The rotary encoders' counts
 static int32_t rotary[4];
 
@@ -151,7 +153,7 @@ bool arcadeOpen(struct DC* dc, const char* path, retro_environment_t environment
 	loadSaved(dc);
 	memset(rotary, 0, sizeof(rotary));
 	dirty = false;
-	quiet = 0;
+	quiet = waiting = 0;
 	loaded = true;
 	return true;
 }
@@ -179,6 +181,7 @@ void arcadeSave(struct DC* dc, bool now) {
 	}
 	bool hopper = memcmp(hopperSaved, &dc->board.hopper, HOPPER_KEPT) != 0;
 	if (main || mie || cart || cards || hopper || memcmp(nvmemSaved, dc->flash, nvmemSize)) {
+		waiting = dirty ? waiting : 0;
 		dirty = true;
 		quiet = 0;
 		memcpy(nvmemSaved, dc->flash, nvmemSize);
@@ -186,7 +189,8 @@ void arcadeSave(struct DC* dc, bool now) {
 	} else if (dirty) {
 		++quiet;
 	}
-	if (!dirty || !(now || quiet >= 120) || !nvmemPath[0]) {
+	waiting += dirty;
+	if (!dirty || !(now || quiet >= 120 || waiting >= 600) || !nvmemPath[0]) {
 		return;
 	}
 	dirty = false;
