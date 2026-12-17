@@ -225,6 +225,14 @@ void dcOpenLid(struct DC* dc);
 // (seconds since 1970 in UTC) as the clock would read in local time.
 void dcSetClock(struct DC* dc, uint32_t seconds);
 uint32_t dcLocalTime(int64_t unixTime);
+// The settings the boot ROM keeps in the flash's user partition (H'1C000 on): 64-byte blocks after
+// the partition's header, taken in order, each a 2-byte number, its data and a CRC, a bitmap in the
+// last (a 0 bit for each block taken); of the blocks with one number, the last taken holds its data.
+// The settings (number 5) hold from their byte 2 the time the date was last set, and the boot ROM asks
+// for the date again when the clock is before it or weeks past it (a console whose battery has run
+// down). dcStampSettings() puts the clock's time there, as setting the date would, when the flash has
+// settings; the flash is otherwise left as it is (flashChip.changed too).
+void dcStampSettings(struct DC* dc);
 // The Maple devices. What is plugged into a port (0-3; MAPLE_NONE, MAPLE_CONTROLLER and the others in
 // maple/maple.h: a controller is on port 0 from the start) and into its sockets (0 and 1; MAPLE_EMPTY,
 // MAPLE_VMU or MAPLE_VIBRATION, for a device that has the socket: the controller has two, the sticks,

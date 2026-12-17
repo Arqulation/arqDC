@@ -15,7 +15,8 @@
 // end, as a PPM picture; with --packets, each packet command the drive takes, as it takes it. --press
 // holds a button of the controller on port 0 (a, b, x, y, start, up, down, left, right) for 6 fields
 // from the field given. --clock sets the AICA's clock: to the host's local time, or to seconds since
-// 1950 (otherwise it starts at 1 January 2000). --device puts a device in a port (A to D: controller,
+// 1950 (otherwise it starts at 1 January 2000), and stamps the flash's settings with it as the core
+// does (dcStampSettings). --device puts a device in a port (A to D: controller,
 // arcade, twin, racing, pedals, fishing, gun, mouse, keyboard or none; A has a controller unless told),
 // --socket puts a VMU, a vibration pack or nothing (vmu, pack, empty) in a socket (A1 is port A's
 // first; all are empty unless told), and --vmu gives a socket's VMU a file: read at the start
@@ -561,6 +562,7 @@ int main(int argc, char** argv) {
 	}
 	if (clock) {
 		dcSetClock(dc, strcmp(clock, "now") ? (uint32_t) strtoul(clock, NULL, 0) : dcLocalTime(time(NULL)));
+		dcStampSettings(dc);
 	}
 #ifdef ARQ_DC_GPU
 	GfxDevice* device = NULL;

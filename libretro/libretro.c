@@ -714,6 +714,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 		memcpy(flashCode[0], dc->flash + DC_FLASH_SYSTEM, DC_FLASH_REGION_CODE);
 		memcpy(flashCode[1], dc->flash + DC_FLASH_SYSTEM_COPY, DC_FLASH_REGION_CODE);
 		applyRegion(true);
+		dcStampSettings(dc);
 	}
 	shown = 1;
 	aspect = 4.0f / 3.0f;

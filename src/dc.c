@@ -1254,6 +1254,41 @@ void dcSetClock(struct DC* dc, uint32_t seconds) {
 	dc->aica.rtcSince = dc->cpu.cycles;
 }
 
+// The boot ROM's CRC of a user block's first 62 bytes: CCITT's polynomial (H'1021) from H'FFFF, MSB
+// first, complemented
+static uint16_t dcUserBlockCrc(const uint8_t* b) {
+	uint32_t n = 0xFFFF;
+	for (int i = 0; i < 62; ++i) {
+		n ^= (uint32_t) b[i] << 8;
+		for (int k = 0; k < 8; ++k) {
+			n = n & 0x8000 ? (n << 1) ^ 0x1021 : n << 1;
+		}
+	}
+	return (uint16_t) ~n;
+}
+
+void dcStampSettings(struct DC* dc) {
+	enum { START = 0x1C000, BLOCKS = 0x4000 / 64, BITMAP = BLOCKS - 1, SETTINGS = 5 };
+	uint8_t* part = dc->flash + START;
+	if (memcmp(part, "KATANA_FLASH", 12)) {
+		return;
+	}
+	// the blocks are taken in order: the first one the bitmap shows free ends the search
+	uint8_t* found = NULL;
+	for (unsigned b = 1; b < BITMAP && !(part[BITMAP * 64 + (b - 1) / 8] & 0x80 >> (b - 1) % 8); ++b) {
+		uint8_t* block = part + b * 64;
+		if ((block[0] | block[1] << 8) == SETTINGS && (block[62] | block[63] << 8) == dcUserBlockCrc(block)) {
+			found = block;
+		}
+	}
+	if (found) {
+		uint32_t t = dc->aica.rtc;
+		found[2] = (uint8_t) t, found[3] = (uint8_t) (t >> 8), found[4] = (uint8_t) (t >> 16), found[5] = (uint8_t) (t >> 24);
+		uint16_t crc = dcUserBlockCrc(found);
+		found[62] = (uint8_t) crc, found[63] = (uint8_t) (crc >> 8);
+	}
+}
+
 void dcSetDevice(struct DC* dc, unsigned port, unsigned device) {
 	if (port < MAPLE_PORTS && device < MAPLE_DEVICES) {
 		struct MaplePort* P = &dc->maple.port[port];
