@@ -894,8 +894,65 @@ static void hollyTaParameter(struct Holly* H, const uint32_t* block) {
 	// 3 and 6 aren't parameters: the manual names no error for them (docs/OPEN.md 19)
 }
 
+// ---- The YUV converter
+//
+// A movie's pictures come to H'10800000 a macroblock of 16 by 16 pixels at a time and go into texture
+// memory as YUV422 texels (each pair of pixels U and its first Y, then V and its second Y), from
+// TA_YUV_TEX_BASE (a 64-bit path offset). TA_YUV_TEX_CTRL: bits 0-5 the macroblocks across less one,
+// bits 8-13 those down less one, bit 16 each macroblock a 16 by 16 texture of its own (one after another)
+// rather than one picture of them all, bit 24 the macroblocks YUV422 (512 bytes: U and V 8 by 16, then
+// four 8 by 8 blocks of Y, left to right and top to bottom) rather than YUV420 (384 bytes: U and V 8 by
+// 8, then the Y). TA_YUV_TEX_CNT counts the macroblocks done, and the last of the picture raises the
+// interrupt; another macroblock then begins a picture again, as writing TA_YUV_TEX_BASE or
+// TA_YUV_TEX_CTRL does.
+
+static void taYuvStart(struct Holly* H) {
+	H->yuvFill = 0;
+	HOLLY_PVR(H, PVR_TA_YUV_TEX_CNT) = 0;
+}
+
+static void taYuvMacroblock(struct Holly* H) {
+	uint32_t ctrl = HOLLY_PVR(H, PVR_TA_YUV_TEX_CTRL), across = (ctrl & 63) + 1, down = ((ctrl >> 8) & 63) + 1;
+	uint32_t n = HOLLY_PVR(H, PVR_TA_YUV_TEX_CNT);
+	if (n >= across * down) {
+		n = 0;
+	}
+	bool own = ctrl & 0x10000, full = ctrl & 0x1000000;
+	// where its top left goes, and the bytes from one line to the next
+	uint32_t width = own ? 16 : 16 * across;
+	uint32_t at = HOLLY_PVR(H, PVR_TA_YUV_TEX_BASE) + (own ? 512 * n : 2 * (16 * width * (n / across) + 16 * (n % across)));
+	const uint8_t* b = H->yuvBlock;
+	unsigned chroma = full ? 128 : 64, luma = 2 * chroma;
+	for (unsigned y = 0; y < 16; ++y) {
+		uint32_t line = at + 2 * width * y;
+		for (unsigned x = 0; x < 16; ++x) {
+			unsigned c = (full ? y : y / 2) * 8 + x / 2;
+			uint8_t lum = b[luma + ((y / 8) * 2 + x / 8) * 64 + (y % 8) * 8 + x % 8];
+			uint32_t to = (line + 2 * x) & H->vramMask;
+			H->vram[to] = b[(x & 1 ? chroma : 0) + c];
+			H->vram[to + 1] = lum;
+		}
+		HOLLY_VRAM_WRITTEN(H, line & H->vramMask);
+		HOLLY_VRAM_WRITTEN(H, (line + 31) & H->vramMask);
+	}
+	HOLLY_PVR(H, PVR_TA_YUV_TEX_CNT) = ++n;
+	if (n == across * down) {
+		hollyRaise(H, HOLLY_INT_YUV);
+	}
+}
+
+static void taYuvInput(struct Holly* H, const uint32_t* block) {
+	unsigned size = HOLLY_PVR(H, PVR_TA_YUV_TEX_CTRL) & 0x1000000 ? 512 : 384;
+	memcpy(H->yuvBlock + H->yuvFill, block, 32);
+	H->yuvFill += 32;
+	if (H->yuvFill >= size) {
+		H->yuvFill = 0;
+		taYuvMacroblock(H);
+	}
+}
+
 // 32 bytes for the tile accelerator's area at address a: its FIFO (H'10000000-H'107FFFFF, and the copy
-// at H'12000000), the YUV converter (H'10800000, not here yet), or the direct paths to texture memory
+// at H'12000000), the YUV converter (H'10800000), or the direct paths to texture memory
 // (H'11000000 and H'13000000: SB_LMMODE0 and SB_LMMODE1 pick the 64-bit path or the 32-bit one).
 static void hollyTaInput(struct Holly* H, uint32_t a, const uint32_t* block) {
 	if (a & 0x01000000) {
@@ -905,7 +962,9 @@ static void hollyTaInput(struct Holly* H, uint32_t a, const uint32_t* block) {
 			memcpy(H->vram + at, &block[i], 4);
 			HOLLY_VRAM_WRITTEN(H, at);
 		}
-	} else if (!(a & 0x00800000)) {
+	} else if (a & 0x00800000) {
+		taYuvInput(H, block);
+	} else {
 		hollyTaParameter(H, block);
 	}
 }

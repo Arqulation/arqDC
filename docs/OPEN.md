@@ -433,8 +433,9 @@ manual, with Flycast and MAME as places to look; what they don't settle is liste
   counts from its start, not from its prescaler's phase.
 - Holly's other DMA engines (sort, PVR): their registers keep what is written, nothing moves. The ch2,
   Maple, GD and G2 DMAs move, but the CPU's channel 2 doesn't raise its DMTE2 interrupt.
-- The tile accelerator's YUV converter, palette textures with the VQ bit, and the renderer on the GPU
-  (milestone 3); the software renderer isn't timed and draws a frame at a time.
+- Palette textures with the VQ bit, and the renderer on the GPU (milestone 3); the YUV converter
+  converts each macroblock at once, taking no time; the software renderer isn't timed and draws a
+  frame at a time.
 - The AICA's own DMA and MIDI, the modem (the BIOS reads H'00600004 once) and the broadband adapter.
 - Discs: a .cdi with CD-Text, and the drive's answer to H'71.
 - Maple's other devices: the microphone, the camera and the other countries' keyboards. The VMU's own

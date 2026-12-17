@@ -25,7 +25,7 @@
 // for addresses these say they don't know).
 //
 // Register names are the manual's (SB_ for the system block). Not here yet: the PVR DMA engine and the
-// sort DMA, the YUV converter, the light gun latch.
+// sort DMA, the light gun latch.
 
 #ifndef HOLLY_NEVER
 #define HOLLY_NEVER UINT64_MAX
@@ -726,6 +726,12 @@ static bool hollyPvrWrite(struct Holly* H, uint32_t r, uint32_t v) {
 		if (v & 0x80000000) {
 			hollyTaInit(H, false);
 		}
+		return true;
+	case PVR_TA_YUV_TEX_BASE:
+	case PVR_TA_YUV_TEX_CTRL:
+		// (the converter begins a picture)
+		H->pvr[r >> 2] = v & (r == PVR_TA_YUV_TEX_BASE ? 0xFFFFF8 : 0x01013F3F);
+		taYuvStart(H);
 		return true;
 	case PVR_TA_LIST_CONT:
 		H->pvr[r >> 2] = v & 0x80000000;

@@ -99,6 +99,9 @@ struct Holly {
 	bool taHalf;
 	uint8_t taFill;
 	uint32_t taBlock[8];
+	// The YUV converter (ta.inc): the macroblock coming in and how many of its bytes have come
+	uint16_t yuvFill;
+	uint8_t yuvBlock[512];
 	uint32_t taParam[16];
 	// The global parameters in force: the parameter control word, the ISP/TSP instruction word as it goes
 	// into memory, the TSP instruction and texture control words of each volume, the face colours of each
