@@ -284,7 +284,7 @@ for f, name, d, game in rows:
             continue
         romlist.append((region, r))
     table.append(dict(system=system, board=board, controls=controls, analog=analog, disk=d['disk'], size=size, fill=fill, key=int(key, 16) & 0xFFFFFFFF,
-                      id=int(rid, 16) & 0xFFFFFFFF, first=first, count=len(romlist) - first, root=root(name)))
+                      id=int(rid, 16) & 0xFFFFFFFF, first=first, count=len(romlist) - first, root=root(name), name=name))
 
 # the same BIOS file listed twice by one BIOS goes in once (a file several BIOS sets share goes in once
 # for each, as an entry names one BIOS)
@@ -317,8 +317,8 @@ with open(out, 'w') as o:
         o.write(rom(region, r).replace('\t{', '\t{ 0,', 1))
     o.write('};\n\nstatic const struct BoardSet boardSets[] = {\n')
     for t in table:
-        o.write('\t{ DC_SYSTEM_%s, BOARD_%s, BOARD_CONTROLS_%s, 0x%02X, %d, 0x%08X, 0x%08X, 0x%08X, %d, %d, 0x%016X, %s },\n' % (
+        o.write('\t{ DC_SYSTEM_%s, BOARD_%s, BOARD_CONTROLS_%s, 0x%02X, %d, 0x%08X, 0x%08X, 0x%08X, %d, %d, 0x%016X, %s, "%s" },\n' % (
             t['system'], t['board'], t['controls'], t['fill'], t['root'], t['size'], t['key'], t['id'], t['first'], t['count'],
-            t['analog'], '"%s"' % t['disk'] if t['disk'] else 'NULL'))
+            t['analog'], '"%s"' % t['disk'] if t['disk'] else 'NULL', t['name']))
     o.write('};\n')
 print('%d sets, %d ROM entries, %d BIOS entries' % (len(table), len(romlist), len(blist)))

@@ -40,6 +40,7 @@ struct BoardSet {
 	uint16_t first, count;
 	uint64_t analog;
 	const char* disk;  // a GD-ROM set's disc image's name, NULL for others
+	const char* name;  // MAME's name for the set
 };
 
 struct BoardBiosRegion {
@@ -166,15 +167,31 @@ static void boardScore(const struct BoardSet* s, const struct ZipList* list, uns
 	}
 }
 
+// Whether a zip's file name (its folders and .zip aside) is the set's name
+static bool boardNamed(const struct BoardSet* s, const char* path) {
+	const char* base = path;
+	for (const char* c = path; *c; ++c) {
+		if (*c == '/' || *c == '\\') {
+			base = c + 1;
+		}
+	}
+	size_t n = strlen(s->name);
+	return strncasecmp(base, s->name, n) == 0 && strcasecmp(base + n, ".zip") == 0;
+}
+
 // The set the zip's files are most of: the one with the most of them, then the one missing the fewest
-// (a clone over its parent, a zip of which holds the parent's files and the clone's few)
-static int boardFind(const struct ZipList* list) {
+// (a clone over its parent, a zip of which holds the parent's files and the clone's few), then the one
+// the zip is named after (sets made of the same files, such as GD-ROM games and the update discs that
+// use their PICs)
+static int boardFind(const struct ZipList* list, const char* path) {
 	int best = -1;
 	unsigned bestHave = 0, bestTotal = 0;
 	for (int s = 0; s < BOARD_SETS; ++s) {
 		unsigned have, total;
 		boardScore(&boardSets[s], list, &have, &total);
-		if (have > bestHave || (have == bestHave && have && total - have < bestTotal - bestHave)) {
+		bool tie = have == bestHave && have && total - have == bestTotal - bestHave;
+		if (have > bestHave || (have == bestHave && have && total - have < bestTotal - bestHave) ||
+		    (tie && boardNamed(&boardSets[s], path) && !boardNamed(&boardSets[best], path))) {
 			best = s, bestHave = have, bestTotal = total;
 		}
 	}
@@ -186,7 +203,7 @@ bool boardIsSet(const char* path) {
 	if (!zipList(path, &list)) {
 		return false;
 	}
-	int s = boardFind(&list);
+	int s = boardFind(&list, path);
 	zipListFree(&list);
 	return s >= 0;
 }
@@ -496,7 +513,7 @@ bool boardOpen(const char* path, const char* systemDir, struct BoardImage* image
 		snprintf(error, errorSize, "Can't read %s as a zip.", path);
 		return false;
 	}
-	int s = boardFind(&places.list[0]);
+	int s = boardFind(&places.list[0], path);
 	if (s < 0) {
 		snprintf(error, errorSize, "The zip isn't a set of an Atomiswave, NAOMI or NAOMI 2 game this core knows.");
 		placesFree(&places);
