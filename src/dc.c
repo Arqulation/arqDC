@@ -511,7 +511,8 @@ static inline void dcSerialOut(struct DC* dc, uint8_t byte) {
 
 // The ch2 DMA: the CPU's DMA channel 2 reads RAM from its SAR2 and Holly takes it to SB_C2DSTAT, 32 bytes
 // at a time; then channel 2 has moved on as if it had counted the transfer out (SAR2 past it, DMATCR2
-// at 0, CHCR2.TE set). Its own end interrupt (DMTE2) isn't raised yet.
+// at 0, CHCR2.TE set), which asks for its end interrupt (DMTE2) when CHCR2.IE is set.
+static void sh4UpdateInterrupts(struct SH4* S);
 static void dcCh2Dma(struct DC* dc) {
 	struct SH4* S = &dc->cpu;
 	uint32_t source = S->sar[2], destination = HOLLY_SB(&dc->holly, SB_C2DSTAT), length = HOLLY_SB(&dc->holly, SB_C2DLEN);
@@ -525,6 +526,7 @@ static void dcCh2Dma(struct DC* dc) {
 	S->sar[2] = source + length;
 	S->dmatcr[2] = 0;
 	S->chcr[2] |= 2;
+	sh4UpdateInterrupts(S);
 }
 
 // The GD-DMA's data written from a physical address on, a word at a time (a byte at a time for a part

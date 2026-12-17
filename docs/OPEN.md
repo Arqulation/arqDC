@@ -432,7 +432,7 @@ manual, with Flycast and MAME as places to look; what they don't settle is liste
   refresh timer and port A, the clocks, the interrupt controller and the timer unit are in. A timer
   counts from its start, not from its prescaler's phase.
 - Holly's other DMA engines (sort, PVR): their registers keep what is written, nothing moves. The ch2,
-  Maple, GD and G2 DMAs move, but the CPU's channel 2 doesn't raise its DMTE2 interrupt.
+  Maple, GD and G2 DMAs move.
 - Palette textures with the VQ bit, and the renderer on the GPU (milestone 3); the YUV converter
   converts each macroblock at once, taking no time; the software renderer isn't timed and draws a
   frame at a time.

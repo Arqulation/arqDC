@@ -230,6 +230,10 @@ static void sh4UpdateInterrupts(struct SH4* S) {
 	SH4_REQUEST((S->tmu[2].tcr & SH4_TCR_ICPF) && (S->tmu[2].tcr & 0xC0) == 0xC0, (S->ipr[0] >> 4) & 15, 0x460);
 	SH4_REQUEST((S->rtcsr & SH4_RTCSR_CMF) && (S->rtcsr & SH4_RTCSR_CMIE), (S->ipr[1] >> 8) & 15, 0x580);
 	SH4_REQUEST((S->rtcsr & SH4_RTCSR_OVF) && (S->rtcsr & SH4_RTCSR_OVIE), (S->ipr[1] >> 8) & 15, 0x5A0);
+	// the DMA controller's channels at their transfers' ends (CHCR's TE with its IE)
+	for (unsigned n = 0; n < 4; ++n) {
+		SH4_REQUEST((S->chcr[n] & 6) == 6, (S->ipr[2] >> 12) & 15, 0x640 + 0x20 * n);
+	}
 	if (S->scscr2 & (SH4_SCIF_RIE | SH4_SCIF_TIE)) {
 		uint16_t status = sh4ScifStatus(S);
 		SH4_REQUEST((S->scscr2 & SH4_SCIF_RIE) && (status & (SH4_SCIF_RDF | SH4_SCIF_DR)), (S->ipr[2] >> 4) & 15, 0x720);
@@ -569,7 +573,10 @@ static bool sh4ModuleWrite(struct SH4* S, uint32_t a, unsigned size, uint32_t v)
 		case 0x0: S->sar[n] = v; return true;
 		case 0x4: S->dar[n] = v; return true;
 		case 0x8: S->dmatcr[n] = v & 0xFFFFFF; return true;
-		case 0xC: S->chcr[n] = sh4ClearOnly(S->chcr[n], v, 2) | (v & ~2u); return true;  // TE can only be cleared
+		case 0xC:
+			S->chcr[n] = sh4ClearOnly(S->chcr[n], v, 2) | (v & ~2u);  // TE can only be cleared
+			sh4UpdateInterrupts(S);
+			return true;
 		}
 	}
 	if (a >= 0xFFC80000 && a < 0xFFC80040 && !(a & 3)) {
