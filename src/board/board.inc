@@ -1043,19 +1043,16 @@ static void boardEepromFit(struct DC* dc) {
 // offset...), two bytes of 7 bits, and the three's XOR in 7 bits. The board answers each with the wheel's
 // position, the same way: H'90, its upper and lower 7 bits (of 14, H'2000 the centre), their XOR. The
 // games wait for that answer. After a reset (H'7F) the game checks the motor turns the wheel: until it
-// turns the motor off, the wheel goes as the torque (command 4: 14 bits, H'80 none) pushes it, a step
-// a byte; then it's where the player holds it (the centre here). What the commands ask of the motor
-// isn't felt. (The protocol as Flycast's notes on it, and the drive board translators' documentation,
-// describe it.)
+// turns the motor off, nobody holds the wheel and it turns as the torque (command 4: 14 bits, H'80
+// none) pushes it, each frame, until it reaches a stop. The wheel is the I/O board's first analog
+// channel (every driving cabinet's), so the game sees it turn there too, as it does on the cabinet,
+// where the wheel's potentiometer is what the I/O board reads; a game may wait for it to move (one
+// that doesn't see it move says the board doesn't answer). Otherwise the wheel is where the player
+// holds it. What the commands ask of the motor isn't felt. (The protocol as Flycast's notes on it, and
+// the drive board translators' documentation, describe it.)
 
 static void boardDriveMidi(struct DC* dc, uint8_t byte) {
 	struct DriveBoard* D = &dc->board.drive;
-	if (D->calibrating) {
-		int32_t p = D->position + D->torque;
-		D->position = p < 0 ? 0 : p > 16383 ? 16383 : p;
-	} else {
-		D->position = 0x2000;
-	}
 	if (byte & 0x80) {
 		D->at = 0;
 	}
@@ -1083,6 +1080,28 @@ static void boardDriveMidi(struct DC* dc, uint8_t byte) {
 			aicaMidiIn(&dc->aica, answer[i]);
 		}
 	}
+}
+
+// Each frame: the wheel turned by the motor (a step as large as the torque's four packet bytes made
+// before), or where the player holds it
+static void boardDriveFrame(struct DC* dc) {
+	struct DriveBoard* D = &dc->board.drive;
+	if (D->calibrating) {
+		int32_t p = D->position + 4 * D->torque;
+		D->position = p < 0 ? 0 : p > 16383 ? 16383 : p;
+	} else {
+		D->position = dc->arcadeIn.analog[0] >> 2;
+	}
+}
+
+// The controls as the I/O board reads them: the wheel where the motor has turned it, while it does
+static const struct ArcadeInputs* boardInputs(struct DC* dc) {
+	if (!dc->board.drive.calibrating) {
+		return &dc->arcadeIn;
+	}
+	dc->boardIn = dc->arcadeIn;
+	dc->boardIn.analog[0] = (uint16_t) (dc->board.drive.position << 2);
+	return &dc->boardIn;
 }
 
 // ---- The board, whichever it is

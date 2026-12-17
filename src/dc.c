@@ -618,12 +618,12 @@ static bool dcMapleExternal(struct DC* dc, unsigned port, const uint32_t* frame,
 		return true;
 	}
 	if (dc->cart.mieRom) {
-		mieRun(&dc->board.mie, dc->cart.mieRom, &dc->arcadeIn, dc->cpu.cycles);
+		mieRun(&dc->board.mie, dc->cart.mieRom, boardInputs(dc), dc->cpu.cycles);
 	}
 	if (hopperFrame(dc)) {
 		sh4SerialArrived(&dc->cpu);
 	}
-	*out = dc->cart.mieRom ? mieFrame(&dc->board.mie, dc->cart.mieRom, &dc->arcadeIn, frame, words, reply, 256) : 0;
+	*out = dc->cart.mieRom ? mieFrame(&dc->board.mie, dc->cart.mieRom, boardInputs(dc), frame, words, reply, 256) : 0;
 	return true;
 }
 
@@ -1375,6 +1375,9 @@ static inline void dcRun(struct DC* dc) {
 
 void dcRunFrame(struct DC* dc) {
 	uint64_t fields = dc->holly.fields;
+	if (dc->system == DC_SYSTEM_NAOMI || dc->system == DC_SYSTEM_NAOMI2) {
+		boardDriveFrame(dc);
+	}
 	dc->limit = dc->cpu.cycles + 2 * DC_FRAME_CLOCKS;
 	dcSchedule(dc);
 	if (dc->jit) {
@@ -1391,7 +1394,7 @@ void dcRunFrame(struct DC* dc) {
 		dimmFrame(dc);
 	}
 	if ((dc->system == DC_SYSTEM_NAOMI || dc->system == DC_SYSTEM_NAOMI2) && dc->cart.mieRom) {
-		mieRun(&dc->board.mie, dc->cart.mieRom, &dc->arcadeIn, dc->cpu.cycles);
+		mieRun(&dc->board.mie, dc->cart.mieRom, boardInputs(dc), dc->cpu.cycles);
 	}
 }
 

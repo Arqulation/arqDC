@@ -128,8 +128,9 @@ struct DC {
 	struct BoardCart cart;
 	// The NAOMI 2's Elan's RAM (DC_ELAN_RAM_SIZE), NULL on the other systems; it's saved
 	uint8_t* elanRam;
-	// The NAOMI's controls, as the frontend sets them (not state)
-	struct ArcadeInputs arcadeIn;
+	// The NAOMI's controls, as the frontend sets them (not state), and as the I/O board reads them while
+	// the drive board's motor turns the wheel (boardInputs())
+	struct ArcadeInputs arcadeIn, boardIn;
 	// The renderer's scratch, and how the disc in the drive is read: not part of the machine's state.
 	// A renderer of the frontend's (dcSetRenderer()) and the render it is given.
 	struct HollyCore core;
