@@ -501,7 +501,6 @@ static bool boardGdrom(const char* path, int found, struct BoardImage* image, ch
 	free(image->rom);
 	image->rom = rom;
 	image->romSize = size;
-	image->board = BOARD_ROM;
 	return true;
 }
 

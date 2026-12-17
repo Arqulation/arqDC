@@ -790,8 +790,13 @@ static void naomiTake(struct DC* dc, uint32_t at, uint8_t out[2]) {
 	out[1] = at + 1 < C->size ? C->rom[at + 1] : 0xFF;
 }
 
+#include "board/dimm.inc"
+
 static uint32_t naomiRead(struct DC* dc, uint32_t offset) {
 	struct Board* B = &dc->board;
+	if (dc->cart.dimm && offset >= 0x3C && offset <= 0x4C) {
+		return dimmRead(dc, offset);
+	}
 	switch (offset) {
 	case 0x08: {
 		if (naomiStreams(dc)) {
@@ -835,6 +840,10 @@ static uint32_t naomiRead(struct DC* dc, uint32_t offset) {
 static void naomiWrite(struct DC* dc, uint32_t offset, uint32_t v) {
 	struct Board* B = &dc->board;
 	v &= 0xFFFF;
+	if (dc->cart.dimm && offset >= 0x3C && offset <= 0x4C) {
+		dimmWrite(dc, offset, v);
+		return;
+	}
 	switch (offset) {
 	case 0x00: B->romOffset = (B->romOffset & 0xFFFF) | v << 16; B->pioReady = 0; break;
 	case 0x04: B->romOffset = (B->romOffset & 0xFFFF0000) | v; B->pioReady = 0; break;

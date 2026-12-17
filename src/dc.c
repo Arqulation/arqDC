@@ -807,7 +807,7 @@ const uint8_t* dcKartCard(struct DC* dc, bool* changed) {
 }
 
 void dcInsertCart(struct DC* dc, const uint8_t* rom, uint32_t size, int board, uint32_t key, uint32_t id, const uint8_t* mieRom) {
-	dc->cart = (struct BoardCart) { rom, size, key, board, 0, mieRom, id };
+	dc->cart = (struct BoardCart) { rom, size, key, board == BOARD_GD ? BOARD_ROM : board, 0, mieRom, id, board == BOARD_GD };
 	boardX76Blank(&dc->board.x76);
 	if (board == BOARD_AW) {
 		// the MPR area's start, from the header
@@ -1387,6 +1387,9 @@ void dcRunFrame(struct DC* dc) {
 	dc->limit = SH4_NEVER;
 	dcSchedule(dc);
 	++dc->frames;
+	if (dc->cart.dimm) {
+		dimmFrame(dc);
+	}
 	if ((dc->system == DC_SYSTEM_NAOMI || dc->system == DC_SYSTEM_NAOMI2) && dc->cart.mieRom) {
 		mieRun(&dc->board.mie, dc->cart.mieRom, &dc->arcadeIn, dc->cpu.cycles);
 	}

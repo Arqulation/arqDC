@@ -136,6 +136,15 @@ struct CardRw {
 	uint8_t data[2][128];
 };
 
+// The GD-ROM board's DIMM board, as the main board sees it: its four 16-bit communication registers (a
+// command with the top of its address, the rest of the address, and a 32-bit parameter), whether it has
+// started up, and the frames to its next look at the main board's test request
+struct Dimm {
+	uint16_t command, offset, parameterLow, parameterHigh;
+	uint8_t started, spare;
+	uint16_t frames;
+};
+
 struct Board {
 	// The Atomiswave's board: the EPR offset (16-bit words, the program's area), the MPR file system's
 	// record index, first file's index and the file's offset (16-bit words), the mask ROM bank, and where
@@ -177,6 +186,8 @@ struct Board {
 	struct Hopper hopper;
 	// or the kart cabinet's card reader on it
 	struct KartCards kart;
+	// The GD-ROM (DIMM) board's link to the main board
+	struct Dimm dimm;
 };
 
 // The cartridge as loaded: not part of the machine's state
@@ -191,4 +202,6 @@ struct BoardCart {
 	const uint8_t* mieRom;
 	// The M1 and M4 boards' ID (read from the board)
 	uint32_t id;
+	// Whether the ROM is a GD-ROM board's (its DIMM board's memory, loaded from its disc)
+	uint8_t dimm;
 };
