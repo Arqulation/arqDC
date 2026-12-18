@@ -1303,6 +1303,7 @@ void jitDecode(struct DC* dc, struct Inst* in, uint32_t address, uint16_t opcode
 // parent: for a block's careful copy, the block itself, whose instructions it compiles the same
 // way.
 static void idleSpan(struct Jit* jit, const struct Block* block, const struct Inst* last);
+static void idleNominate(struct Jit* jit, uint32_t key);
 
 // A block's last unit: a branch, or what is left to the exact CPU or writes SR.
 static bool endsBlock(const struct Inst* in) {
@@ -1793,6 +1794,13 @@ static void idleProbe(struct DC* dc, const struct IdleState* start) {
 	loop->valid = true;
 	loop->start = *start;
 	loop->period = period;
+	// A loop found where compiled code doesn't stop (one that waits in the functions it calls, out of
+	// its span, where the events land) becomes a head: compiled code then stops at its start for the
+	// skip after each event.
+	uint32_t key = blockKey(start->regs.pc, user);
+	if (!jitIsIdleHead(jit, key)) {
+		idleNominate(jit, key);
+	}
 }
 
 bool jitIsIdleHead(const struct Jit* jit, uint32_t key) {
@@ -1832,10 +1840,11 @@ static void idleHeadCount(struct Jit* jit, uint32_t pc, bool probe) {
 	}
 }
 
-// A block ending in a branch back to an earlier block: a loop that may be idle. arqGBA takes a
-// plain B in cartridge code; here a BRA, in RAM or the boot ROM.
+// A block ending in a branch back: a loop that may be idle. arqGBA takes a plain B in cartridge
+// code; here a BRA, or a BT or BF (a wait that tests its flag at the bottom), in RAM or the boot ROM.
 static void idleSpan(struct Jit* jit, const struct Block* block, const struct Inst* last) {
-	if (last->kind != I_BRANCH || last->id != SH4_OP_BRA || last->target >= block->pc || last->address - last->target > IDLE_SPAN_BYTES) {
+	bool back = last->id == SH4_OP_BRA || last->id == SH4_OP_BT || last->id == SH4_OP_BF || last->id == SH4_OP_BTS || last->id == SH4_OP_BFS;
+	if (last->kind != I_BRANCH || !back || last->target > last->address || last->address - last->target > IDLE_SPAN_BYTES) {
 		return;
 	}
 	uint32_t head = blockKey(last->target, block->user);
@@ -1850,6 +1859,29 @@ static void idleSpan(struct Jit* jit, const struct Block* block, const struct In
 	jit->idleSpans[jit->idleSpanNext].frame = 0;
 	jit->idleSpanNext = (jit->idleSpanNext + 1) % IDLE_SPANS;
 	++jit->idleSpanGen;
+}
+
+// Makes key an idle head, in place of the one that has skipped least, unless it was given up on.
+static void idleNominate(struct Jit* jit, uint32_t key) {
+	for (int i = 0; i < IDLE_HEADS; ++i) {
+		if (jit->idleRejected[i] == key) {
+			return;
+		}
+	}
+	int slot = 0;
+	for (int i = 1; i < IDLE_HEADS; ++i) {
+		if (jit->idleHeads[i].skips < jit->idleHeads[slot].skips) {
+			slot = i;
+		}
+	}
+	uint32_t old = jit->idleHeads[slot].key;
+	jit->idleHeads[slot].key = key;
+	jit->idleHeads[slot].probes = 0;
+	jit->idleHeads[slot].skips = 0;
+	if (old) {
+		idleRecompile(jit, old);
+	}
+	idleRecompile(jit, key);
 }
 
 // Called when events ran in compiled code at block. If that happens often enough in a frame within
@@ -1879,25 +1911,7 @@ static void idleNote(struct Jit* jit, const struct Block* constBlock) {
 	if (++span->hits != IDLE_NOMINATE || jitIsIdleHead(jit, span->head)) {
 		return;
 	}
-	for (int i = 0; i < IDLE_HEADS; ++i) {
-		if (jit->idleRejected[i] == span->head) {
-			return;
-		}
-	}
-	int slot = 0;
-	for (int i = 1; i < IDLE_HEADS; ++i) {
-		if (jit->idleHeads[i].skips < jit->idleHeads[slot].skips) {
-			slot = i;
-		}
-	}
-	uint32_t old = jit->idleHeads[slot].key;
-	jit->idleHeads[slot].key = span->head;
-	jit->idleHeads[slot].probes = 0;
-	jit->idleHeads[slot].skips = 0;
-	if (old) {
-		idleRecompile(jit, old);
-	}
-	idleRecompile(jit, span->head);
+	idleNominate(jit, span->head);
 }
 
 // Called at a PC compiled code is about to run from. At a known idle loop's start, skips ahead; at
