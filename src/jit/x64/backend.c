@@ -436,6 +436,8 @@ struct Compiler {
 	bool fdClear;
 	// Cycles counted but not yet added to r14d.
 	int pending;
+	// Instructions before this one were compiled with an earlier one (a division's steps, divRun()).
+	int skipUntil;
 	struct Stub stubs[MAX_BLOCK_INSTS + 2];
 	int stubCount;
 	// A conditional branch needs two.
@@ -601,6 +603,79 @@ static void emitIdleMark(struct Compiler* c, uint32_t to) {
 
 // Compiles an instruction on registers. T is worked out only if something later reads it, and the
 // host's own flags are used where they come out the same.
+static void emitAlu(struct Compiler* c, const struct Inst* in, int index);
+
+// k pairs of divRun() at once, worked as the AArch64 backend's emitDivRun() says: with M clear and the
+// restoring remainder r0 = Rhi + (Q ? Rd : 0) below Rd, one division of r0 << k | Rlo's top k bits by
+// Rd; otherwise the steps one by one.
+static void emitDivRun(struct Compiler* c, int index, int pairs) {
+	struct Emitter* e = &c->e;
+	int lo = c->insts[index].n, hi = c->insts[index + 1].n, d = c->insts[index + 1].m;
+	int k = pairs;
+	clobberFlags(c);
+	xLoad(e, 4, RDX, M(R15, OFF(cpu.regs.sr)));
+	xBtI(e, 4, R(RDX), 9);  // M
+	uint8_t* signedSteps = xJcc(e, CC_B, NULL);
+	xMovRR(e, 4, RAX, RDX);
+	xShiftI(e, X_SHR, 4, R(RAX), 8);
+	xAluI(e, X_AND, 4, R(RAX), 1);  // Q
+	xNeg(e, 4, R(RAX));
+	xAluRM(e, X_AND, 4, RAX, guest(d));
+	xAluRM(e, X_ADD, 4, RAX, guest(hi));  // r0
+	xAluRM(e, X_CMP, 4, RAX, guest(d));
+	uint8_t* outside = xJcc(e, CC_AE, NULL);
+	xShiftI(e, X_SHL, 8, R(RAX), k);
+	if (k < 32) {
+		loadGuest(c, RCX, lo);
+		xShiftI(e, X_SHR, 4, R(RCX), 32 - k);
+		xAluRR(e, X_OR, 8, R(RAX), RCX);
+	} else {
+		loadGuest(c, RCX, lo);
+		xAluRR(e, X_OR, 8, R(RAX), RCX);
+	}
+	loadGuest(c, RCX, d);
+	xAluRR(e, X_XOR, 4, R(RDX), RDX);
+	xDiv(e, 8, R(RCX));  // the quotient's k bits in eax, the remainder in edx
+	// Rlo: its bits moved up k places, T and the quotient's other bits in below
+	if (k < 32) {
+		loadGuest(c, RCX, lo);
+		xShiftI(e, X_SHL, 4, R(RCX), k);
+		xShiftI(e, X_SHL, 4, R(RBP), k - 1);
+		xAluRR(e, X_OR, 4, R(RCX), RBP);
+	} else {
+		xMovRR(e, 4, RCX, RBP);
+		xShiftI(e, X_SHL, 4, R(RCX), 31);
+	}
+	xMovRR(e, 4, RBP, RAX);
+	xShiftI(e, X_SHR, 4, R(RBP), 1);
+	xAluRR(e, X_OR, 4, R(RCX), RBP);
+	storeGuest(c, lo, RCX);
+	// T, and Rhi: the remainder, less Rd when T is clear
+	xMovRR(e, 4, RBP, RAX);
+	xAluI(e, X_AND, 4, R(RBP), 1);
+	xMovRR(e, 4, RCX, RDX);
+	xAluRM(e, X_SUB, 4, RCX, guest(d));
+	xTest(e, 4, R(RBP), RBP);
+	xCmov(e, CC_E, 4, RDX, R(RCX));
+	storeGuest(c, hi, RDX);
+	// Q, the opposite of T
+	xMovRR(e, 4, RAX, RBP);
+	xAluI(e, X_XOR, 4, R(RAX), 1);
+	xShiftI(e, X_SHL, 4, R(RAX), 8);
+	xAluI(e, X_AND, 4, M(R15, OFF(cpu.regs.sr)), ~(int32_t) SH4_SR_Q);
+	xAluRR(e, X_OR, 4, M(R15, OFF(cpu.regs.sr)), RAX);
+	uint8_t* done = xJmp(e, NULL);
+	patchHere(e, signedSteps);
+	patchHere(e, outside);
+	c->skipUntil = index + 2 * pairs;
+	for (int i = index; i < index + 2 * pairs; ++i) {
+		pendAdd(c, c->insts[i].clocks);
+		emitAlu(c, &c->insts[i], i);
+		clobberFlags(c);
+	}
+	patchHere(e, done);
+}
+
 static void emitAlu(struct Compiler* c, const struct Inst* in, int index) {
 	struct Emitter* e = &c->e;
 	int n = in->n;
@@ -924,6 +999,15 @@ static void emitAlu(struct Compiler* c, const struct Inst* in, int index) {
 		return;
 	case SH4_OP_ROTCL:
 	case SH4_OP_ROTCR:
+		if (in->id == SH4_OP_ROTCL && index >= c->skipUntil) {
+			int pairs = divRun(c, index);
+			if (pairs) {
+				// (this ROTCL's clocks are counted already, as each of the others' will be)
+				c->pending -= in->clocks;
+				emitDivRun(c, index, pairs);
+				return;
+			}
+		}
 		xBtI(e, 4, R(RBP), 0);
 		xShiftI(e, in->id == SH4_OP_ROTCL ? X_RCL : X_RCR, 4, guest(n), 1);
 		setT(c, index, CC_B);
@@ -1892,7 +1976,7 @@ static void emitOne(struct Compiler* c, const struct Inst* in, int index) {
 // check, and the cycle counting after it. A delay slot goes with its branch.
 static void emitInst(struct Compiler* c, int index) {
 	const struct Inst* in = &c->insts[index];
-	if (in->slot) {
+	if (in->slot || index < c->skipUntil) {
 		return;
 	}
 	c->cur = index;

@@ -167,6 +167,36 @@ static void analyze(struct Compiler* c) {
 	}
 }
 
+// A division's steps from instruction index: ROTCL Rlo then DIV1 Rd,Rhi, again and again (three
+// registers), as compilers unroll 32-bit division after DIV0U. Returns how many pairs, 0 for fewer
+// than DIV_RUN_LEAST; a run that goes on into the next block is taken in parts.
+enum { DIV_RUN_LEAST = 4 };
+
+static int divRun(const struct Compiler* c, int index) {
+	if (c->careful) {
+		return 0;
+	}
+	const struct Inst* first = &c->insts[index];
+	int lo = first->n, pairs = 0;
+	if (index + 1 >= c->count) {
+		return 0;
+	}
+	int hi = c->insts[index + 1].n, d = c->insts[index + 1].m;
+	if (lo == hi || d == lo || d == hi) {
+		return 0;
+	}
+	for (int i = index; i + 1 < c->count; i += 2) {
+		const struct Inst* r = &c->insts[i];
+		const struct Inst* v = &c->insts[i + 1];
+		if (r->id != SH4_OP_ROTCL || r->kind != I_ALU || r->slot || r->n != lo || v->id != SH4_OP_DIV1 || v->kind != I_ALU
+			|| v->slot || v->n != hi || v->m != d || (i > index && c->checkpoint[i]) || c->checkpoint[i + 1]) {
+			break;
+		}
+		++pairs;
+	}
+	return pairs >= DIV_RUN_LEAST ? pairs : 0;
+}
+
 // Returns the kind of memory routine an instruction needs.
 static int memKind(const struct Inst* in) {
 	if (!in->load) {

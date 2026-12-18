@@ -484,6 +484,8 @@ struct Compiler {
 	bool fdClear;
 	// Cycles counted but not yet added to w20.
 	int pending;
+	// Instructions before this one were compiled with an earlier one (a division's steps, divRun()).
+	int skipUntil;
 	struct Stub stubs[MAX_BLOCK_INSTS + 2];
 	int stubCount;
 	// A conditional branch needs two.
@@ -634,6 +636,64 @@ static void logicImm(struct Compiler* c, uint32_t immOp, uint32_t regOp, int rd,
 
 // Compiles an instruction on registers. T is worked out only if something later reads it, and the
 // host's own flags are used where they come out the same.
+static void emitAlu(struct Compiler* c, const struct Inst* in, int index);
+
+// k pairs of divRun() at once. With M clear (DIV0U's unsigned division) the steps are restoring
+// division's, carried on by k bits: Rhi, with Q as its sign, is the partial remainder less Rd while Q is
+// set, so r0 = Rhi + (Q ? Rd : 0) is the restoring remainder, below Rd in any state the steps reach.
+// Then (r0 << k | Rlo's top k bits) / Rd gives the k quotient bits, the last of them T (and Q its
+// opposite), and the remainder Rhi (less Rd when T is clear); Rlo takes T and the other k - 1 bits in at
+// its bottom as the ROTCLs do. With M set, or r0 not below Rd, the steps are compiled one by one as
+// ever. (Checked against the steps from every kind of state, any k.)
+static void emitDivRun(struct Compiler* c, int index, int pairs) {
+	struct Emitter* e = &c->e;
+	int rlo = hostReg[c->insts[index].n], rhi = hostReg[c->insts[index + 1].n], rd = hostReg[c->insts[index + 1].m];
+	unsigned k = (unsigned) pairs;
+	clobberFlags(c);
+	loadField(e, 16, OFF(cpu.regs.sr), 4);
+	uint8_t* signedSteps = aTbnz(e, 16, 9, NULL);  // M
+	aUbfx(e, 17, 16, 8, 1);  // Q
+	aDp(e, A_SUB, 17, ZR, 17, S_LSL, 0);
+	aDp(e, A_AND, 17, 17, rd, S_LSL, 0);
+	aDp(e, A_ADD, 17, rhi, 17, S_LSL, 0);  // r0
+	aDp(e, A_SUBS, ZR, 17, rd, S_LSL, 0);
+	uint8_t* outside = aBcond(e, C_HS, NULL);
+	aLslImmX(e, 0, 17, k);
+	if (k < 32) {
+		aLsrImm(e, 1, rlo, 32 - k);
+	} else {
+		aMov(e, 1, rlo);
+	}
+	aDp(e, A_ORR | W64, 0, 0, 1, S_LSL, 0);
+	aMov(e, 2, rd);
+	emit32(e, 0x9AC00800 | (2 << 16) | (0 << 5) | 1);  // UDIV x1, x0, x2: the quotient's k bits
+	emit32(e, 0x9B008000 | (2 << 16) | (0 << 10) | (1 << 5) | 3);  // MSUB x3, x1, x2, x0: the remainder
+	if (k < 32) {
+		aLslImm(e, 4, rlo, k);
+		aDp(e, A_ORR, 4, 4, R_T, S_LSL, k - 1);
+	} else {
+		aLslImm(e, 4, R_T, 31);
+	}
+	aDp(e, A_ORR, rlo, 4, 1, S_LSR, 1);
+	aAndBits(e, R_T, 1, 0, 1);
+	aDp(e, A_SUB, 5, 3, 2, S_LSL, 0);
+	aDpImm(e, A_SUBS_IMM, ZR, R_T, 0);
+	aCsel(e, rhi, 3, 5, C_NE);
+	aLogicImm(e, A_EOR_IMM, 5, R_T, 1);
+	aBfi(e, 16, 5, 8, 1);
+	storeField(e, 16, OFF(cpu.regs.sr), 4);
+	uint8_t* done = aB(e, NULL);
+	patchHere(e, signedSteps);
+	patchHere(e, outside);
+	c->skipUntil = index + 2 * pairs;
+	for (int i = index; i < index + 2 * pairs; ++i) {
+		pendAdd(c, c->insts[i].clocks);
+		emitAlu(c, &c->insts[i], i);
+		clobberFlags(c);
+	}
+	patchHere(e, done);
+}
+
 static void emitAlu(struct Compiler* c, const struct Inst* in, int index) {
 	struct Emitter* e = &c->e;
 	int n = in->n;
@@ -943,6 +1003,15 @@ static void emitAlu(struct Compiler* c, const struct Inst* in, int index) {
 		aRorImm(e, rn, rn, 1);
 		return;
 	case SH4_OP_ROTCL:
+		if (index >= c->skipUntil) {
+			int pairs = divRun(c, index);
+			if (pairs) {
+				// (this ROTCL's clocks are counted already, as each of the others' will be)
+				c->pending -= in->clocks;
+				emitDivRun(c, index, pairs);
+				return;
+			}
+		}
 		aLsrImm(e, 16, rn, 31);
 		aDp(e, A_ORR, rn, R_T, rn, S_LSL, 1);
 		aMov(e, R_T, 16);
@@ -1950,7 +2019,7 @@ static void emitOne(struct Compiler* c, const struct Inst* in, int index) {
 // check, and the cycle counting after it. A delay slot goes with its branch.
 static void emitInst(struct Compiler* c, int index) {
 	const struct Inst* in = &c->insts[index];
-	if (in->slot) {
+	if (in->slot || index < c->skipUntil) {
 		return;
 	}
 	c->cur = index;
