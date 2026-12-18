@@ -552,6 +552,8 @@ void jitFlush(struct DC* dc) {
 	backendReset(jit);
 	memset(jit->siteCache, 0, sizeof(jit->siteCache));
 	memset(jit->idleLoops, 0, sizeof(jit->idleLoops));
+	memset(jit->idleCounts, 0, sizeof(jit->idleCounts));
+	memset(jit->idleCountSeen, 0, sizeof(jit->idleCountSeen));
 	memset(jit->idleSpans, 0, sizeof(jit->idleSpans));
 	memset(jit->idleHeads, 0, sizeof(jit->idleHeads));
 	memset(jit->idleRejected, 0, sizeof(jit->idleRejected));
@@ -1304,6 +1306,7 @@ void jitDecode(struct DC* dc, struct Inst* in, uint32_t address, uint16_t opcode
 // way.
 static void idleSpan(struct Jit* jit, const struct Block* block, const struct Inst* last);
 static void idleNominate(struct Jit* jit, uint32_t key);
+static void idleHeadCount(struct Jit* jit, uint32_t pc, bool probe);
 
 // A block's last unit: a branch, or what is left to the exact CPU or writes SR.
 static bool endsBlock(const struct Inst* in) {
@@ -1691,9 +1694,33 @@ static bool idleSummarize(struct Jit* jit, struct IdleLoop* loop) {
 	return true;
 }
 
-// What a time round depends on: the registers.
+// What a time round depends on: the registers, but for the other bank and those an exception saves
+// to (SSR, SPC, SGR, DBR), which an interrupt taken between times round changes and which only
+// the instructions idleHiddenOp names see.
 static void idleCapture(struct DC* dc, struct IdleState* s) {
 	memcpy(&s->regs, &dc->cpu.regs, sizeof(s->regs));
+	memset(s->regs.rbank, 0, sizeof(s->regs.rbank));
+	s->regs.ssr = s->regs.spc = s->regs.sgr = s->regs.dbr = 0;
+}
+
+// STC and LDC of the other bank's registers, SSR, SPC, SGR and DBR, and RTE: a loop with one isn't
+// taken for a waiting loop.
+static bool idleHiddenOp(uint16_t op) {
+	switch (op & 0xF08F) {
+	case 0x0082:
+	case 0x4083:
+	case 0x408E:
+	case 0x4087:
+		return true;
+	}
+	switch (op & 0xF0FF) {
+	case 0x0032: case 0x0042: case 0x003A: case 0x00FA:
+	case 0x4033: case 0x4043: case 0x4032: case 0x40F2:
+	case 0x403E: case 0x404E: case 0x403A: case 0x40FA:
+	case 0x4037: case 0x4047: case 0x4036: case 0x40F6:
+		return true;
+	}
+	return op == 0x002B;
 }
 
 static uint32_t idleHash(const struct IdleState* s) {
@@ -1739,8 +1766,13 @@ static void idleProbe(struct DC* dc, const struct IdleState* start) {
 	bool found = false;
 	int indirect = 0;
 	for (int i = 0; i < IDLE_PROBE_STEPS && !jit->idleBad; ++i) {
+		uint16_t op = (uint16_t) dcJitFetch(dc, S->regs.pc);
+		if (idleHiddenOp(op)) {
+			jit->idleBad = true;
+			break;
+		}
 		if (jit->idleLap == 2) {
-			unsigned id = dcJitOpId(dcJitFetch(dc, S->regs.pc));
+			unsigned id = dcJitOpId(op);
 			indirect += id == SH4_OP_JMP || id == SH4_OP_JSR || id == SH4_OP_RTS || id == SH4_OP_BRAF || id == SH4_OP_BSRF;
 		}
 		step(dc);
@@ -1819,6 +1851,402 @@ static void idleRecompile(struct Jit* jit, uint32_t key) {
 	if (block) {
 		removeBlock(jit, block);
 	}
+}
+
+// Counted waits (struct IdleCount).
+
+// How many values in a row from x, going by step (1 or -1), compare to `test` as x does, up to
+// 1 << 32.
+static uint64_t idleCountRun(const struct IdleCountTest* t, uint32_t x, uint32_t step) {
+	const uint64_t all = 1ull << 32;
+	if (t->equal) {
+		if (x == t->with) {
+			return 1;
+		}
+		return step == 1 ? (uint32_t) (t->with - x) : (uint32_t) (x - t->with);
+	}
+	uint64_t u = t->sign ? x ^ 0x80000000u : x;
+	uint64_t th = t->threshold;
+	if (th == 0 || th == all) {
+		return all;
+	}
+	if (u >= th) {
+		return step == 1 ? 0xFFFFFFFFu - u + 1 : u - th + 1;
+	}
+	return step == 1 ? th - u : u + 1;
+}
+
+static bool idleCountSide(const struct IdleCountTest* t, uint32_t x) {
+	if (t->equal) {
+		return x == t->with;
+	}
+	uint64_t u = t->sign ? x ^ 0x80000000u : x;
+	return u >= t->threshold;
+}
+
+// A comparison of the count at x with a value that stays put: equal (tst, dt, cmp/eq), or one of
+// the ordered ones as a threshold on one side of which the count is.
+static bool idleCountCompare(struct IdleCount* cl, uint32_t base, uint32_t x, bool equal, bool sign, uint64_t threshold, uint32_t with) {
+	if (cl->tests == IDLE_COUNT_TESTS) {
+		return false;
+	}
+	struct IdleCountTest* t = &cl->test[cl->tests++];
+	t->equal = equal;
+	t->sign = sign;
+	t->offset = x - base;
+	t->with = with;
+	t->threshold = threshold;
+	t->side = idleCountSide(t, x);
+	return true;
+}
+
+// Follows the count through the second time round's instructions: false at any use of it other
+// than copying it, adding a constant, keeping it in its word, or comparing it with a fixed value.
+static bool idleCountFollow(struct Jit* jit, struct IdleCount* cl, int steps, uint32_t base, bool hasMemory) {
+	uint16_t taint = cl->mask;
+	cl->tests = 0;
+	for (int i = 0; i < steps; ++i) {
+		uint16_t op = jit->idleCountStep[i].op;
+		const uint32_t* r = jit->idleCountStep[i].r;
+		int n = (op >> 8) & 15;
+		int m = (op >> 4) & 15;
+		bool tn = taint >> n & 1;
+		bool tm = taint >> m & 1;
+		bool t0 = taint & 1;
+		// The reads and writes of this instruction, and whether one is of the count's word.
+		bool atCount = false;
+		bool other = false;
+		for (int a = jit->idleCountStep[i].from; a < jit->idleCountStep[i].to; ++a) {
+			const struct IdleAccess* x = &jit->idleAccess[1][a];
+			if (hasMemory && x->address < cl->memory + 4 && cl->memory < x->address + (uint32_t) x->size) {
+				if (x->address != cl->memory || x->size != 4) {
+					return false;
+				}
+				atCount = true;
+			} else {
+				other = true;
+			}
+		}
+		if (atCount && other) {
+			return false;
+		}
+		unsigned hi = op >> 12;
+		unsigned lo = op & 15;
+		if (hi == 0x6 && lo == 0x3) {
+			// MOV Rm,Rn
+			taint = (uint16_t) ((taint & ~(1u << n)) | (tm << n));
+		} else if (hi == 0x7 || (hi == 0x8 && (n == 0x9 || n == 0xB || n == 0xD || n == 0xF)) || hi == 0xA || hi == 0xB) {
+			// ADD #imm,Rn; BT, BF, BRA, BSR, which read no register.
+		} else if (hi == 0xE || hi == 0x9) {
+			// MOV #imm,Rn; MOV.W @(disp,PC),Rn: a value that stays put.
+			taint = (uint16_t) (taint & ~(1u << n));
+		} else if (hi == 0x3 && lo == 0xC) {
+			// ADD Rm,Rn
+			if (tm) {
+				return false;
+			}
+		} else if ((op & 0xF0FF) == 0x4010) {
+			// DT Rn
+			if (tn && !idleCountCompare(cl, base, r[n] - 1, true, false, 0, 0)) {
+				return false;
+			}
+		} else if (hi == 0x2 && lo == 0x8) {
+			// TST Rm,Rn: only of the count with itself.
+			if (tn || tm) {
+				if (n != m || !idleCountCompare(cl, base, r[n], true, false, 0, 0)) {
+					return false;
+				}
+			}
+		} else if ((op & 0xFF00) == 0x8800) {
+			// CMP/EQ #imm,R0
+			if (t0 && !idleCountCompare(cl, base, r[0], true, false, 0, (uint32_t) (int8_t) (op & 0xFF))) {
+				return false;
+			}
+		} else if (hi == 0x3 && (lo == 0x0 || lo == 0x2 || lo == 0x3 || lo == 0x6 || lo == 0x7)) {
+			// CMP/EQ, CMP/HS, CMP/GE, CMP/HI, CMP/GT Rm,Rn: Rn against Rm.
+			if (tn && tm) {
+				return false;
+			}
+			if (tn || tm) {
+				uint32_t x = tn ? r[n] : r[m];
+				uint32_t with = tn ? r[m] : r[n];
+				bool sign = lo == 0x3 || lo == 0x7;
+				uint64_t w = sign ? with ^ 0x80000000u : with;
+				// Rn >= Rm, Rn > Rm (Rn >= Rm + 1) with the count as Rn; Rm >= Rn (Rn < Rm + 1) or
+				// Rm > Rn (Rn < Rm) with it as Rm.
+				bool strict = lo == 0x6 || lo == 0x7;
+				uint64_t th = tn ? w + strict : w + !strict;
+				if (!idleCountCompare(cl, base, x, lo == 0x0, sign, th, with)) {
+					return false;
+				}
+			}
+		} else if ((op & 0xF0FF) == 0x4011 || (op & 0xF0FF) == 0x4015) {
+			// CMP/PZ, CMP/PL Rn
+			if (tn && !idleCountCompare(cl, base, r[n], false, true, (op & 0xFF) == 0x11 ? 0x80000000u : 0x80000001u, 0)) {
+				return false;
+			}
+		} else if ((hi == 0x6 && (lo == 0x2 || lo == 0x6)) || hi == 0x5 || (hi == 0x0 && lo == 0xE) || hi == 0xD || (op & 0xFF00) == 0xC600) {
+			// MOV.L loads: @Rm, @Rm+, @(disp,Rm), @(R0,Rm), @(disp,PC), @(disp,GBR) into R0. The
+			// address mustn't come from the count; what's loaded is it when it's from its word.
+			bool viaM = hi == 0x6 || hi == 0x5 || hi == 0x0;
+			if ((viaM && tm) || (hi == 0x0 && t0) || (hi == 0x6 && lo == 0x6 && n == m)) {
+				return false;
+			}
+			int to = (op & 0xFF00) == 0xC600 ? 0 : n;
+			taint = (uint16_t) ((taint & ~(1u << to)) | ((unsigned) atCount << to));
+		} else if ((hi == 0x2 && (lo == 0x2 || lo == 0x6)) || hi == 0x1 || (hi == 0x0 && lo == 0x6) || (op & 0xFF00) == 0xC200) {
+			// MOV.L stores: Rm to @Rn, @-Rn, @(disp,Rn), @(R0,Rn); R0 to @(disp,GBR). The count goes
+			// to its word and nowhere else, which only it is written to.
+			bool gbr = (op & 0xFF00) == 0xC200;
+			bool from = gbr ? t0 : tm;
+			if ((!gbr && tn) || (hi == 0x0 && t0) || from != atCount) {
+				return false;
+			}
+		} else {
+			// Anything else mustn't touch the count, in a register (named in either field, or R0)
+			// or in its word.
+			if (tn || tm || t0 || atCount) {
+				return false;
+			}
+		}
+	}
+	return taint == cl->mask;
+}
+
+static bool idleSameButCount(const struct IdleState* a, const struct IdleState* b, uint16_t mask) {
+	struct IdleState x = *a;
+	for (int r = 0; r < 16; ++r) {
+		if (mask >> r & 1) {
+			x.regs.r[r] = b->regs.r[r];
+		}
+	}
+	return !memcmp(&x, b, sizeof(x));
+}
+
+// Goes round from here twice with the exact CPU, for a waiting loop with a count.
+static void idleCountProbe(struct DC* dc, const struct IdleState* start, unsigned slot) {
+	struct Jit* jit = dc->jit;
+	struct SH4* S = &dc->cpu;
+	uint32_t runs = dc->eventRuns;
+	uint64_t from = S->cycles;
+	int32_t period = 0;
+	bool user = userMode(dc);
+	struct IdleState first, second;
+	int steps = 0;
+	bool done = false;
+	jit->idleLap = 1;
+	jit->idleAccesses[0] = 0;
+	jit->idleAccesses[1] = 0;
+	jit->idleBad = false;
+	dc->idleProbing = true;
+	for (int i = 0; i < IDLE_PROBE_STEPS && !jit->idleBad; ++i) {
+		uint16_t op = (uint16_t) dcJitFetch(dc, S->regs.pc);
+		if (idleHiddenOp(op)) {
+			jit->idleBad = true;
+			break;
+		}
+		if (jit->idleLap == 2) {
+			if (steps == IDLE_COUNT_STEPS) {
+				break;
+			}
+			jit->idleCountStep[steps].op = op;
+			jit->idleCountStep[steps].from = (uint8_t) jit->idleAccesses[1];
+			memcpy(jit->idleCountStep[steps].r, S->regs.r, sizeof(S->regs.r));
+		}
+		step(dc);
+		if (jit->idleLap == 2) {
+			jit->idleCountStep[steps++].to = (uint8_t) jit->idleAccesses[1];
+		}
+		if (dc->eventRuns != runs || S->sleeping || dc->resetPending || ((S->regs.sr ^ start->regs.sr) & (SH4_SR_MD | SH4_SR_RB | SH4_SR_BL))) {
+			break;
+		}
+		if (!compilable(dc, S->regs.pc, user)) {
+			break;
+		}
+		if (S->regs.pc != start->regs.pc) {
+			continue;
+		}
+		if (jit->idleLap == 1) {
+			idleCapture(dc, &first);
+			period = (int32_t) (S->cycles - from);
+			from = S->cycles;
+			jit->idleLap = 2;
+			continue;
+		}
+		idleCapture(dc, &second);
+		done = (int32_t) (S->cycles - from) == period;
+		break;
+	}
+	dc->idleProbing = false;
+	jit->idleLap = 0;
+	bool found = false;
+	struct IdleCount* cl = &jit->idleCounts[jit->idleCountNext];
+	if (done && !jit->idleBad && jit->idleAccesses[0] == jit->idleAccesses[1]) {
+		found = true;
+		uint32_t step = 0;
+		uint16_t mask = 0;
+		// The registers the count is in go up or down by the same each time.
+		for (int r = 0; r < 16 && found; ++r) {
+			uint32_t a = first.regs.r[r] - start->regs.r[r];
+			uint32_t b = second.regs.r[r] - first.regs.r[r];
+			if (a != b || (a && step && a != step)) {
+				found = false;
+			} else if (a) {
+				step = a;
+				mask |= (uint16_t) (1u << r);
+			}
+		}
+		found = found && idleSameButCount(start, &first, mask) && idleSameButCount(&first, &second, mask);
+		// And so do the values at its word, the one address whose reads and writes differ.
+		bool hasMemory = false;
+		uint32_t memory = 0;
+		for (int a = 0; a < jit->idleAccesses[0] && found; ++a) {
+			const struct IdleAccess* x = &jit->idleAccess[0][a];
+			const struct IdleAccess* y = &jit->idleAccess[1][a];
+			if (x->address != y->address || x->size != y->size || x->write != y->write) {
+				found = false;
+			} else if (x->value != y->value) {
+				uint32_t d = y->value - x->value;
+				if (x->size != 4 || (hasMemory && memory != x->address) || (step && d != step)) {
+					found = false;
+				}
+				hasMemory = true;
+				memory = x->address;
+				step = d;
+			}
+		}
+		// Each read and write of its word sees the count.
+		for (int a = 0; a < jit->idleAccesses[0] && found && hasMemory; ++a) {
+			const struct IdleAccess* x = &jit->idleAccess[0][a];
+			if (x->address < memory + 4 && memory < x->address + (uint32_t) x->size) {
+				found = x->address == memory && x->value != jit->idleAccess[1][a].value;
+			}
+		}
+		found = found && (step == 1 || step == 0xFFFFFFFFu) && (mask || hasMemory);
+		// The count: what its word holds at the start of the time round (its first access a read),
+		// or else its lowest register.
+		uint32_t base = 0;
+		int baseReg = -1;
+		if (found && hasMemory) {
+			found = false;
+			for (int a = 0; a < jit->idleAccesses[1]; ++a) {
+				const struct IdleAccess* y = &jit->idleAccess[1][a];
+				if (y->address == memory) {
+					found = !y->write;
+					base = y->value;
+					break;
+				}
+			}
+		} else if (found) {
+			baseReg = __builtin_ctz(mask);
+			base = first.regs.r[baseReg];
+		}
+		if (found) {
+			cl->mask = mask;
+			cl->memory = memory;
+			cl->base = baseReg;
+			cl->step = step;
+			for (int r = 0; r < 16; ++r) {
+				cl->offset[r] = first.regs.r[r] - base;
+			}
+			found = idleCountFollow(jit, cl, steps, base, hasMemory);
+		}
+		if (found) {
+			// The rest of the reads and writes, as for any waiting loop.
+			int kept = 0;
+			for (int a = 0; a < jit->idleAccesses[1]; ++a) {
+				if (!hasMemory || jit->idleAccess[1][a].address != memory) {
+					jit->idleAccess[1][kept++] = jit->idleAccess[1][a];
+				}
+			}
+			jit->idleAccesses[1] = kept;
+			struct IdleLoop rest;
+			found = idleSummarize(jit, &rest);
+			if (found) {
+				cl->reads = rest.reads;
+				cl->writes = rest.writes;
+				memcpy(cl->read, rest.read, sizeof(cl->read));
+				memcpy(cl->write, rest.write, sizeof(cl->write));
+			}
+		}
+		if (found) {
+			cl->start = first;
+			cl->period = period;
+		}
+	}
+	if (!found) {
+		cl->valid = false;
+		if (jit->idleCountSeen[slot].fails < 6) {
+			++jit->idleCountSeen[slot].fails;
+		}
+		jit->idleCountSeen[slot].wait = (uint8_t) ((1 << jit->idleCountSeen[slot].fails) - 1);
+		return;
+	}
+	jit->idleCountSeen[slot].fails = 0;
+	cl->valid = true;
+	jit->idleCountNext = (jit->idleCountNext + 1) % IDLE_COUNTS;
+	uint32_t key = blockKey(start->regs.pc, user);
+	if (!jitIsIdleHead(jit, key)) {
+		idleNominate(jit, key);
+	}
+}
+
+// Skips a counted wait's times round up to the next event, or to just before one that would compare
+// its count differently. False when no counted wait starts at this state.
+static bool idleCountSkip(struct DC* dc, const struct IdleState* now) {
+	struct Jit* jit = dc->jit;
+	struct SH4* S = &dc->cpu;
+	for (int i = 0; i < IDLE_COUNTS; ++i) {
+		const struct IdleCount* cl = &jit->idleCounts[i];
+		if (!cl->valid || cl->start.regs.pc != now->regs.pc || !idleSameButCount(now, &cl->start, cl->mask)) {
+			continue;
+		}
+		uint32_t base = cl->base < 0 ? idlePeek(dc, cl->memory, 4) : now->regs.r[cl->base];
+		bool same = true;
+		for (int r = 0; r < 16 && same; ++r) {
+			same = !(cl->mask >> r & 1) || now->regs.r[r] == base + cl->offset[r];
+		}
+		for (int r = 0; r < cl->reads && same; ++r) {
+			same = idlePeek(dc, cl->read[r].address, cl->read[r].size) == cl->read[r].value;
+		}
+		if (!same) {
+			continue;
+		}
+		int64_t room = (int64_t) (S->nextEvent - S->cycles);
+		if (room <= cl->period) {
+			return true;
+		}
+		uint64_t laps = (uint64_t) (room - 1) / (uint64_t) cl->period;
+		for (int t = 0; t < cl->tests && laps; ++t) {
+			const struct IdleCountTest* test = &cl->test[t];
+			uint32_t x = base + test->offset;
+			if (idleCountSide(test, x) != test->side) {
+				laps = 0;
+			} else {
+				uint64_t run = idleCountRun(test, x, cl->step);
+				laps = run < laps ? run : laps;
+			}
+		}
+		if (!laps) {
+			return true;
+		}
+		for (int w = 0; w < cl->writes; ++w) {
+			dcJitWrite(dc, cl->write[w].address, cl->write[w].size, cl->write[w].value);
+		}
+		uint32_t moved = (uint32_t) laps * cl->step;
+		if (cl->base < 0) {
+			dcJitWrite(dc, cl->memory, 4, base + moved);
+		}
+		for (int r = 0; r < 16; ++r) {
+			if (cl->mask >> r & 1) {
+				S->regs.r[r] += moved;
+			}
+		}
+		S->cycles += laps * (uint64_t) cl->period;
+		idleHeadCount(jit, S->regs.pc, false);
+		return true;
+	}
+	return false;
 }
 
 // Counts a probe or a skip at a head; one that keeps probing without ever skipping stops being a
@@ -1958,13 +2386,31 @@ static bool idleCheck(struct DC* dc) {
 	if (!captured) {
 		idleCapture(dc, &now);
 	}
+	if (idleCountSkip(dc, &now)) {
+		return false;
+	}
 	uint32_t hash = idleHash(&now);
 	unsigned slot = hash & 255;
 	if (jit->idleSeen[slot].hash != hash) {
 		jit->idleSeen[slot].hash = hash;
 		jit->idleSeen[slot].wait = 0;
 		jit->idleSeen[slot].fails = 0;
-		return false;
+		// Registers that differ each time round may be a count: probed for one at the second
+		// arrival here, and put off after each failure.
+		unsigned at = (S->regs.pc >> 1) & 63;
+		if (jit->idleCountSeen[at].pc != S->regs.pc) {
+			jit->idleCountSeen[at].pc = S->regs.pc;
+			jit->idleCountSeen[at].wait = 0;
+			jit->idleCountSeen[at].fails = 0;
+			return false;
+		}
+		if (jit->idleCountSeen[at].wait) {
+			--jit->idleCountSeen[at].wait;
+			return false;
+		}
+		idleHeadCount(jit, S->regs.pc, true);
+		idleCountProbe(dc, &now, at);
+		return true;
 	}
 	if (jit->idleSeen[slot].wait) {
 		--jit->idleSeen[slot].wait;

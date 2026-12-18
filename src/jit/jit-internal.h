@@ -305,6 +305,48 @@ struct IdleLoop {
 	struct IdleRead write[IDLE_READS];
 };
 
+// A waiting loop with a count: each time round the same but for one count going up or down by 1,
+// in some registers and at most one word of RAM, that it only copies, adds constants to, keeps in
+// that word and compares. Times round can be skipped while none of its comparisons would come out
+// differently, which leaves the time round that ends the wait to run.
+enum {
+	IDLE_COUNTS = 8,
+	IDLE_COUNT_TESTS = 8,
+	// The instructions of a second time round kept to follow the count through.
+	IDLE_COUNT_STEPS = 96,
+};
+
+struct IdleCountTest {
+	// Equal to `with`, or which side of `with` (a threshold, up to 1 << 32) the count plus `offset`
+	// is on; signed comparisons put the count's top bit the other way first.
+	bool equal;
+	bool sign;
+	bool side;
+	uint32_t offset;
+	uint32_t with;
+	uint64_t threshold;
+};
+
+struct IdleCount {
+	bool valid;
+	// The registers but the count's.
+	struct IdleState start;
+	int32_t period;
+	// The registers holding the count at the start of a time round, and what each holds above it;
+	// the word of RAM holding it (when memory is 4), or the register the count is (base).
+	uint16_t mask;
+	uint32_t offset[16];
+	uint32_t memory;
+	int base;
+	uint32_t step;
+	int tests;
+	struct IdleCountTest test[IDLE_COUNT_TESTS];
+	int reads;
+	struct IdleRead read[IDLE_READS];
+	int writes;
+	struct IdleRead write[IDLE_READS];
+};
+
 // The counts arqGBA keeps for each word of work RAM, kept here for each 64 KB of the RAM that code
 // has been compiled from (for all 16 MB they would take 28 MB).
 enum {
@@ -324,6 +366,22 @@ struct Jit {
 	struct DC* dc;
 	struct IdleLoop idleLoops[IDLE_LOOPS];
 	int idleNext;
+	struct IdleCount idleCounts[IDLE_COUNTS];
+	int idleCountNext;
+	// Arrivals at a head whose registers differ each time: a probe for a count, put off after each
+	// failure.
+	struct {
+		uint32_t pc;
+		uint8_t wait;
+		uint8_t fails;
+	} idleCountSeen[64];
+	// A count probe's second time round: each instruction, the registers before it, and its first
+	// and last reads and writes logged.
+	struct {
+		uint16_t op;
+		uint8_t from, to;
+		uint32_t r[16];
+	} idleCountStep[IDLE_COUNT_STEPS];
 	// Loops compiled code may go round: from a block ending in a branch back to an earlier block
 	// (the head) through that branch, as block keys, with how many times events ran in one of their
 	// blocks.
