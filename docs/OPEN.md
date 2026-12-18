@@ -362,6 +362,10 @@ manual, with Flycast and MAME as places to look; what they don't settle is liste
      runs on the hardware, writes TL in H'28's upper byte (with Q in its lower) and DISDL and DIPAN in
      H'24; arqDC takes that, and IMXL and ISEL in H'20's low byte (IMXL bits 4-7, ISEL 0-3). The BIOS's
      sound driver keys its menu's sounds on that way (H'28 = H'0C00, H'24 = H'0F10, H'20 = H'0090).
+     H'28's low byte also holds two switches the map leaves out: bit 5 (LPOFF) takes the filter out
+     of the slot's path and bit 6 (VOFF) its attenuation (the AEG, TL and the ALFO), as Flycast's
+     notes have them. Games stream music through slots with LPOFF set and FLV0 near 0, which the
+     filter would bring down to a few hertz, and some play at TL H'FF with VOFF set.
    - *The effective rate* is (KRS + OCT) x 2 + FNS's bit 9 + rate x 2 (the FEG's form of the manual's
      two), held to 0-63; KRS H'F scales nothing, and a rate of 0 stays 0 (never moves).
    - *The attack's curve*: the manual gives its time from -96 dB to 0 dB, not its shape. arqDC's falls

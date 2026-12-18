@@ -26,11 +26,14 @@ enum {
 	AICA_SLOT_LFO = 0x1C,    // LFORE 15, LFOF 10-14, PLFOWS 8-9, PLFOS 5-7, ALFOWS 3-4, ALFOS 0-2
 	AICA_SLOT_SEND = 0x20,   // IMXL 4-7, ISEL 0-3
 	AICA_SLOT_DIRECT = 0x24, // DISDL 8-11, DIPAN 0-4
-	AICA_SLOT_TL = 0x28,     // TL 8-15, Q 0-4
+	AICA_SLOT_TL = 0x28,     // TL 8-15, VOFF 6, LPOFF 5, Q 0-4
 	AICA_SLOT_FLV = 0x2C,    // FLV0-FLV4, a word each
 	AICA_SLOT_FRATES1 = 0x40, // FAR 8-12, FD1R 0-4
 	AICA_SLOT_FRATES2 = 0x44, // FD2R 8-12, FRR 0-4
 };
+// H'28's two switches, which the manual's map leaves out (docs/OPEN.md 23): LPOFF takes the filter
+// out of the slot's path, VOFF its attenuation (the AEG, TL and the ALFO)
+enum { AICA_TL_LPOFF = 0x20, AICA_TL_VOFF = 0x40 };
 
 // The common registers the sound reads
 enum {
@@ -359,19 +362,23 @@ static void aicaSlotSample(struct AICA* A, unsigned s, int32_t* left, int32_t* r
 		x = a + (int32_t) ((int64_t) (b - a) * (S->fraction >> 4) >> 14);
 	}
 
-	// filtered, unless the filter lets everything through (its stages then holding the input)
+	// filtered, unless LPOFF turns the filter off or it lets everything through (its stages then
+	// holding the input)
 	unsigned tl = aicaSlotReg(A, s, AICA_SLOT_TL), q = tl & 31;
-	if (q != 4 || S->feg < (0x1FFFu << 16)) {
+	if (!(tl & AICA_TL_LPOFF) && (q != 4 || S->feg < (0x1FFFu << 16))) {
 		x = aicaFilter(S, x, q);
 	} else {
 		S->filter[0] = S->filter[1] = x;
 	}
 
-	// the level: the AEG, TL (3/8 dB a step) and the ALFO; then each send's
-	uint32_t att = (S->aeg >> 20) + 4 * (tl >> 8);
+	// the level: the AEG, TL (3/8 dB a step) and the ALFO, none of them with VOFF; then each send's
+	uint32_t att = 0;
 	unsigned alfos = lfo & 7;
-	if (alfos) {
-		att += (aicaAlfo(lfo >> 3 & 3, p, S->lfoNoise) << alfos) >> 7;
+	if (!(tl & AICA_TL_VOFF)) {
+		att = (S->aeg >> 20) + 4 * (tl >> 8);
+		if (alfos) {
+			att += (aicaAlfo(lfo >> 3 & 3, p, S->lfoNoise) << alfos) >> 7;
+		}
 	}
 	if (att < 0x3FF) {
 		unsigned direct = aicaSlotReg(A, s, AICA_SLOT_DIRECT), send = aicaSlotReg(A, s, AICA_SLOT_SEND);
