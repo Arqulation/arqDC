@@ -17,3 +17,9 @@ layout(push_constant) uniform Constants {
 float depthOf(float z) {
 	return z > 0.0 ? clamp((log2(z) + 64.0) / 128.0, 0.0, 1.0) : 0.0;
 }
+
+// With ARQ_DC_LINEAR_DEPTH, a 32-bit float depth buffer holds Z itself times 2^-64 (exact: a power of
+// two), from the corners: Z is a plane on the screen, as the GPU's depth is, so a pixel's depth is the
+// PowerVR2's Z there without the fragment program writing it, and the GPU can drop hidden pixels before
+// shading them. (A Z past 2^64, nearer than any game draws, would be clipped.)
+const float DEPTH_SCALE = 5.42101086242752217e-20;  // 2^-64

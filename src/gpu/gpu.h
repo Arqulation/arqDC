@@ -32,6 +32,9 @@ struct Gpu;
 // reason in error.
 struct Gpu* gpuCreate(GfxDevice* device, int scale, char* error, size_t errorSize);
 void gpuDestroy(struct Gpu* gpu);
+// Fast filtering: bilinear texels inside the texture blended by the GPU's own filter, with its own
+// rounding (a step off now and then) instead of the console's exact arithmetic. Off at first.
+void gpuSetFastFiltering(struct Gpu* gpu, bool fast);
 // dcSetRenderer()'s draw, with the struct Gpu: the render in dc->scene.
 bool gpuRender(void* gpu, struct DC* dc);
 // The picture the video output shows, scale times its size (dcFramebuffer()'s), drawn into target from

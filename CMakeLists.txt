@@ -59,8 +59,20 @@ if(ARQ_DC_GPU)
 	target_link_libraries(arq_dc_gpu PUBLIC arq_dc arqulators-gfx)
 	target_compile_options(arq_dc_gpu PRIVATE -O2)
 	target_compile_definitions(arq_dc_gpu PUBLIC ARQ_DC_GPU)
-	arqulators_spirv(arq_dc_gpu src/gpu/shaders/pvr.vert src/gpu/shaders/pvr.frag src/gpu/shaders/volume.frag src/gpu/shaders/fill.vert
-		src/gpu/shaders/fill.frag)
+	arqulators_spirv(arq_dc_gpu src/gpu/shaders/pvr.vert src/gpu/shaders/volume.frag src/gpu/shaders/fill.vert src/gpu/shaders/fill.frag)
+	# the same with the depth from the corners (pvr.glsl), for a GPU with 32-bit float depth and stencil
+	arqulators_spirv(arq_dc_gpu src/gpu/shaders/pvr.vert src/gpu/shaders/volume.frag PREFIX linear_ DEFINES ARQ_DC_LINEAR_DEPTH)
+	# pvr.frag for each kind of polygon gpu.c draws (its variantOf(): bit 0 textured, 1 bilinear, 2 fogged, 3-4
+	# the texture's kind: 1 palette, 2 bump map), with both depths
+	foreach(variant 0 1 3 4 5 7 9 11 13 15 17 19 21 23)
+		math(EXPR textured "${variant} & 1")
+		math(EXPR bilinear "(${variant} >> 1) & 1")
+		math(EXPR fogged "(${variant} >> 2) & 1")
+		math(EXPR kind "${variant} >> 3")
+		set(defines V_TEXTURED=${textured} V_BILINEAR=${bilinear} V_FOG=${fogged} V_KIND=${kind})
+		arqulators_spirv(arq_dc_gpu src/gpu/shaders/pvr.frag PREFIX v${variant}_ DEFINES ${defines})
+		arqulators_spirv(arq_dc_gpu src/gpu/shaders/pvr.frag PREFIX linear_v${variant}_ DEFINES ARQ_DC_LINEAR_DEPTH ${defines})
+	endforeach()
 	set(ARQ_DC_LINKER_LANGUAGE CXX)
 endif()
 

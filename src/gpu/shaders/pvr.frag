@@ -18,7 +18,8 @@ layout(location = 0) out vec4 o;
 layout(set = 0, binding = 0) uniform sampler2D tex;
 layout(set = 0, binding = 1) uniform sampler2D palette;
 // The registers the TSP reads: the fog table's 128 entries, four to a vector; FOG_COL_RAM, FOG_COL_VERT,
-// FOG_CLAMP_MIN, FOG_CLAMP_MAX; FOG_DENSITY, FPU_SHAD_SCALE, PT_ALPHA_REF, HALF_OFFSET.
+// FOG_CLAMP_MIN, FOG_CLAMP_MAX; FOG_DENSITY, FPU_SHAD_SCALE, PT_ALPHA_REF, HALF_OFFSET (with fast
+// filtering in its bit 31).
 layout(std140, set = 0, binding = 2) uniform Registers {
 	uvec4 fog[32];
 	uvec4 colours;
@@ -29,6 +30,23 @@ layout(std140, set = 0, binding = 2) uniform Registers {
 
 // gpu.c's flags
 const uint F_PUNCH_THROUGH = 1u, F_SHADOW = 2u, F_VOLUMES = 4u, F_BACKGROUND = 8u;
+
+// A specialization for a draw's polygons (gpu.c's specialize()): with S_ON set, their TSP's bits in
+// TSP_SPECIAL, their TCW's in TCW_SPECIAL, their ISP's offset bit, their flags, whether the pass is
+// area 1's and whether filtering is fast, as constants the compiler folds the program's choices with.
+// Each is what the polygon's words or the pass would say anyway, so a specialized program shades as the
+// general one does.
+const uint S_ON = 1u, S_OFFSET = 2u, S_AREA = 0x100u, S_FAST = 0x200u;
+const uint TSP_SPECIAL = 0x00FFE0C0u, TCW_SPECIAL = 0xFE000000u;
+layout(constant_id = 0) const uint SPEC_TSP = 0u;
+layout(constant_id = 1) const uint SPEC_TCW = 0u;
+layout(constant_id = 2) const uint SPEC_MORE = 0u;
+
+// Which of gpu.c's variants this is (its variantOf()), from what the polygon's words say: V_TEXTURED, the
+// ISP/TSP instruction's Texture bit; V_BILINEAR, a filter mode other than point sampling; V_FOG, a fog
+// mode that changes the colour; V_KIND, the texture's kind (1 palette, 2 bump map, 0 the others). Each
+// is what the words would say anyway, so the variant shades as the whole program would, without the
+// work its polygons never need.
 
 uint channel(uint c, uint s) {
 	return (c >> s) & 255u;
@@ -41,49 +59,64 @@ uint mul(uint a, uint b) {
 	return (x + (x >> 8) + 1u) >> 8;
 }
 
-uint argb(uint a, uint red, uint green, uint blue) {
-	return a << 24 | red << 16 | green << 8 | blue;
+uvec3 mul(uvec3 a, uvec3 b) {
+	uvec3 x = a * b + 127u;
+	return (x + (x >> 8) + 1u) >> 8;
+}
+
+uvec4 mul(uvec4 a, uvec4 b) {
+	uvec4 x = a * b + 127u;
+	return (x + (x >> 8) + 1u) >> 8;
 }
 
 uint byteOf(float v) {
 	return v > 0.0 ? (v < 255.0 ? uint(v + 0.5) : 255u) : 0u;
 }
 
-// A colour the GPU brought between the corners, its bytes 0 to 1 (blue, green, red, alpha)
-uint colourOf(vec4 c) {
-	c *= 255.0;
-	return argb(byteOf(c.w), byteOf(c.z), byteOf(c.y), byteOf(c.x));
+// A colour the GPU brought between the corners, its bytes 0 to 1 (blue, green, red, alpha), as its
+// channels 0 to 255 in that order (byteOf() of each: clamped, then rounded)
+uvec4 colourOf(vec4 c) {
+	return uvec4(clamp(c * 255.0, 0.0, 255.0) + 0.5);
 }
 
-uint stored(ivec2 at) {
-	vec4 t = texelFetch(tex, at, 0) * 255.0 + 0.5;
-	return argb(uint(t.a), uint(t.r), uint(t.g), uint(t.b));
+// An ARGB word's channels, blue, green, red, alpha
+uvec4 unpacked(uint c) {
+	return uvec4(c & 255u, (c >> 8) & 255u, (c >> 16) & 255u, c >> 24);
+}
+
+// The texture's channels at a place, 0 to 255, in the order an ARGB word holds them from its bottom:
+// blue, green, red, alpha
+uvec4 stored(ivec2 at) {
+	return uvec4(texelFetch(tex, at, 0).bgra * 255.0 + 0.5);
+}
+
+uint packed(uvec4 c) {
+	return c.x | c.y << 8 | c.z << 16 | c.w << 24;
 }
 
 // The texture being sampled: its words, its level 0's size, the level, and its bump parameters
 uint tcw, tsp, w, h, level, bump;
 
-// A texel of the level as ARGB: from the palette, or a bump map's alpha
-uint texel(uint u, uint v) {
+// A texel of the level's channels (as stored() gives them): from the palette, or a bump map's alpha
+uvec4 texel(uint u, uint v) {
 	ivec2 at = ivec2(u, v);
 	bool mip = (tcw & 0x80000000u) != 0u && (((tcw >> 27) & 7u) >= 5u || (tcw & 0x04000000u) == 0u);
 	if (mip && level > 0u) {
 		at += ivec2(w, w - (w >> (level - 1u)));
 	}
-	uint t = stored(at);
-	uint format = (tcw >> 27) & 7u;
-	if (format == 5u || format == 6u) {
-		vec4 p = texelFetch(palette, ivec2(t & 1023u, 0), 0) * 255.0 + 0.5;
-		return argb(uint(p.a), uint(p.r), uint(p.g), uint(p.b));
+	uvec4 t = stored(at);
+	if (V_KIND == 1) {
+		// the index's 10 bits: the word's lowest
+		return uvec4(texelFetch(palette, ivec2(t.x | (t.y & 3u) << 8, 0), 0).bgra * 255.0 + 0.5);
 	}
-	if (format == 4u) {
+	if (V_KIND == 2) {
 		const float pi = 3.14159265358979323846;
-		uint s = (t >> 8) & 255u, rr = t & 255u, q = bump & 255u;
+		uint s = t.y, rr = t.x, q = bump & 255u;
 		float k1 = float(channel(bump, 24u)), k2 = float(channel(bump, 16u)), k3 = float(channel(bump, 8u));
 		float sAngle = pi / 2.0 * float(s == 255u ? 256u : s) / 256.0;
 		float rAngle = 2.0 * pi * float(rr == 255u ? 256u : rr) / 256.0, qAngle = 2.0 * pi * float(q == 255u ? 256u : q) / 256.0;
 		float alpha = k1 + k2 * sin(sAngle) + k3 * sin(sAngle + pi / 2.0) * sin(rAngle - qAngle + pi / 2.0);
-		return argb(byteOf(alpha), 255u, 255u, 255u);
+		return uvec4(255u, 255u, 255u, byteOf(alpha));
 	}
 	return t;
 }
@@ -100,7 +133,7 @@ uint wrap(int i, uint n, bool clampIt, bool flip) {
 }
 
 // The texture's colour at (u, v), 0 to 1 across it, from the level: point sampled or bilinear
-uint filtered(float u, float v, bool bilinear) {
+uvec4 filtered(float u, float v, bool bilinear) {
 	uint lw = max(w >> level, 1u), lh = max(h >> level, 1u);
 	bool clampU = (tsp & (1u << 16)) != 0u, clampV = (tsp & (1u << 15)) != 0u, flipU = (tsp & (1u << 18)) != 0u, flipV = (tsp & (1u << 17)) != 0u;
 	float fu = u * float(lw), fv = v * float(lh);
@@ -119,17 +152,23 @@ uint filtered(float u, float v, bool bilinear) {
 		fv -= 0.5;
 	}
 	float iu = floor(fu), iv = floor(fv);
+	bool fast = (SPEC_MORE & S_ON) != 0u ? (SPEC_MORE & S_FAST) != 0u : (r.misc.w & 0x80000000u) != 0u;
+	if (V_KIND == 0 && fast && iu >= 0.0 && iv >= 0.0 && iu + 1.0 < float(lw) && iv + 1.0 < float(lh)) {
+		// Fast filtering (gpu.c's gpuSetFastFiltering): the four texels inside the level, the GPU's
+		// own bilinear filter between them, its weights' rounding its own
+		bool mip = (tcw & 0x80000000u) != 0u && (((tcw >> 27) & 7u) >= 5u || (tcw & 0x04000000u) == 0u);
+		vec2 at = vec2(fu, fv) + 0.5;
+		if (mip && level > 0u) {
+			at += vec2(float(w), float(w - (w >> (level - 1u))));
+		}
+		return uvec4(textureLod(tex, at / vec2(textureSize(tex, 0)), 0.0).bgra * 255.0 + 0.5);
+	}
 	uint wu = uint((fu - iu) * 256.0), wv = uint((fv - iv) * 256.0);
 	uint u0 = wrap(int(iu), lw, clampU, flipU), u1 = wrap(int(iu) + 1, lw, clampU, flipU);
 	uint v0 = wrap(int(iv), lh, clampV, flipV), v1 = wrap(int(iv) + 1, lh, clampV, flipV);
-	uint t0 = texel(u0, v0), t1 = texel(u1, v0), t2 = texel(u0, v1), t3 = texel(u1, v1);
 	uint w0 = (256u - wu) * (256u - wv), w1 = wu * (256u - wv), w2 = (256u - wu) * wv, w3 = wu * wv;
-	uint result = 0u;
-	for (uint s = 0u; s < 32u; s += 8u) {
-		uint sum = channel(t0, s) * w0 + channel(t1, s) * w1 + channel(t2, s) * w2 + channel(t3, s) * w3;
-		result |= ((sum + 32768u) >> 16) << s;
-	}
-	return result;
+	uvec4 sum = texel(u0, v0) * w0 + texel(u1, v0) * w1 + texel(u0, v1) * w2 + texel(u1, v1) * w3;
+	return (sum + 32768u) >> 16;
 }
 
 // The fog table's coefficient for Z (coreFogTable)
@@ -146,12 +185,18 @@ uint fogTable(float z) {
 }
 
 void main() {
-	uint flags = vMore.y, isp = vWords.x;
-	bool area = c.pass == 1u, volumes = (flags & F_VOLUMES) != 0u;
+	bool special = (SPEC_MORE & S_ON) != 0u;
+	uint flags = special ? (SPEC_MORE >> 4) & 15u : vMore.y;
+	uint isp = special ? (vWords.x & ~(1u << 24)) | (SPEC_MORE & S_OFFSET) << 23 : vWords.x;
+	bool area = special ? (SPEC_MORE & S_AREA) != 0u : c.pass == 1u, volumes = (flags & F_VOLUMES) != 0u;
 	bool vol = area && volumes;
 	tsp = vol ? vWords.w : vWords.y;
 	tcw = vol ? vMore.x : vWords.z;
-	bool textured = (isp & (1u << 25)) != 0u, offset = textured && (isp & (1u << 24)) != 0u;
+	if (special) {
+		tsp = (tsp & ~TSP_SPECIAL) | SPEC_TSP;
+		tcw = (tcw & ~TCW_SPECIAL) | SPEC_TCW;
+	}
+	bool textured = V_TEXTURED != 0, offset = textured && (isp & (1u << 24)) != 0u;
 	float z = gl_FragCoord.w;  // (the ISP's, which the depth takes; the TSP's below)
 	vec2 uv = vol ? vUv.zw : vUv.xy;
 	vec4 baseIn = vol ? vBase1 : vBase0, offsetIn = vol ? vOffset1 : vOffset0;
@@ -171,25 +216,24 @@ void main() {
 		offsetIn = (f + df * c.tsp) / z;
 	}
 	float u = uv.x, v = uv.y;
-	uint base = colourOf(baseIn), off = offset ? colourOf(offsetIn) : 0u;
-	bump = off;
+	// the colours' channels, blue, green, red and alpha
+	uvec4 base = colourOf(baseIn), off = offset ? colourOf(offsetIn) : uvec4(0u);
+	bump = packed(off);
 	if ((tsp & (1u << 20)) == 0u) {
-		base |= 0xFF000000u;  // Use Alpha clear: opaque
+		base.w = 255u;  // Use Alpha clear: opaque
 	}
 	if (area && (flags & F_SHADOW) != 0u && !volumes) {
 		// intensity volume mode: area 1's colours times FPU_SHAD_SCALE's scale over 256
 		uint scale = r.misc.y & 255u;
-		for (uint s = 0u; s < 24u; s += 8u) {
-			base = (base & ~(255u << s)) | ((channel(base, s) * scale) >> 8) << s;
-			off = (off & ~(255u << s)) | ((channel(off, s) * scale) >> 8) << s;
-		}
+		base.xyz = (base.xyz * scale) >> 8;
+		off.xyz = (off.xyz * scale) >> 8;
 	}
-	uint colour = base;
+	uvec4 colour = base;
 	if (textured) {
 		w = 8u << ((tsp >> 3) & 7u);
 		h = 8u << (tsp & 7u);
 		level = 0u;
-		uint filtering = (tsp >> 13) & 3u, format = (tcw >> 27) & 7u;
+		uint filtering = V_BILINEAR != 0 ? (tsp >> 13) & 3u : 0u, format = (tcw >> 27) & 7u;
 		bool mip = (tcw & 0x80000000u) != 0u && (format >= 5u || (tcw & 0x04000000u) == 0u);
 		float fraction = 0.0;
 		if (mip) {
@@ -204,61 +248,47 @@ void main() {
 				fraction = uint(l) >= most ? 0.0 : fraction;
 			}
 		}
-		uint t;
-		if (filtering >= 2u && mip) {
-			// tri-linear: pass A this level's bilinear times 1 less the fraction, pass B the next's times it
-			if (filtering == 3u && level < 10u) {
-				++level;
-			}
-			t = filtered(u, v, true);
-			uint f = uint((filtering == 2u ? 1.0 - fraction : fraction) * 255.0 + 0.5);
-			for (uint s = 0u; s < 32u; s += 8u) {
-				t = (t & ~(255u << s)) | mul(channel(t, s), f) << s;
-			}
-		} else {
-			t = filtered(u, v, filtering != 0u);
+		// tri-linear: pass A this level's bilinear times 1 less the fraction, pass B the next's times it
+		// (one filtered() for either: a tri-linear polygon's variant is a bilinear one)
+		bool tri = filtering >= 2u && mip;
+		if (tri && filtering == 3u && level < 10u) {
+			++level;
+		}
+		uvec4 t = filtered(u, v, V_BILINEAR != 0);
+		if (tri) {
+			t = mul(t, uvec4(uint((filtering == 2u ? 1.0 - fraction : fraction) * 255.0 + 0.5)));
 		}
 		if ((tsp & (1u << 19)) != 0u) {
-			t |= 0xFF000000u;  // Ignore Texture Alpha
+			t.w = 255u;  // Ignore Texture Alpha
 		}
-		uint ta = t >> 24, ba = base >> 24, instruction = (tsp >> 6) & 3u;
-		uint rgb[3];
-		for (uint i = 0u; i < 3u; ++i) {
-			uint tc = channel(t, 8u * i), bc = channel(base, 8u * i), oc = channel(off, 8u * i);
-			uint x = instruction == 0u ? tc + oc : instruction == 2u ? mul(tc, ta) + mul(bc, 255u - ta) + oc : mul(bc, tc) + oc;
-			rgb[i] = min(x, 255u);
-		}
+		uint ta = t.w, ba = base.w, instruction = (tsp >> 6) & 3u;
+		uvec3 x = instruction == 0u ? t.xyz + off.xyz
+		          : instruction == 2u ? mul(t.xyz, uvec3(ta)) + mul(base.xyz, uvec3(255u - ta)) + off.xyz : mul(base.xyz, t.xyz) + off.xyz;
 		uint a = instruction <= 1u ? ta : instruction == 2u ? ba : mul(ba, ta);
-		colour = argb(a, rgb[2], rgb[1], rgb[0]);
+		colour = uvec4(min(x, uvec3(255u)), a);
 	}
 	if ((tsp & (1u << 21)) != 0u) {
 		// colour clamp, before the fog
-		uint lo = r.colours.z, hi = r.colours.w, clamped = 0u;
-		for (uint s = 0u; s < 32u; s += 8u) {
-			clamped |= min(max(channel(colour, s), channel(lo, s)), channel(hi, s)) << s;
-		}
-		colour = clamped;
+		colour = min(max(colour, unpacked(r.colours.z)), unpacked(r.colours.w));
 	}
 	uint fog = (tsp >> 22) & 3u;
-	if (fog == 0u || (fog == 1u && offset) || fog == 3u) {
-		uint f = fog == 1u ? off >> 24 : fogTable(z);
-		uint fc = fog == 1u ? r.colours.y : r.colours.x;
+	if (V_FOG != 0 && (fog == 0u || (fog == 1u && offset) || fog == 3u)) {
+		uint f = fog == 1u ? off.w : fogTable(z);
+		uvec4 fc = unpacked(fog == 1u ? r.colours.y : r.colours.x);
 		if (fog == 3u) {
-			colour = argb(f, channel(fc, 16u), channel(fc, 8u), channel(fc, 0u));
+			colour = uvec4(fc.xyz, f);
 		} else {
-			uint fogged = colour & 0xFF000000u;
-			for (uint s = 0u; s < 24u; s += 8u) {
-				fogged |= (mul(channel(colour, s), 255u - f) + mul(channel(fc, s), f)) << s;
-			}
-			colour = fogged;
+			colour.xyz = mul(colour.xyz, uvec3(255u - f)) + mul(fc.xyz, uvec3(f));
 		}
 	}
 	if ((flags & F_PUNCH_THROUGH) != 0u) {
-		if ((colour >> 24) < (r.misc.z & 255u)) {
+		if (colour.w < (r.misc.z & 255u)) {
 			discard;
 		}
-		colour |= 0xFF000000u;  // drawn with an alpha of 1
+		colour.w = 255u;  // drawn with an alpha of 1
 	}
-	o = vec4(float(channel(colour, 16u)), float(channel(colour, 8u)), float(channel(colour, 0u)), float(colour >> 24)) / 255.0;
+	o = vec4(colour.zyxw) / 255.0;
+#ifndef ARQ_DC_LINEAR_DEPTH
 	gl_FragDepth = (flags & F_BACKGROUND) != 0u ? depthOf(c.background) : depthOf(gl_FragCoord.w);
+#endif
 }

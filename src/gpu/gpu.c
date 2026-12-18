@@ -10,7 +10,36 @@
 
 #include "fill.frag.h"
 #include "fill.vert.h"
-#include "pvr.frag.h"
+#include "linear_pvr.vert.h"
+#include "linear_volume.frag.h"
+#include "v0_pvr.frag.h"
+#include "v1_pvr.frag.h"
+#include "v3_pvr.frag.h"
+#include "v4_pvr.frag.h"
+#include "v5_pvr.frag.h"
+#include "v7_pvr.frag.h"
+#include "v9_pvr.frag.h"
+#include "v11_pvr.frag.h"
+#include "v13_pvr.frag.h"
+#include "v15_pvr.frag.h"
+#include "v17_pvr.frag.h"
+#include "v19_pvr.frag.h"
+#include "v21_pvr.frag.h"
+#include "v23_pvr.frag.h"
+#include "linear_v0_pvr.frag.h"
+#include "linear_v1_pvr.frag.h"
+#include "linear_v3_pvr.frag.h"
+#include "linear_v4_pvr.frag.h"
+#include "linear_v5_pvr.frag.h"
+#include "linear_v7_pvr.frag.h"
+#include "linear_v9_pvr.frag.h"
+#include "linear_v11_pvr.frag.h"
+#include "linear_v13_pvr.frag.h"
+#include "linear_v15_pvr.frag.h"
+#include "linear_v17_pvr.frag.h"
+#include "linear_v19_pvr.frag.h"
+#include "linear_v21_pvr.frag.h"
+#include "linear_v23_pvr.frag.h"
 #include "pvr.vert.h"
 #include "volume.frag.h"
 
@@ -81,9 +110,12 @@ struct Frame {
 
 enum { DRAW_POLYGONS, DRAW_VOLUMES, DRAW_FILL };
 
+// pvr.frag's variants, by variantOf()
+enum { GPU_VARIANTS = 24 };
+
 // A draw: what program, with what state, texture, scissor and stencil reference, which vertices
 struct Batch {
-	uint8_t kind, pass, reference;
+	uint8_t kind, pass, reference, variant;
 	GfxTexture* texture;
 	int scissor[4];
 	struct GfxState state;
@@ -95,7 +127,10 @@ struct Gpu {
 	int scale;
 	// The render's whole area, the scissor of a polygon inside its tiles (draws())
 	int whole[4];
-	GfxProgram *polygons, *volumes, *fill;
+	// the polygons' programs by variant() (the unused ones NULL), the modifier volumes' and the fill's
+	GfxProgram *polygons[GPU_VARIANTS], *volumes, *fill;
+	// the depth from the corners, in 32-bit float depth (pvr.glsl's ARQ_DC_LINEAR_DEPTH)
+	bool linearDepth;
 	GfxTexture *depth, *palette, *blank, *picture, *copy;
 	int depthWidth, depthHeight, pictureWidth, pictureHeight, copyWidth, copyHeight;
 	GfxReadback* readback;
@@ -117,6 +152,8 @@ struct Gpu {
 	size_t pixelCapacity;
 	uint32_t render;
 	struct GfxState base;
+	// gpuSetFastFiltering's
+	bool fastFiltering;
 };
 
 // ---- Resources
@@ -146,16 +183,31 @@ struct Gpu* gpuCreate(GfxDevice* device, int scale, char* error, size_t errorSiz
 	}
 	G->device = device;
 	G->scale = scale < 1 ? 1 : scale > 8 ? 8 : scale;
-	G->polygons = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(pvr_vert), .fragment = GFX_CODE(pvr_frag),
-	                                                               .bindings = { GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_UNIFORM },
-	                                                               .constantBytes = sizeof(struct Constants), .name = "arqDC polygons" });
-	G->volumes = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(pvr_vert), .fragment = GFX_CODE(volume_frag),
+	// Linear depth needs a float depth buffer and clip space's depth from 0 to 1, as Vulkan's is: GL's goes
+	// from -1 to 1 and is halved and moved up by a half, which loses depths as small as these.
+	G->linearDepth = gfxCaps(device)->depth32fStencil && !gfxCaps(device)->gl;
+	struct GfxCode vertex = G->linearDepth ? (struct GfxCode) GFX_CODE(linear_pvr_vert) : (struct GfxCode) GFX_CODE(pvr_vert);
+	static const struct GfxCode fragments[2][GPU_VARIANTS] = {
+		{ [0] = GFX_CODE(v0_pvr_frag), [1] = GFX_CODE(v1_pvr_frag), [3] = GFX_CODE(v3_pvr_frag), [4] = GFX_CODE(v4_pvr_frag), [5] = GFX_CODE(v5_pvr_frag), [7] = GFX_CODE(v7_pvr_frag), [9] = GFX_CODE(v9_pvr_frag), [11] = GFX_CODE(v11_pvr_frag), [13] = GFX_CODE(v13_pvr_frag), [15] = GFX_CODE(v15_pvr_frag), [17] = GFX_CODE(v17_pvr_frag), [19] = GFX_CODE(v19_pvr_frag), [21] = GFX_CODE(v21_pvr_frag), [23] = GFX_CODE(v23_pvr_frag) },
+		{ [0] = GFX_CODE(linear_v0_pvr_frag), [1] = GFX_CODE(linear_v1_pvr_frag), [3] = GFX_CODE(linear_v3_pvr_frag), [4] = GFX_CODE(linear_v4_pvr_frag), [5] = GFX_CODE(linear_v5_pvr_frag), [7] = GFX_CODE(linear_v7_pvr_frag), [9] = GFX_CODE(linear_v9_pvr_frag), [11] = GFX_CODE(linear_v11_pvr_frag), [13] = GFX_CODE(linear_v13_pvr_frag), [15] = GFX_CODE(linear_v15_pvr_frag), [17] = GFX_CODE(linear_v17_pvr_frag), [19] = GFX_CODE(linear_v19_pvr_frag), [21] = GFX_CODE(linear_v21_pvr_frag), [23] = GFX_CODE(linear_v23_pvr_frag) },
+	};
+	bool programs = true;
+	for (unsigned v = 0; v < GPU_VARIANTS; ++v) {
+		if (!fragments[0][v].size) {
+			continue;  // a kind variantOf() never gives (filtered or with a texture's kind, but untextured)
+		}
+		G->polygons[v] = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = vertex, .fragment = fragments[G->linearDepth][v],
+		                                                                  .bindings = { GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_UNIFORM },
+		                                                                  .constantBytes = sizeof(struct Constants), .specs = 3, .name = "arqDC polygons" });
+		programs &= G->polygons[v] != NULL;
+	}
+	G->volumes = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = vertex, .fragment = G->linearDepth ? (struct GfxCode) GFX_CODE(linear_volume_frag) : (struct GfxCode) GFX_CODE(volume_frag),
 	                                                              .constantBytes = sizeof(struct Constants), .name = "arqDC modifier volumes" });
 	G->fill = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(fill_vert), .fragment = GFX_CODE(fill_frag),
 	                                                           .name = "arqDC stencil" });
 	G->palette = makeTexture(G, 1024, 1, GFX_FORMAT_BGRA8, GFX_TEXTURE_SAMPLED);
 	G->blank = makeTexture(G, 1, 1, GFX_FORMAT_BGRA8, GFX_TEXTURE_SAMPLED);
-	if (!G->polygons || !G->volumes || !G->fill || !G->palette || !G->blank) {
+	if (!programs || !G->volumes || !G->fill || !G->palette || !G->blank) {
 		snprintf(error, errorSize, "%s", gfxError(device));
 		gpuDestroy(G);
 		return NULL;
@@ -197,8 +249,9 @@ void gpuDestroy(struct Gpu* G) {
 			gfxDestroyTexture(D, textures[i]);
 		}
 	}
-	GfxProgram* programs[] = { G->polygons, G->volumes, G->fill };
-	for (unsigned i = 0; i < 3; ++i) {
+	GfxProgram* programs[2 + GPU_VARIANTS] = { G->volumes, G->fill };
+	memcpy(&programs[2], G->polygons, sizeof(G->polygons));
+	for (unsigned i = 0; i < sizeof(programs) / sizeof(programs[0]); ++i) {
 		if (programs[i]) {
 			gfxDestroyProgram(D, programs[i]);
 		}
@@ -327,11 +380,11 @@ static struct Vertex* moreVertices(struct Gpu* G, uint32_t n) {
 }
 
 // A draw of n vertices from first, joined to the last one where it can be
-static void batch(struct Gpu* G, uint8_t kind, uint8_t pass, uint8_t reference, GfxTexture* texture, const int scissor[4], const struct GfxState* state,
-                  uint32_t first, uint32_t n) {
+static void batch(struct Gpu* G, uint8_t kind, uint8_t pass, uint8_t reference, uint8_t variant, GfxTexture* texture, const int scissor[4],
+                  const struct GfxState* state, uint32_t first, uint32_t n) {
 	if (G->batchCount) {
 		struct Batch* B = &G->batches[G->batchCount - 1];
-		if (B->kind == kind && kind != DRAW_FILL && B->pass == pass && B->reference == reference && B->texture == texture &&
+		if (B->kind == kind && kind != DRAW_FILL && B->pass == pass && B->reference == reference && B->variant == variant && B->texture == texture &&
 		    B->first + B->count == first && !memcmp(B->scissor, scissor, sizeof(B->scissor)) && !memcmp(&B->state, state, sizeof(*state))) {
 			B->count += n;
 			return;
@@ -351,6 +404,7 @@ static void batch(struct Gpu* G, uint8_t kind, uint8_t pass, uint8_t reference, 
 	B->kind = kind;
 	B->pass = pass;
 	B->reference = reference;
+	B->variant = variant;
 	B->texture = texture;
 	memcpy(B->scissor, scissor, sizeof(B->scissor));
 	B->state = *state;
@@ -410,6 +464,35 @@ static const uint8_t destinationFactor[8] = { GFX_ZERO, GFX_ONE, GFX_SRC_COLOR, 
 
 // A polygon of the background, opaque, punch-through or translucent list, as drawn the first time (pass
 // 0) or again in area 1 (pass 1). stencil: the render has opaque modifier volumes.
+// Which of pvr.frag's variants shades a polygon with these ISP/TSP and TSP words: bit 0 when it's
+// textured, bit 1 when its texture is filtered (any mode but point sampling), bit 2 when its fog mode
+// changes its colour (the table, or the vertex's with an offset colour to take it from), bits 3-4 the
+// texture's kind (1 palette, 2 bump map, 0 the others)
+static uint8_t variantOf(uint32_t isp, uint32_t tsp, uint32_t tcw) {
+	bool textured = isp & (1u << 25), offset = textured && (isp & (1u << 24));
+	unsigned fog = (tsp >> 22) & 3, format = (tcw >> 27) & 7;
+	bool fogged = fog == 0 || fog == 3 || (fog == 1 && offset);
+	unsigned kind = !textured ? 0 : format == 5 || format == 6 ? 1 : format == 4 ? 2 : 0;
+	return (uint8_t) ((textured ? 1 : 0) | (textured && ((tsp >> 13) & 3) ? 2 : 0) | (fogged ? 4 : 0) | kind << 3);
+}
+
+// The draw's specialization (pvr.frag's SPEC_TSP, SPEC_TCW and SPEC_MORE) for a polygon's words, flags
+// and pass, kept for its program once that is built for it: until then the draw takes the general
+// program, which shades the same, while the driver builds the special one beside the emulation.
+static void specialize(struct Gpu* G, struct GfxState* state, uint8_t variant, uint32_t isp, uint32_t tsp, uint32_t tcw, uint32_t flags,
+                       unsigned pass) {
+	bool textured = isp & (1u << 25);
+	// (an untextured polygon's: Use Alpha, colour clamp and fog)
+	state->specs[0] = tsp & (textured ? 0x00FFE0C0u : 0x00F00000u);
+	state->specs[1] = textured ? tcw & 0xFE000000u : 0;
+	state->specs[2] = 1u | (textured && (isp & (1u << 24)) ? 2u : 0) | flags << 4 | (pass == 1 ? 0x100u : 0) | (textured && G->fastFiltering ? 0x200u : 0);
+	struct GfxLayout layout = { { GFX_FORMAT_RGBA8 }, G->linearDepth ? GFX_FORMAT_DEPTH32F_STENCIL : GFX_FORMAT_DEPTH_STENCIL, 1 };
+	if (!gfxPrepared(G->device, G->polygons[variant], state, &layout)) {
+		gfxPrepare(G->device, G->polygons[variant], state, &layout);
+		state->specs[0] = state->specs[1] = state->specs[2] = 0;
+	}
+}
+
 static void polygon(struct Gpu* G, struct DC* dc, const struct HollyScene* S, const struct HollyScenePoly* P, unsigned pass, bool stencil, bool preSort,
                     int scale) {
 	unsigned list = P->list, vol = pass && P->volumes;
@@ -444,6 +527,8 @@ static void polygon(struct Gpu* G, struct DC* dc, const struct HollyScene* S, co
 		reference = P->shadow ? S_SHADOW : 0;
 	}
 	GfxTexture* texture = isp & (1u << 25) ? textureFor(G, dc, P->tcw[vol], tsp) : G->blank;
+	uint8_t variant = variantOf(isp, tsp, P->tcw[vol]);
+	specialize(G, &state, variant, isp, tsp, P->tcw[vol], flags, pass);
 	int scissor[4];
 	if (insideTiles(P, S)) {
 		memcpy(scissor, G->whole, sizeof(scissor));
@@ -452,7 +537,7 @@ static void polygon(struct Gpu* G, struct DC* dc, const struct HollyScene* S, co
 	}
 	uint32_t first = corners(G, P, flags);
 	if (first != UINT32_MAX) {
-		batch(G, DRAW_POLYGONS, (uint8_t) pass, reference, texture, scissor, &state, first, G->vertexCount - first);
+		batch(G, DRAW_POLYGONS, (uint8_t) pass, reference, variant, texture, scissor, &state, first, G->vertexCount - first);
 	}
 }
 
@@ -487,16 +572,16 @@ static void volumes(struct Gpu* G, const struct HollyScene* S, int scale) {
 		}
 		int scissor[4];
 		tilesOf(box, scale, scissor);
-		batch(G, DRAW_VOLUMES, 0, 0, NULL, scissor, &inside, start, G->vertexCount - start);
+		batch(G, DRAW_VOLUMES, 0, 0, 0, NULL, scissor, &inside, start, G->vertexCount - start);
 		fill.stencilCompare = GFX_EQUAL;
 		fill.stencilRead = S_INSIDE;
 		fill.stencilWrite = S_AREA;
 		fill.stencilPass = GFX_REPLACE;
-		batch(G, DRAW_FILL, 0, instruction == 1 ? S_AREA | S_INSIDE : S_INSIDE, NULL, scissor, &fill, 0, 3);
+		batch(G, DRAW_FILL, 0, instruction == 1 ? S_AREA | S_INSIDE : S_INSIDE, 0, NULL, scissor, &fill, 0, 3);
 		fill.stencilCompare = GFX_ALWAYS;
 		fill.stencilRead = 0;
 		fill.stencilWrite = S_INSIDE;
-		batch(G, DRAW_FILL, 0, 0, NULL, scissor, &fill, 0, 3);
+		batch(G, DRAW_FILL, 0, 0, 0, NULL, scissor, &fill, 0, 3);
 		start = G->vertexCount;
 		box[0] = box[1] = 255;
 		box[2] = box[3] = 0;
@@ -611,6 +696,15 @@ static void registers(struct DC* dc, struct Registers* R) {
 	R->misc[3] = PVR(dc, PVR_HALF_OFFSET);
 }
 
+void gpuSetFastFiltering(struct Gpu* G, bool fast) {
+	G->fastFiltering = fast;
+}
+
+// pvr.glsl's with ARQ_DC_LINEAR_DEPTH: Z times 2^-64
+static float linearDepthOf(float z) {
+	return z > 0 ? ldexpf(z, -64) : 0;
+}
+
 static float depthOf(float z) {
 	if (!(z > 0)) {
 		return 0;
@@ -657,6 +751,9 @@ bool gpuRender(void* user, struct DC* dc) {
 		return false;
 	}
 	registers(dc, R);
+	if (G->fastFiltering) {
+		R->misc[3] |= 0x80000000u;
+	}
 	// the target, and the depth and stencil
 	struct Frame* F = NULL;
 	GfxTexture* target;
@@ -680,7 +777,7 @@ bool gpuRender(void* user, struct DC* dc) {
 		}
 		G->depthWidth = width > G->depthWidth ? width : G->depthWidth;
 		G->depthHeight = height > G->depthHeight ? height : G->depthHeight;
-		G->depth = makeTexture(G, G->depthWidth, G->depthHeight, GFX_FORMAT_DEPTH_STENCIL, GFX_TEXTURE_TARGET);
+		G->depth = makeTexture(G, G->depthWidth, G->depthHeight, G->linearDepth ? GFX_FORMAT_DEPTH32F_STENCIL : GFX_FORMAT_DEPTH_STENCIL, GFX_TEXTURE_TARGET);
 	}
 	if (!target || !G->depth) {
 		return false;
@@ -688,7 +785,7 @@ bool gpuRender(void* user, struct DC* dc) {
 	bool background = S->first[HOLLY_SCENE_OPAQUE] > S->first[HOLLY_SCENE_BACKGROUND];
 	gfxBeginPass(D, &(struct GfxPass) {
 		.colors = { { target, GFX_CLEAR, false, { 0, 0, 0, 0 } } },
-		.depth = { G->depth, GFX_CLEAR, true, { background ? depthOf(S->backgroundDepth) : 0, 0, 0, 0 } },
+		.depth = { G->depth, GFX_CLEAR, true, { background ? (G->linearDepth ? linearDepthOf(S->backgroundDepth) : depthOf(S->backgroundDepth)) : 0, 0, 0, 0 } },
 		.area = { 0, 0, width, height },
 	});
 	gfxViewport(D, 0, 0, (float) width, (float) height);
@@ -717,14 +814,14 @@ bool gpuRender(void* user, struct DC* dc) {
 			gfxDraw(D, 3, 0);
 			continue;
 		}
-		gfxUse(D, B->kind == DRAW_VOLUMES ? G->volumes : G->polygons, &B->state);
+		gfxUse(D, B->kind == DRAW_VOLUMES ? G->volumes : G->polygons[B->variant], &B->state);
 		if (!sent || k.pass != B->pass) {
 			k.pass = B->pass;
 			gfxConstants(D, &k, sizeof(k));
 			sent = true;
 		}
 		if (B->kind == DRAW_POLYGONS) {
-			gfxBindTexture(D, 0, B->texture, (struct GfxSampler) { 0 });
+			gfxBindTexture(D, 0, B->texture, (struct GfxSampler) { G->fastFiltering ? GFX_LINEAR : GFX_NEAREST, GFX_CLAMP, GFX_CLAMP });
 			gfxBindTexture(D, 1, G->palette, (struct GfxSampler) { 0 });
 			gfxBindBuffer(D, 2, uniforms, sizeof(struct Registers));
 		}

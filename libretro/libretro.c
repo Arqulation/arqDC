@@ -195,6 +195,10 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"How many times the console's resolution the Vulkan and OpenGL renderers draw at. Applies when a game next starts.",
 		NULL, "video",
 		CHOICES({ "1x", NULL }, { "2x", NULL }, { "3x", NULL }, { "4x", NULL }, { "5x", NULL }, { "6x", NULL }, { "7x", NULL }, { "8x", NULL }), "2x" },
+	{ "arq_dc_texture_filtering", "Texture Filtering", NULL,
+		"Exact blends a smooth texture's texels as the console does, to the last bit. Fast lets the GPU blend them, "
+		"which is quicker on handheld GPUs and now and then a shade different. For the Vulkan and OpenGL renderers.",
+		NULL, "video", CHOICES({ "Exact", NULL }, { "Fast", NULL }), "Exact" },
 	{ "arq_dc_cable", "Video Cable", NULL,
 		"What the console is connected to the screen with. Every game plays over Composite and RGB; VGA gives a sharper "
 		"picture (480p) in the games that allow it, and the rest refuse it. Applies on Restart.",
@@ -250,12 +254,15 @@ static void readOptions(void) {
 	}
 }
 
-// The VMU screen's size shows only while the screen is on, the resolution only with a GPU renderer
+// The VMU screen's size shows only while the screen is on, the resolution and texture filtering only
+// with a GPU renderer
 static bool showOptions(void) {
 	struct retro_core_option_display display = { "arq_dc_vmu_screen_size", !optionIs(environ_cb, "arq_dc_vmu_screen", "Off") };
 	environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &display);
 	struct retro_core_option_display resolution = { "arq_dc_resolution", !optionIs(environ_cb, "arq_dc_renderer", "Software") };
 	environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &resolution);
+	struct retro_core_option_display filtering = { "arq_dc_texture_filtering", !optionIs(environ_cb, "arq_dc_renderer", "Software") };
+	environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &filtering);
 	return true;
 }
 
@@ -311,6 +318,7 @@ static void gpuStart(GfxDevice* made, const char* error) {
 	if (log_cb) {
 		log_cb(RETRO_LOG_INFO, "arqDC: GPU renderer on %s, at %dx\n", gfxCaps(made)->renderer, scale);
 	}
+	gpuSetFastFiltering(gpu, optionIs(environ_cb, "arq_dc_texture_filtering", "Fast"));
 	if (dc) {
 		dcSetRenderer(dc, gpuRender, gpu);
 	}
@@ -766,6 +774,9 @@ void retro_run(void) {
 	unsigned width = WIDTH, height = HEIGHT;
 #ifdef ARQ_DC_GPU
 	bool onGpu = gpu != NULL;
+	if (gpu) {
+		gpuSetFastFiltering(gpu, optionIs(environ_cb, "arq_dc_texture_filtering", "Fast"));
+	}
 #else
 	bool onGpu = false;
 #endif

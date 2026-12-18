@@ -27,7 +27,12 @@ invariant gl_Position;
 void main() {
 	float w = 1.0 / max(aPos.z, 1e-20);
 	vec2 at = (aPos.xy + screen.zw) * screen.xy - 1.0;
+#ifdef ARQ_DC_LINEAR_DEPTH
+	// the depth Z times DEPTH_SCALE (the clip Z over w), or the background's (gpu.c's F_BACKGROUND)
+	gl_Position = vec4(at * w, ((aMore.y & 8u) != 0u ? c.background * w : 1.0) * DEPTH_SCALE, w);
+#else
 	gl_Position = vec4(at * w, 0.5 * w, w);
+#endif
 	vUv = aUv;
 	vBase0 = aBase0;
 	vOffset0 = aOffset0;
