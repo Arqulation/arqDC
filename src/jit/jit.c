@@ -494,6 +494,57 @@ static uint32_t currentInstruction(struct DC* dc) {
 	return dc->cpu.at;
 }
 
+// The MMU's pages for compiled code (dc->jitMmuMap): for each 4 KB page of the guest's 4 GB that an
+// access translated through the UTLB lately, its physical page with bit 0 for a privileged read and
+// bit 1 for a privileged write that the UTLB lets through without an exception. The MMU routines
+// translate through it inline and count the UTLB search the exact CPU would make; anything the map
+// doesn't hold goes the slow way, which translates through the UTLB itself and fills the map. Any
+// change to the TLB, PTEH or MMUCR empties it.
+enum { MMU_READ = 1, MMU_WRITE = 2 };
+
+void jitTlbChanged(struct DC* dc) {
+	struct Jit* jit = dc->jit;
+	if (dc->jitMmuMap) {
+		if (jit->mmuFilledCount > sizeof(jit->mmuFilled) / sizeof(jit->mmuFilled[0])) {
+			memset(dc->jitMmuMap, 0, ((size_t) 1 << 20) * sizeof(uint32_t));
+		} else {
+			for (uint32_t i = 0; i < jit->mmuFilledCount; ++i) {
+				dc->jitMmuMap[jit->mmuFilled[i]] = 0;
+			}
+		}
+		jit->mmuFilledCount = 0;
+	}
+	// Code compiled with MMUCR.AT the other way goes.
+	if ((bool) (dc->cpu.mmucr & 1) != jit->mmuCompiled) {
+		jit->flushRequested = true;
+	}
+}
+
+// A slow access with MMUCR.AT set, which dcJitDataOk() passed: translated as the exact CPU does, and
+// its page put in the map when the map can hold it (a page of 4 KB or more, to RAM, in privileged mode).
+static void mmuAccess(struct DC* dc, uint32_t* address, int size, bool write) {
+	struct Jit* jit = dc->jit;
+	uint32_t va = *address;
+	uint32_t data = dcJitTranslate(dc, address, size, write);
+	if (!data || userMode(dc) || !jit->mmuMemRoutines[0] || !((data >> 7 & 1) | (data >> 4 & 1)) || ((*address >> 26) & 7) != 3) {
+		return;
+	}
+	if (!dc->jitMmuMap) {
+		dc->jitMmuMap = calloc((size_t) 1 << 20, sizeof(uint32_t));
+		if (!dc->jitMmuMap) {
+			return;
+		}
+	}
+	uint32_t page = va >> 12, pr = (data >> 5) & 3;
+	if (!dc->jitMmuMap[page]) {
+		if (jit->mmuFilledCount < sizeof(jit->mmuFilled) / sizeof(jit->mmuFilled[0])) {
+			jit->mmuFilled[jit->mmuFilledCount] = page;
+		}
+		++jit->mmuFilledCount;
+	}
+	dc->jitMmuMap[page] = (*address & 0xFFFFF000u) | MMU_READ | ((pr & 1) && (data & 4) ? MMU_WRITE : 0);
+}
+
 // Handles a compiled load or store that left the inline path. An access the exact CPU would take an
 // exception for isn't made: compiled code leaves before the instruction (its branch, for a delay
 // slot), taking off what it counted for them, and the exact CPU runs it again and takes the
@@ -502,7 +553,7 @@ uint32_t jitSlowAccess(struct DC* dc, int kind, uint32_t address, uint32_t value
 	struct SH4* S = &dc->cpu;
 	int size = accessSize(kind);
 	dc->siteValid = true;
-	if (!dcJitDataOk(dc, address, size)) {
+	if (!dcJitDataOk(dc, address, size, kind >= MEM_STORE32)) {
 		syncSite(dc);
 		uint32_t at = S->at;
 		S->cycles -= dcJitOpClocks(dcJitOpId(dcJitFetch(dc, at)));
@@ -517,6 +568,9 @@ uint32_t jitSlowAccess(struct DC* dc, int kind, uint32_t address, uint32_t value
 		++dc->jit->faults;
 		dc->siteValid = false;
 		return 0;
+	}
+	if (S->mmucr & 1) {
+		mmuAccess(dc, &address, size, kind >= MEM_STORE32);
 	}
 	uint32_t result = 0;
 	if (kind >= MEM_STORE32) {
@@ -537,6 +591,7 @@ uint32_t jitSlowAccess(struct DC* dc, int kind, uint32_t address, uint32_t value
 void jitFlush(struct DC* dc) {
 	struct Jit* jit = dc->jit;
 	freeAll(jit);
+	jit->mmuCompiled = dc->cpu.mmucr & 1;
 	for (int i = 0; i < jit->slotCount; ++i) {
 		jit->slots[i].hotCount = 0;
 		jit->slots[i].coldCount = 0;
@@ -1554,6 +1609,11 @@ static bool compilable(struct DC* dc, uint32_t pc, bool user) {
 	if ((pc & 1) || (user && pc >= 0x80000000)) {
 		return false;
 	}
+	// With MMUCR.AT set, code at an address the MMU translates is the exact CPU's (and all of it where
+	// the backend has no MMU routines).
+	if ((dc->cpu.mmucr & 1) && (!dc->jit->mmuMemRoutines[0] || dcJitTranslated(pc))) {
+		return false;
+	}
 	return codeKindOf(dc, pc) != CODE_NONE;
 }
 
@@ -2356,6 +2416,10 @@ static void idleNote(struct Jit* jit, const struct Block* constBlock) {
 static bool idleCheck(struct DC* dc) {
 	struct Jit* jit = dc->jit;
 	struct SH4* S = &dc->cpu;
+	// (a waiting loop's addresses are physical ones: none with MMUCR.AT set)
+	if (S->mmucr & 1) {
+		return false;
+	}
 	if (codeKindOf(dc, S->regs.pc) == CODE_NONE || S->nextEvent - S->cycles < 256) {
 		return false;
 	}
@@ -2446,7 +2510,7 @@ void jitRunLoop(struct DC* dc) {
 		}
 		// While the MMU translates (MMUCR.AT), the interpreter runs: compiled code takes addresses as
 		// they are.
-		if (S->sleeping || (S->mmucr & 1)) {
+		if (S->sleeping || ((S->mmucr & 1) && !compilable(dc, S->regs.pc, userMode(dc)))) {
 			dcJitStep(dc);
 			continue;
 		}
@@ -2974,6 +3038,8 @@ void jitDeinit(struct DC* dc) {
 		printStats(jit);
 	}
 	freeAll(jit);
+	free(dc->jitMmuMap);
+	dc->jitMmuMap = NULL;
 	for (int kind = 0; kind < CODE_KINDS; ++kind) {
 		free(jit->pages[kind]);
 	}

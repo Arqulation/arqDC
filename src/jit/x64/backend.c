@@ -408,6 +408,8 @@ struct Compiler {
 	struct Jit* jit;
 	struct DC* dc;
 	struct Block* block;
+	// (with MMUCR.AT set nothing is compiled here: no MMU routines)
+	bool mmu;
 	struct Emitter e;
 	struct Inst* insts;
 	int count;
@@ -1612,15 +1614,16 @@ static void fpuSlowWay(struct Compiler* c, const struct Inst* in, const void* he
 // added before it as they always were.
 static void emitFpu(struct Compiler* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
-	uint8_t* slow[3];
+	uint8_t* slow[3] = { NULL };
 	uint8_t* send = NULL;
-	int slowCount = 0;
+	uint8_t* late[1] = { NULL };
+	int slowCount = 0, lateCount = 0, lateAdd = 0;
 	bool const fast = c->jit->fast && !c->block->user;
 	clobberFlags(c);
 	if (!fast) {
 		flushPending(c);
 	}
-	int const before = c->pending, after = before + (int) in->clocks;
+	int const before = c->pending;
 	int const firstSlow = c->fpuSlowCount;
 	if (in->id == SH4_OP_PREF) {
 		// Only a store queue's address does anything (the operand cache isn't a cache here)
@@ -1637,6 +1640,10 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 	if (!fast) {
 		flushPending(c);
 	}
+	// What compiled code has yet to add of the clocks up to the end of the instruction (all of them
+	// pending, or none, flushed): a way out after this point adds that, less the instruction's own
+	// where the exact CPU counts them.
+	int const post = c->pending;
 	int n = in->n, m = in->m;
 	uint8_t* done[4];
 	int doneCount = 0;
@@ -1704,7 +1711,8 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 			// of 8 is the exact CPU's address error
 			fpuAddress(c, in, 8);
 			xTestI(e, 1, R(RCX), 7);
-			slow[slowCount++] = xJcc(e, CC_NE, NULL);
+			lateAdd = post - (int) in->clocks;
+			late[lateCount++] = xJcc(e, CC_NE, NULL);
 			int32_t field = in->load ? pairField(n) : pairField(m);
 			fpuAccess(c, in, field, 0);
 			fpuAddress(c, in, 8);
@@ -1719,7 +1727,7 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 		if (fpuNative(c, in, fail, &failCount)) {
 			if (failCount) {
 				// in a delay slot an exception needs the exact CPU's handling, which counts the clocks
-				fpuSlowWay(c, in, in->slot ? NULL : dcJitFpuHelper(in->id), fail, failCount, in->slot ? before : after);
+				fpuSlowWay(c, in, in->slot ? NULL : dcJitFpuHelper(in->id), fail, failCount, in->slot ? post - (int) in->clocks : post);
 			}
 			break;
 		}
@@ -1742,11 +1750,16 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 	}
 	}
 	if (send) {
-		// a store queue sent, by its own helper
-		fpuSlowWay(c, in, jitHelperPref, &send, 1, after);
+		// a store queue sent, by its own helper (its branch is before the clocks were added)
+		fpuSlowWay(c, in, jitHelperPref, &send, 1, before + (int) in->clocks);
 	}
 	if (slowCount) {
 		fpuSlowWay(c, in, NULL, slow, slowCount, before);
+	}
+	// (a way out after the instruction's clocks were counted, flushed or still pending: the exact CPU
+	// counts them again, so they come off first)
+	if (lateCount) {
+		fpuSlowWay(c, in, NULL, late, lateCount, lateAdd);
 	}
 	for (int i = 0; i < doneCount; ++i) {
 		patchHere(e, done[i]);

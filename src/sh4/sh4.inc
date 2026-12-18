@@ -23,6 +23,9 @@
 //   SH4_ON_EXCEPTION(S, code)                   called as a general exception is taken (for debuggers and tests)
 //   SH4_ON_OTHER(S)                             called for a data access that doesn't reach the bus: P4 and
 //                                               the operand cache's RAM (for the recompiler's idle loops)
+//   SH4_UTLB_CATCH_UP(S)                        called before MMUCR's URC is read or moved on, for a
+//                                               recompiler that counts UTLB searches it made itself
+//   SH4_TLB_CHANGED(S)                          called after a TLB entry, PTEH or MMUCR is written
 //   SH4_FLAT                                    the bus sees every address as the program gives it: no
 //                                               P4, no masking to 29 bits, no alignment or user-mode checks
 //                                               (for the instruction tests, which model memory that way)
@@ -49,6 +52,12 @@
 #endif
 #ifndef SH4_ON_OTHER
 #define SH4_ON_OTHER(S) ((void) 0)
+#endif
+#ifndef SH4_UTLB_CATCH_UP
+#define SH4_UTLB_CATCH_UP(S) ((void) 0)
+#endif
+#ifndef SH4_TLB_CHANGED
+#define SH4_TLB_CHANGED(S) ((void) 0)
 #endif
 
 // ---- The instructions' table
@@ -173,9 +182,11 @@ static void sh4ResetTo(struct SH4* S, uint32_t code) {
 	sh4SetFPSCR(S, 0x00040001);
 	S->regs.pc = 0xA0000000;
 	S->expevt = code;
+	SH4_UTLB_CATCH_UP(S);
 	S->mmucr = 0;
 	S->ccr = 0;
 	S->sleeping = false;
+	SH4_TLB_CHANGED(S);
 	sh4ModulesReset(S, code == SH4_EXC_POWER_ON);
 }
 
@@ -285,6 +296,7 @@ static inline bool sh4TlbMatches(const struct SH4* S, const struct SH4Tlb* e, ui
 // The UTLB's entry for a virtual address, or -1 (more than one matching, which the manual makes a reset,
 // gives the first). Each search moves URC on, back to 0 at URB when URB isn't 0.
 static int sh4UtlbFind(struct SH4* S, uint32_t va) {
+	SH4_UTLB_CATCH_UP(S);
 	uint32_t urc = ((S->mmucr >> 10) + 1) & 63, urb = (S->mmucr >> 18) & 63;
 	S->mmucr = (S->mmucr & ~0xFC00u) | (urb && urc == urb ? 0 : urc) << 10;
 	if (sh4TlbMatches(S, &S->utlb[S->utlbLast & 63], va)) {
@@ -303,6 +315,36 @@ static int sh4UtlbFind(struct SH4* S, uint32_t va) {
 // H'7C000000-H'7FFFFFFF) and P3
 static inline bool sh4Translated(uint32_t va) {
 	return va < 0x7C000000 || (va >> 29) == 6;
+}
+
+// sh4UtlbFind()'s entry, without moving URC on or keeping the entry found
+static int sh4UtlbPeek(const struct SH4* S, uint32_t va) {
+	if (sh4TlbMatches(S, &S->utlb[S->utlbLast & 63], va)) {
+		return (int) (S->utlbLast & 63);
+	}
+	for (int i = 0; i < 64; ++i) {
+		if (sh4TlbMatches(S, &S->utlb[i], va)) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+// Whether a data access would take an exception (sh4DataOk()'s), changing nothing
+static bool sh4DataWouldFault(const struct SH4* S, uint32_t a, unsigned size, bool write) {
+	if (sh4DataFaults(S, a, size)) {
+		return true;
+	}
+	if (!(S->mmucr & SH4_MMUCR_AT) || ((a >> 26) != 0x38 && !sh4Translated(a))) {
+		return false;
+	}
+	int i = sh4UtlbPeek(S, a);
+	if (i < 0) {
+		return true;
+	}
+	uint32_t data = S->utlb[i].data, pr = (data >> 5) & 3;
+	bool allowed = !(S->regs.sr & SH4_SR_MD) ? pr >= 2 && (!write || pr == 3) : !write || (pr & 1);
+	return !allowed || (write && !(data & SH4_TLB_D));
 }
 
 // An MMU exception: PTEH's VPN and TEA say the address, then the exception as any other
@@ -408,7 +450,14 @@ static uint32_t sh4TlbArrayRead(const struct SH4* S, uint32_t a) {
 	return a & 0x800000 ? e->assist : e->data;
 }
 
+static void sh4TlbArrayWriteOf(struct SH4* S, uint32_t a, uint32_t v);
+
 static void sh4TlbArrayWrite(struct SH4* S, uint32_t a, uint32_t v) {
+	sh4TlbArrayWriteOf(S, a, v);
+	SH4_TLB_CHANGED(S);
+}
+
+static void sh4TlbArrayWriteOf(struct SH4* S, uint32_t a, uint32_t v) {
 	switch (a >> 24) {
 	case 0xF2: {
 		struct SH4Tlb* e = &S->itlb[(a >> 8) & 3];
@@ -504,7 +553,7 @@ static uint32_t sh4P4Read(struct SH4* S, uint32_t a, unsigned size) {
 	case 0xFF000004: return S->ptel;
 	case 0xFF000008: return S->ttb;
 	case 0xFF00000C: return S->tea;
-	case 0xFF000010: return S->mmucr;
+	case 0xFF000010: SH4_UTLB_CATCH_UP(S); return S->mmucr;
 	case 0xFF00001C: return S->ccr;
 	case 0xFF000020: return S->tra;
 	case 0xFF000024: return S->expevt;
@@ -535,13 +584,14 @@ static void sh4P4Write(struct SH4* S, uint32_t a, unsigned size, uint32_t v) {
 		return;
 	}
 	switch (a) {
-	case 0xFF000000: S->pteh = v & 0xFFFFFCFF; return;
+	case 0xFF000000: S->pteh = v & 0xFFFFFCFF; SH4_TLB_CHANGED(S); return;
 	case 0xFF000004: S->ptel = v & 0x1FFFFDFF; return;
 	case 0xFF000008: S->ttb = v; return;
 	case 0xFF00000C: S->tea = v; return;
 	case 0xFF000010:
 		// TI (bit 2) invalidates every TLB entry and reads as 0. The machine is told to look again: a
 		// recompiler that runs untranslated code hands over while AT is set.
+		SH4_UTLB_CATCH_UP(S);
 		if (v & SH4_MMUCR_TI) {
 			for (int i = 0; i < 64; ++i) {
 				S->utlb[i].data &= ~SH4_TLB_V;
@@ -552,6 +602,7 @@ static void sh4P4Write(struct SH4* S, uint32_t a, unsigned size, uint32_t v) {
 		}
 		S->mmucr = v & 0xFCFCFF01;
 		S->nextEvent = S->cycles;
+		SH4_TLB_CHANGED(S);
 		return;
 	case 0xFF00001C: S->ccr = v & 0x89AF; return;
 	case 0xFF000020: S->tra = v & 0x3FC; return;
@@ -1897,7 +1948,9 @@ static bool sh4ExecuteId(struct SH4* S, uint32_t pc, uint32_t op, unsigned id, b
 	case SH4_OP_LDTLB:
 #ifndef SH4_FLAT
 		// PTEH, PTEL and PTEA into the UTLB entry MMUCR.URC names (3.6.1)
+		SH4_UTLB_CATCH_UP(S);
 		S->utlb[(S->mmucr >> 10) & 63] = (struct SH4Tlb) { S->pteh & 0xFFFFFCFF, S->ptel & 0x1FFFFDFF, S->ptea & 0xF };
+		SH4_TLB_CHANGED(S);
 #endif
 		break;
 	case SH4_OP_MOVCAL: STORE(4, 32, RN, R0); break;

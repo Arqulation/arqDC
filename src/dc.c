@@ -403,6 +403,31 @@ static inline void dcWrite64(struct DC* dc, uint32_t a, uint64_t v) {
 	dcCpuWrite(dc, a + 4, 4, (uint32_t) (v >> 32));
 }
 
+// URC (MMUCR's bits 15-10) moved on n times, as each UTLB search moves it (sh4UtlbFind()): up to 63 and
+// round to 0, or to 0 on reaching URB when URB isn't 0
+static uint32_t dcUrcAfter(uint32_t mmucr, uint32_t n) {
+	uint32_t urc = (mmucr >> 10) & 63, urb = (mmucr >> 18) & 63;
+	if (!urb) {
+		urc = (urc + n) & 63;
+	} else if (urc < urb) {
+		urc = (urc + n) % urb;
+	} else if (n < 64 - urc) {
+		urc += n;
+	} else {
+		urc = (n - (64 - urc)) % urb;
+	}
+	return (mmucr & ~0xFC00u) | urc << 10;
+}
+
+static void dcUtlbCatchUp(struct DC* dc) {
+	if (dc->utlbSearches) {
+		dc->cpu.mmucr = dcUrcAfter(dc->cpu.mmucr, dc->utlbSearches);
+		dc->utlbSearches = 0;
+	}
+}
+
+#define SH4_UTLB_CATCH_UP(S) dcUtlbCatchUp(DC_OF(S))
+#define SH4_TLB_CHANGED(S) (DC_OF(S)->jit ? jitTlbChanged(DC_OF(S)) : (void) 0)
 #define SH4_FETCH(S, a) ((uint16_t) dcRead(DC_OF(S), a, 2))
 #define SH4_READ8(S, a) dcCpuRead(DC_OF(S), a, 1)
 #define SH4_READ16(S, a) dcCpuRead(DC_OF(S), a, 2)
@@ -1053,7 +1078,11 @@ static const uint8_t* dcTake(const uint8_t* p, void* to, size_t size) {
 void dcStateSave(const struct DC* dc, void* data) {
 	struct DCStateClocks clocks = { dc->frames, dc->limit, dc->nextEvent, dc->resetPending, dc->system, { 0 } };
 	uint8_t* p = dcPut(data, dcStateTag, sizeof(dcStateTag));
+	// (with the searches compiled code made counted in URC)
+	uint8_t* cpu = p;
 	p = dcPut(p, &dc->cpu, sizeof(dc->cpu));
+	uint32_t mmucr = dcUrcAfter(dc->cpu.mmucr, dc->utlbSearches);
+	memcpy(cpu + offsetof(struct SH4, mmucr), &mmucr, sizeof(mmucr));
 	p = dcPut(p, &clocks, sizeof(clocks));
 	p = dcPut(p, &dc->holly, dcHollyStateSize(dc));
 	// the AICA without what isn't the machine's: the runner's trace and the ARM's decoded instructions
@@ -1143,6 +1172,10 @@ bool dcStateLoad(struct DC* dc, const void* data, size_t size) {
 	}
 	p += sizeof(dcStateTag);
 	p = dcTake(p, &dc->cpu, sizeof(dc->cpu));
+	dc->utlbSearches = 0;
+	if (dc->jit) {
+		jitTlbChanged(dc);
+	}
 	p += sizeof(clocks);
 	dc->frames = clocks.frames;
 	dc->limit = clocks.limit;
@@ -1648,8 +1681,22 @@ uint16_t dcJitFetch(struct DC* dc, uint32_t pc) {
 	return SH4_FETCH(&dc->cpu, sh4FetchAddr(&dc->cpu, pc));
 }
 
-bool dcJitDataOk(struct DC* dc, uint32_t a, int size) {
-	return !sh4DataFaults(&dc->cpu, a, (unsigned) size);
+bool dcJitDataOk(struct DC* dc, uint32_t a, int size, bool write) {
+	return !sh4DataWouldFault(&dc->cpu, a, (unsigned) size, write);
+}
+
+// An access dcJitDataOk() passed, with MMUCR.AT set: *a translated where the MMU translates (counting
+// the UTLB search), and the UTLB entry's data array 1 (else 0) for the recompiler's map of pages.
+uint32_t dcJitTranslate(struct DC* dc, uint32_t* a, int size, bool write) {
+	struct SH4* S = &dc->cpu;
+	int i = (*a >> 26) == 0x38 || sh4Translated(*a) ? sh4UtlbPeek(S, *a) : -1;
+	uint32_t data = i >= 0 ? S->utlb[i].data : 0;
+	sh4DataOk(S, a, (unsigned) size, write);
+	return (*a >> 26) == 0x38 ? 0 : data;
+}
+
+bool dcJitTranslated(uint32_t pc) {
+	return sh4Translated(pc);
 }
 
 uint32_t dcJitRead(struct DC* dc, uint32_t a, int size) {

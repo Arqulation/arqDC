@@ -504,6 +504,14 @@ struct Jit {
 	// exact CPU's checks in user mode.
 	uint8_t* memRoutines[6];
 	uint8_t* userMemRoutines[6];
+	// With MMUCR.AT set: privileged code's routines, through dc->jitMmuMap (NULL where the backend has
+	// none: the exact CPU runs everything then).
+	uint8_t* mmuMemRoutines[6];
+	// MMUCR.AT as the code in the code memory was compiled for, and the pages of dc->jitMmuMap filled
+	// (all of it when mmuFilledCount is past the list).
+	bool mmuCompiled;
+	uint32_t mmuFilled[1024];
+	uint32_t mmuFilledCount;
 
 	uint64_t compiled;
 	// Code bytes: block bodies, cold code, and parts of stretches left unused.
@@ -650,7 +658,9 @@ uint32_t jitHelperPref(struct DC* dc, uint32_t opcode, uint32_t address);
 uint32_t jitFaultKey(struct DC*);
 uint16_t dcJitFetch(struct DC*, uint32_t pc);
 // A data access's checks without the exception: false where the exact CPU would take one.
-bool dcJitDataOk(struct DC*, uint32_t address, int size);
+bool dcJitDataOk(struct DC*, uint32_t address, int size, bool write);
+uint32_t dcJitTranslate(struct DC*, uint32_t* address, int size, bool write);
+bool dcJitTranslated(uint32_t pc);
 uint32_t dcJitRead(struct DC*, uint32_t address, int size);
 void dcJitWrite(struct DC*, uint32_t address, int size, uint32_t value);
 // Whether the CPU takes an interrupt before its next instruction.

@@ -22,6 +22,8 @@ void jitCodeWritten(struct DC*, uint32_t address, int size);
 bool jitCovers(struct DC*, uint32_t address);
 // Brings the CPU's PC up to date when C code reached from compiled code needs it.
 void jitSyncPc(struct DC*);
+// The TLB, PTEH or MMUCR written: what compiled code keeps of the MMU's translations goes.
+void jitTlbChanged(struct DC* dc);
 void jitFlush(struct DC*);
 // The code memory compiled code takes so far, and (size) all there is.
 size_t jitCodeUsed(struct DC*, size_t* size);

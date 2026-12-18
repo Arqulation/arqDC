@@ -36,6 +36,10 @@ void jitSyncPc(struct DC* dc) {
 	(void) dc;
 }
 
+void jitTlbChanged(struct DC* dc) {
+	(void) dc;
+}
+
 void jitFlush(struct DC* dc) {
 	(void) dc;
 }

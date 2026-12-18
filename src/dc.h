@@ -65,6 +65,10 @@ struct DC {
 	// to check
 	uint8_t* jitFast;
 	uint8_t* jitCodeMap;
+	// The recompiler's map of 4 KB pages the MMU translates, for code run while MMUCR.AT is set (jit.c),
+	// and the UTLB searches its compiled code made that MMUCR's URC hasn't counted yet
+	uint32_t* jitMmuMap;
+	uint32_t utlbSearches;
 	void* hostStack;
 	uint32_t exitPc;
 	int32_t exitReason;

@@ -389,6 +389,77 @@ static uint8_t* emitMemRoutine(struct Jit* jit, struct Emitter* e, int kind, boo
 	return start;
 }
 
+// A privileged access with MMUCR.AT set (w0 = the address, w1 = a store's value): an address the MMU
+// translates through dc->jitMmuMap (jit.c), to RAM inline, counting the UTLB search the exact CPU makes;
+// any other through the plain routine, but a store queue's, which the UTLB checks. What the map doesn't
+// hold, or translates elsewhere than RAM, goes the slow way, which translates and counts itself.
+static uint8_t* emitMmuRoutine(struct Jit* jit, struct Emitter* e, int kind) {
+	uint8_t* start = e->p;
+	bool store = kind >= MEM_STORE32;
+	int size = accessSize(kind);
+	uint8_t* toSlow[8];
+	int slowCount = 0;
+	if (size > 1) {
+		aLogicImm(e, A_ANDS_IMM, ZR, 0, (uint32_t) (size - 1));
+		toSlow[slowCount++] = aBcond(e, C_NE, NULL);
+	}
+	// translated: P3 (H'C0000000-H'DFFFFFFF), and below H'7C000000
+	aLsrImm(e, 2, 0, 29);
+	aDpImm(e, A_SUBS_IMM, ZR, 2, 6);
+	uint8_t* toMap = aBcond(e, C_EQ, NULL);
+	aLsrImm(e, 2, 0, 26);
+	aDpImm(e, A_SUBS_IMM, ZR, 2, 0x1F);
+	uint8_t* toMap2 = aBcond(e, C_LO, NULL);
+	if (kind == MEM_STORE32) {
+		aDpImm(e, A_SUBS_IMM, ZR, 2, 0x38);
+		toSlow[slowCount++] = aBcond(e, C_EQ, NULL);
+	}
+	aB(e, jit->memRoutines[kind]);
+	patchHere(e, toMap);
+	patchHere(e, toMap2);
+	loadField(e, 3, OFF(jitMmuMap), 8);
+	uint8_t* mapped = aCbnzX(e, 3, NULL);
+	toSlow[slowCount++] = aB(e, NULL);
+	patchHere(e, mapped);
+	aLsrImm(e, 2, 0, 12);
+	aLslImm(e, 2, 2, 2);
+	aLdst(e, L_LDR, 3, 3, 2, L_UXTW);
+	aLogicImm(e, A_ANDS_IMM, ZR, 3, store ? 2u : 1u);
+	toSlow[slowCount++] = aBcond(e, C_EQ, NULL);
+	// the physical address, and RAM's offset in it
+	aLogicImm(e, A_AND_IMM, 3, 3, 0xFFFFF000u);
+	aLogicImm(e, A_AND_IMM, 2, 0, 0xFFFu);
+	aDp(e, A_ORR, 2, 2, 3, S_LSL, 0);
+	aUbfx(e, 3, 2, 26, 3);
+	aDpImm(e, A_SUBS_IMM, ZR, 3, 3);
+	toSlow[slowCount++] = aBcond(e, C_NE, NULL);
+	loadField(e, 3, OFF(utlbSearches), 4);
+	aDpImm(e, A_ADD_IMM, 3, 3, 1);
+	storeField(e, 3, OFF(utlbSearches), 4);
+	aMov(e, 0, 2);
+	aLogicImm(e, A_AND_IMM, 2, 0, jit->dc->ramMask);
+	fieldAddress(e, 3, OFF(ram));
+	if (store) {
+		aLdst(e, size == 4 ? L_STR : size == 2 ? L_STRH : L_STRB, 1, 3, 2, L_UXTW);
+		aLsrImm(e, 2, 2, 2);
+		fieldAddress(e, 3, OFF(ramCode));
+		aLdst(e, L_LDRB, 4, 3, 2, L_UXTW);
+		uint8_t* clean = aCbz(e, 4, NULL);
+		storeField(e, LR, OFF(siteReturn), 8);
+		aMov(e, 1, 0);
+		emitPreserveCall(e, jitHelperCodeWrite);
+		patchHere(e, clean);
+	} else {
+		emitLoadData(e, kind);
+	}
+	aRet(e);
+	for (int i = 0; i < slowCount; ++i) {
+		patchHere(e, toSlow[i]);
+	}
+	emitSlowPath(jit, e, kind);
+	return start;
+}
+
 // Emits everything shared: the entry and exit, the dispatchers, and the memory routines. They are
 // emitted once and sit before the first block.
 bool backendInit(struct Jit* jit) {
@@ -416,6 +487,10 @@ bool backendInit(struct Jit* jit) {
 	for (int kind = 0; kind < 6; ++kind) {
 		jit->userMemRoutines[kind] = emitMemRoutine(jit, &e, kind, true);
 	}
+	uint8_t* mmuStart = e.p;
+	for (int kind = 0; kind < 6; ++kind) {
+		jit->mmuMemRoutines[kind] = emitMmuRoutine(jit, &e, kind);
+	}
 	if (e.p > e.end) {
 		return false;
 	}
@@ -433,7 +508,9 @@ bool backendInit(struct Jit* jit) {
 		snprintf(name, sizeof(name), "mem.%s", kinds[kind]);
 		jitNameCode(jit->memRoutines[kind], kind < 5 ? jit->memRoutines[kind + 1] : jit->userMemRoutines[0], name);
 		snprintf(name, sizeof(name), "userMem.%s", kinds[kind]);
-		jitNameCode(jit->userMemRoutines[kind], kind < 5 ? jit->userMemRoutines[kind + 1] : e.p, name);
+		jitNameCode(jit->userMemRoutines[kind], kind < 5 ? jit->userMemRoutines[kind + 1] : mmuStart, name);
+		snprintf(name, sizeof(name), "mmuMem.%s", kinds[kind]);
+		jitNameCode(jit->mmuMemRoutines[kind], kind < 5 ? jit->mmuMemRoutines[kind + 1] : e.p, name);
 	}
 	flushCode(jit->codeNext, e.p);
 	jit->codeNext = e.p;
@@ -456,6 +533,9 @@ struct Compiler {
 	struct Jit* jit;
 	struct DC* dc;
 	struct Block* block;
+	// Compiled with MMUCR.AT set: every access through the MMU routines, none through the fast map or
+	// the stack's inline path.
+	bool mmu;
 	struct Emitter e;
 	struct Inst* insts;
 	int count;
@@ -1127,7 +1207,7 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 	// The instruction's clocks come first, so a register sees the time it is read or written at:
 	// added here when the memory routine is called inline, else by the way out of line, which only a
 	// register or an access the fast map doesn't hold takes (RAM's time is no one's to see).
-	bool fast = c->jit->fast && !c->block->user;
+	bool fast = c->jit->fast && !c->block->user && !c->mmu;
 	if (!fast) {
 		flushPending(c);
 	}
@@ -1238,7 +1318,7 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 	}
 	if (fast) {
 		emitFastAccess(c, in, kind);
-	} else if (base == 15 && in->size == 4 && !c->block->user) {
+	} else if (base == 15 && in->size == 4 && !c->block->user && !c->mmu) {
 		// Through the stack pointer, which points into RAM: inline when it lands there aligned and,
 		// for a store, misses compiled code; otherwise through the memory routine out of line.
 		struct SlowAccess* slow = &c->slow[c->slowCount++];
@@ -1369,7 +1449,7 @@ static void fpuAccess(struct Compiler* c, const struct Inst* in, uint32_t field,
 	if (!in->load) {
 		loadField(e, 1, field, 4);
 	}
-	if (c->jit->fast && !c->block->user) {
+	if (c->jit->fast && !c->block->user && !c->mmu) {
 		emitFastAccess(c, in, in->load ? MEM_LOAD32 : MEM_STORE32);
 	} else {
 		aBl(e, memRoutine(c, in->load ? MEM_LOAD32 : MEM_STORE32));
@@ -1645,15 +1725,16 @@ static void fpuSlowWay(struct Compiler* c, const struct Inst* in, const void* he
 // added before it as they always were.
 static void emitFpu(struct Compiler* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
-	uint8_t* slow[3];
+	uint8_t* slow[3] = { NULL };
 	uint8_t* send = NULL;
-	int slowCount = 0;
-	bool const fast = c->jit->fast && !c->block->user;
+	uint8_t* late[1] = { NULL };
+	int slowCount = 0, lateCount = 0, lateAdd = 0;
+	bool const fast = c->jit->fast && !c->block->user && !c->mmu;
 	clobberFlags(c);
 	if (!fast) {
 		flushPending(c);
 	}
-	int const before = c->pending, after = before + (int) in->clocks;
+	int const before = c->pending;
 	int const firstSlow = c->fpuSlowCount;
 	if (in->id == SH4_OP_PREF) {
 		// Only a store queue's address does anything (the operand cache isn't a cache here)
@@ -1670,6 +1751,10 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 	if (!fast) {
 		flushPending(c);
 	}
+	// What compiled code has yet to add of the clocks up to the end of the instruction (all of them
+	// pending, or none, flushed): a way out after this point adds that, less the instruction's own
+	// where the exact CPU counts them.
+	int const post = c->pending;
 	int n = in->n, m = in->m;
 	uint8_t* done[4];
 	int doneCount = 0;
@@ -1734,12 +1819,18 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 		if (in->id == SH4_OP_FMOV) {
 			loadField(e, 16, pairField(m), 8);
 			storeField(e, 16, pairField(n), 8);
+		} else if (c->mmu) {
+			// (with MMUCR.AT set, the exact CPU's: it makes one UTLB search for the pair, which two
+			// accesses here would count twice)
+			lateAdd = post - (int) in->clocks;
+			late[lateCount++] = aB(e, NULL);
 		} else {
 			// a pair is two longwords, the even register's first; an address that isn't a multiple
 			// of 8 is the exact CPU's address error
 			fpuAddress(c, in, 8);
 			aLogicImm(e, A_ANDS_IMM, ZR, 0, 7);
-			slow[slowCount++] = aBcond(e, C_NE, NULL);
+			lateAdd = post - (int) in->clocks;
+			late[lateCount++] = aBcond(e, C_NE, NULL);
 			uint32_t field = in->load ? pairField(n) : pairField(m);
 			fpuAccess(c, in, field, 0);
 			fpuAddress(c, in, 8);
@@ -1754,7 +1845,7 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 		if (fpuNative(c, in, fail, &failCount)) {
 			if (failCount) {
 				// in a delay slot an exception needs the exact CPU's handling, which counts the clocks
-				fpuSlowWay(c, in, in->slot ? NULL : dcJitFpuHelper(in->id), fail, failCount, in->slot ? before : after);
+				fpuSlowWay(c, in, in->slot ? NULL : dcJitFpuHelper(in->id), fail, failCount, in->slot ? post - (int) in->clocks : post);
 			}
 			break;
 		}
@@ -1779,11 +1870,16 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 	}
 	}
 	if (send) {
-		// a store queue sent, by its own helper
-		fpuSlowWay(c, in, jitHelperPref, &send, 1, after);
+		// a store queue sent, by its own helper (its branch is before the clocks were added)
+		fpuSlowWay(c, in, jitHelperPref, &send, 1, before + (int) in->clocks);
 	}
 	if (slowCount) {
 		fpuSlowWay(c, in, NULL, slow, slowCount, before);
+	}
+	// (a way out after the instruction's clocks were counted, flushed or still pending: the exact CPU
+	// counts them again, so they come off first)
+	if (lateCount) {
+		fpuSlowWay(c, in, NULL, late, lateCount, lateAdd);
 	}
 	for (int i = 0; i < doneCount; ++i) {
 		patchHere(e, done[i]);
@@ -2163,10 +2259,11 @@ static bool compileInStretch(struct Jit* jit, struct Block* block, struct Inst* 
 		c.e = (struct Emitter) { .start = jit->codeNext, .p = jit->codeNext, .end = jit->hotEnd };
 	}
 	c.careful = block->careful;
+	c.mmu = (jit->dc->cpu.mmucr & 1) != 0;
 	c.lastUnit = count > 1 && insts[count - 1].slot ? count - 2 : count - 1;
 	resetPending(&c);
 	analyze(&c);
-	c.idleExit = idleExit(&c);
+	c.idleExit = c.mmu ? 0 : idleExit(&c);
 
 	block->entry = c.e.p;
 	if (jitIsIdleHead(jit, blockKey(block->pc, block->user))) {
