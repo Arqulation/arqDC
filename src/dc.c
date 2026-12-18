@@ -66,6 +66,10 @@ static void dcSchedule(struct DC* dc) {
 #define HOLLY_SCHEDULE(H) dcSchedule(DC_OF_HOLLY(H))
 #define HOLLY_SYSTEM_RESET(H) (DC_OF_HOLLY(H)->resetPending = true)
 #define HOLLY_CH2_DMA(H) dcCh2Dma(DC_OF_HOLLY(H))
+#define HOLLY_PVR_DMA(H) dcPvrDma(DC_OF_HOLLY(H))
+static bool dcPvrDma(struct DC* dc);
+#define HOLLY_SORT_DMA(H) dcSortDma(DC_OF_HOLLY(H))
+static uint32_t dcSortDma(struct DC* dc);
 static void dcCh2Dma(struct DC* dc);
 #define HOLLY_MAPLE_DMA(H) dcMapleDma(DC_OF_HOLLY(H))
 static uint64_t dcMapleDma(struct DC* dc);
@@ -527,6 +531,72 @@ static void dcCh2Dma(struct DC* dc) {
 	S->dmatcr[2] = 0;
 	S->chcr[2] |= 2;
 	sh4UpdateInterrupts(S);
+}
+
+// The PVR DMA: the CPU's DMA channel 0 moves SB_PDLEN bytes, 32 at a time, from system memory to the
+// PowerVR's side (texture memory or the tile accelerator's area, as a store queue's burst goes) or back,
+// as SB_PDDIR says; then channel 0 has moved on as if it had counted the transfer out. Nothing moves
+// while DMAOR doesn't let the controller run (DME clear, or NMIF or AE set).
+static void dcSqBurst(struct DC* dc, uint32_t a, const uint32_t* data);
+static bool dcPvrDma(struct DC* dc) {
+	struct SH4* S = &dc->cpu;
+	if ((S->dmaor & 7) != 1) {
+		return false;
+	}
+	const struct Holly* H = &dc->holly;
+	uint32_t system = HOLLY_SB(H, SB_PDSTAR) & 0x1FFFFFE0, pvr = HOLLY_SB(H, SB_PDSTAP) & 0x1FFFFFE0;
+	uint32_t length = HOLLY_SB(H, SB_PDLEN) & 0x00FFFFE0;
+	bool toSystem = HOLLY_SB(H, SB_PDDIR) & 1;
+	for (uint32_t i = 0; i < length; i += 32) {
+		uint32_t block[8];
+		for (unsigned k = 0; k < 8; ++k) {
+			block[k] = dcRead(dc, (toSystem ? pvr : system) + i + 4 * k, 4);
+		}
+		if (toSystem) {
+			for (unsigned k = 0; k < 8; ++k) {
+				dcWrite(dc, system + i + 4 * k, 4, block[k]);
+			}
+		} else {
+			dcSqBurst(dc, pvr + i, block);
+		}
+	}
+	S->sar[0] = system + length;
+	S->dmatcr[0] = 0;
+	S->chcr[0] |= 2;
+	sh4UpdateInterrupts(S);
+	return true;
+}
+
+// The sort DMA: the link table at SB_SDSTAW (16- or 32-bit entries, SB_SDWLT) gives a block's link
+// (times 32 with SB_SDLAS, else its low 5 bits cleared), an offset from SB_SDBAAW. The block's own words
+// at +H'18 and +H'1C give its length in 32-byte units and the next link: 1 to take the table's next
+// entry, 2 to end. SB_SDDIV counts the entries taken. Bounded at 16 MB sent, for a table that loops.
+static uint32_t dcSortDma(struct DC* dc) {
+	struct Holly* H = &dc->holly;
+	uint32_t table = HOLLY_SB(H, SB_SDSTAW), base = HOLLY_SB(H, SB_SDBAAW), moved = 0;
+	bool wide = HOLLY_SB(H, SB_SDWLT) & 1, shift = HOLLY_SB(H, SB_SDLAS) & 1;
+	uint32_t index = 0;
+	uint32_t link = wide ? dcRead(dc, table, 4) : dcRead(dc, table, 2);
+	++index;
+	while (link != 2 && moved < 0x1000000) {
+		uint32_t block = (base + (shift ? link << 5 : link & ~31u)) & 0x1FFFFFE0;
+		uint32_t units = dcRead(dc, block + 0x18, 4), next = dcRead(dc, block + 0x1C, 4);
+		for (uint32_t i = 0; i < units && moved < 0x1000000; ++i, moved += 32) {
+			uint32_t data[8];
+			for (unsigned k = 0; k < 8; ++k) {
+				data[k] = dcRead(dc, block + 32 * i + 4 * k, 4);
+			}
+			hollyTaInput(H, 0x10000000, data);
+		}
+		if (next == 1) {
+			next = wide ? dcRead(dc, table + 4 * index, 4) : dcRead(dc, table + 2 * index, 2);
+			++index;
+		}
+		link = next;
+		moved += units ? 0 : 32;  // (an empty block still costs its read)
+	}
+	HOLLY_SB(H, SB_SDDIV) = index;
+	return moved;
 }
 
 // The GD-DMA's data written from a physical address on, a word at a time (a byte at a time for a part

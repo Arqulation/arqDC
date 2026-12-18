@@ -10,6 +10,11 @@
 //   HOLLY_SYSTEM_RESET(H) SB_SFRES was written with its key: the whole machine resets
 //   HOLLY_CH2_DMA(H)      the ch2 DMA's transfer: SB_C2DLEN bytes from the CPU's DMA channel 2's source
 //                         to SB_C2DSTAT, through hollyTaInput(); the machine moves channel 2 on too
+//   HOLLY_PVR_DMA(H)      the PVR DMA's transfer: SB_PDLEN bytes between system memory (SB_PDSTAR)
+//                         and the PowerVR's side (SB_PDSTAP) through the CPU's DMA channel 0, the way
+//                         SB_PDDIR gives; false while that channel can't move it
+//   HOLLY_SORT_DMA(H)     the sort DMA's transfer: the blocks the link table at SB_SDSTAW leads to, through
+//                         hollyTaInput(); gives the bytes it moved
 //   HOLLY_MAPLE_DMA(H)    the Maple DMA's transfers, the list at SB_MDSTAR; gives the CPU's clocks
 //                         they take
 //   HOLLY_RENDER(H)       STARTRENDER was written: hollyRender() with the machine's struct HollyCore
@@ -24,8 +29,7 @@
 // hollySbRead/Write() and hollyPvrRead/Write() for the registers (32-bit accesses; the machine answers
 // for addresses these say they don't know).
 //
-// Register names are the manual's (SB_ for the system block). Not here yet: the PVR DMA engine and the
-// sort DMA, the light gun latch.
+// Register names are the manual's (SB_ for the system block). Not here yet: the light gun latch.
 
 #ifndef HOLLY_NEVER
 #define HOLLY_NEVER UINT64_MAX
@@ -43,6 +47,7 @@
 enum {
 	SB_C2DSTAT = 0x000, SB_C2DLEN = 0x004, SB_C2DST = 0x008,
 	SB_SDSTAW = 0x010, SB_SDBAAW = 0x014, SB_SDWLT = 0x018, SB_SDLAS = 0x01C, SB_SDST = 0x020,
+	SB_SDDIV = 0x060,
 	SB_DBREQM = 0x040, SB_BAVLWC = 0x044, SB_C2DPRYC = 0x048, SB_C2DMAXL = 0x04C,
 	SB_TFREM = 0x080, SB_LMMODE0 = 0x084, SB_LMMODE1 = 0x088, SB_FFST = 0x08C, SB_SFRES = 0x090,
 	SB_SBREV = 0x09C, SB_RBSPLT = 0x0A0,
@@ -253,6 +258,26 @@ static void hollyCh2End(struct Holly* H) {
 	hollyRaise(H, HOLLY_INT_CH2_DMA);
 }
 
+// The PVR DMA's end, timed as the ch2 DMA's: the transfer, done here all at once, the registers moved
+// on, and its interrupt. While the CPU's DMA controller can't take it, it waits as it is.
+static void hollyPvrDmaEnd(struct Holly* H) {
+	if (!HOLLY_PVR_DMA(H)) {
+		return;
+	}
+	uint32_t length = HOLLY_SB(H, SB_PDLEN);
+	HOLLY_SB(H, SB_PDSTAPD) = HOLLY_SB(H, SB_PDSTAP) + length;
+	HOLLY_SB(H, SB_PDSTARD) = HOLLY_SB(H, SB_PDSTAR) + length;
+	HOLLY_SB(H, SB_PDLEND) = length;
+	HOLLY_SB(H, SB_PDST) = 0;
+	hollyRaise(H, HOLLY_INT_PVR_DMA);
+}
+
+// The sort DMA's end: its blocks went to the tile accelerator at its start; now its interrupt.
+static void hollySortDmaEnd(struct Holly* H) {
+	HOLLY_SB(H, SB_SDST) = 0;
+	hollyRaise(H, HOLLY_INT_SORT_DMA);
+}
+
 // The Maple DMA: its list is sent and the replies written at its start, and it ends when the bus would
 // be done (src/maple/maple.inc).
 static void hollyMapleStart(struct Holly* H) {
@@ -387,6 +412,8 @@ static void hollyEvents(struct Holly* H) {
 			case HOLLY_EVENT_CH2_DMA: hollyCh2End(H); break;
 			case HOLLY_EVENT_MAPLE_DMA: hollyMapleEnd(H); break;
 			case HOLLY_EVENT_RENDER: hollyRenderEnd(H); break;
+			case HOLLY_EVENT_PVR_DMA: hollyPvrDmaEnd(H); break;
+			case HOLLY_EVENT_SORT_DMA: hollySortDmaEnd(H); break;
 			default: hollyG2End(H, i - HOLLY_EVENT_G2_DMA); break;
 			}
 		}
@@ -618,6 +645,20 @@ static bool hollySbWrite(struct Holly* H, uint32_t r, uint32_t v) {
 		if ((v & 1) && !(H->sb[r >> 2] & 1)) {
 			H->sb[r >> 2] = 1;
 			hollyAt(H, HOLLY_EVENT_CH2_DMA, HOLLY_NOW(H) + HOLLY_SB(H, SB_C2DLEN) / 4 + 16);
+		}
+		return true;
+	case SB_SDST:
+		// a start: the blocks are sent now, and it ends as long after as the ch2 DMA would take for them
+		if ((v & 1) && !(H->sb[r >> 2] & 1)) {
+			H->sb[r >> 2] = 1;
+			hollyAt(H, HOLLY_EVENT_SORT_DMA, HOLLY_NOW(H) + HOLLY_SORT_DMA(H) / 4 + 16);
+		}
+		return true;
+	case SB_PDST:
+		// a start, when enabled (by the CPU's write: SB_PDTSEL's other trigger isn't wired here)
+		if ((v & 1) && !(H->sb[r >> 2] & 1) && (HOLLY_SB(H, SB_PDEN) & 1)) {
+			H->sb[r >> 2] = 1;
+			hollyAt(H, HOLLY_EVENT_PVR_DMA, HOLLY_NOW(H) + HOLLY_SB(H, SB_PDLEN) / 4 + 16);
 		}
 		return true;
 	case SB_MDST:
