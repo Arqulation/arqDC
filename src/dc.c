@@ -1194,6 +1194,23 @@ unsigned dcDiscRegions(struct DC* dc) {
 		for (unsigned i = 0; i < 8; ++i) {
 			regions |= ip[0x30 + i] == 'J' ? 1u << DC_REGION_JAPAN : ip[0x30 + i] == 'U' ? 1u << DC_REGION_USA : ip[0x30 + i] == 'E' ? 1u << DC_REGION_EUROPE : 0;
 		}
+		// The boot ROM also wants its region's area symbol, the string at H'3700 (32 bytes a region:
+		// Japan's, the USA's, Europe's, each after a 4-byte branch); a disc whose header names a region
+		// but whose symbol there is blank is turned away by that region's console
+		if (dc->discRead(dc->discUser, track->fad + 6, sector)) {
+			const uint8_t* symbols = sector + (sector[15] == 2 ? 24 : 16) + 0x700;
+			static const int slot[3] = {DC_REGION_JAPAN, DC_REGION_USA, DC_REGION_EUROPE};
+			for (unsigned r = 0; r < 3; ++r) {
+				const uint8_t* text = symbols + 32 * r + 4;
+				unsigned blank = 0;
+				while (blank < 28 && (text[blank] == ' ' || text[blank] == 0)) {
+					++blank;
+				}
+				if (blank == 28 && regions & ~(1u << slot[r])) {
+					regions &= ~(1u << slot[r]);
+				}
+			}
+		}
 		return regions;
 	}
 	return 0;

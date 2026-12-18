@@ -196,8 +196,8 @@ enum { DC_FLASH_SYSTEM = 0x1A000, DC_FLASH_SYSTEM_COPY = 0x1A0A0, DC_FLASH_REGIO
 int dcRegion(const struct DC* dc, int* tv);
 void dcSetRegion(struct DC* dc, int region, int tv);
 // The regions the disc in the drive is made for (a bit for each DC_REGION_*, from its IP.BIN's area
-// symbols, J, U and E), read from the first sector of its last session's first data track; 0 with no
-// disc or no IP.BIN there.
+// symbols, J, U and E, less any whose area symbol string at H'3700 is blank, unless that is the only
+// one), read from its last session's first data track; 0 with no disc or no IP.BIN there.
 unsigned dcDiscRegions(struct DC* dc);
 // The region a console would have to start the disc in the drive: the flash's own when the disc is made
 // for it (or there's no disc), and otherwise one the disc is made for, the USA first, then Japan, then
