@@ -257,7 +257,7 @@ struct SiteCacheEntry {
 // what it reads before writing is unchanged, each time round is the same until an event comes.
 enum {
 	IDLE_LOOPS = 32,
-	IDLE_READS = 8,
+	IDLE_READS = 16,
 	// The instructions a probe follows looking for two times round.
 	IDLE_PROBE_STEPS = 128,
 	// Each time round's reads and writes of memory that can change.
@@ -337,11 +337,13 @@ struct Jit {
 	// Changes whenever a span is added, so blocks know to look up their span again.
 	uint32_t idleSpanGen;
 	// Heads compiled to leave for the run loop once events have run since it last looked
-	// (idleCheck), with the probes made at each and the times round skipped there.
+	// (idleCheck), with the probes made at each, the times round skipped there, and the frame it was
+	// made a head or last skipped in.
 	struct {
 		uint32_t key;
 		uint32_t probes;
 		uint32_t skips;
+		uint32_t frame;
 	} idleHeads[IDLE_HEADS];
 	// Heads that never skipped, which aren't made heads again until a flush.
 	uint32_t idleRejected[IDLE_HEADS];

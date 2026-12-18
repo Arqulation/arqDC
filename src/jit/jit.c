@@ -1777,16 +1777,17 @@ static void idleProbe(struct DC* dc, const struct IdleState* start) {
 	jit->idleLap = 0;
 	uint32_t hash = idleHash(start);
 	unsigned slot = hash & 255;
+	struct IdleLoop* loop = &jit->idleLoops[jit->idleNext];
+	// One that reads or writes more than a loop's summary holds backs off like one not found.
+	if (found && period > 0 && !idleSummarize(jit, loop)) {
+		loop->valid = false;
+		found = false;
+	}
 	if (!found || period <= 0) {
 		if (jit->idleSeen[slot].fails < 6) {
 			++jit->idleSeen[slot].fails;
 		}
 		jit->idleSeen[slot].wait = (uint8_t) ((1 << jit->idleSeen[slot].fails) - 1);
-		return;
-	}
-	struct IdleLoop* loop = &jit->idleLoops[jit->idleNext];
-	if (!idleSummarize(jit, loop)) {
-		loop->valid = false;
 		return;
 	}
 	jit->idleSeen[slot].fails = 0;
@@ -1830,6 +1831,7 @@ static void idleHeadCount(struct Jit* jit, uint32_t pc, bool probe) {
 		}
 		if (!probe) {
 			++jit->idleHeads[i].skips;
+			jit->idleHeads[i].frame = jit->frame;
 		} else if (++jit->idleHeads[i].probes >= IDLE_GIVE_UP && !jit->idleHeads[i].skips) {
 			jit->idleHeads[i].key = 0;
 			jit->idleRejected[jit->idleRejectedNext] = key;
@@ -1861,7 +1863,9 @@ static void idleSpan(struct Jit* jit, const struct Block* block, const struct In
 	++jit->idleSpanGen;
 }
 
-// Makes key an idle head, in place of the one that has skipped least, unless it was given up on.
+// Makes key an idle head, unless it was given up on: in an empty place, or in place of the one that
+// has gone longest without a skip (a head just made counts as having skipped then, so it has time to
+// be probed before another takes its place).
 static void idleNominate(struct Jit* jit, uint32_t key) {
 	for (int i = 0; i < IDLE_HEADS; ++i) {
 		if (jit->idleRejected[i] == key) {
@@ -1869,8 +1873,12 @@ static void idleNominate(struct Jit* jit, uint32_t key) {
 		}
 	}
 	int slot = 0;
-	for (int i = 1; i < IDLE_HEADS; ++i) {
-		if (jit->idleHeads[i].skips < jit->idleHeads[slot].skips) {
+	for (int i = 0; i < IDLE_HEADS; ++i) {
+		if (!jit->idleHeads[i].key) {
+			slot = i;
+			break;
+		}
+		if ((int32_t) (jit->idleHeads[i].frame - jit->idleHeads[slot].frame) < 0) {
 			slot = i;
 		}
 	}
@@ -1878,6 +1886,7 @@ static void idleNominate(struct Jit* jit, uint32_t key) {
 	jit->idleHeads[slot].key = key;
 	jit->idleHeads[slot].probes = 0;
 	jit->idleHeads[slot].skips = 0;
+	jit->idleHeads[slot].frame = jit->frame;
 	if (old) {
 		idleRecompile(jit, old);
 	}
