@@ -11,8 +11,9 @@
 // folder given), with a disc in the drive if one is given (src/disc/gdimage.h's kinds), and says where
 // the CPU got to: its registers, and the addresses it read or wrote that no part of the machine
 // answers yet. With --trace, the first n instructions as they run (--trace-regs: with the registers
-// before each); with --shot, the framebuffer at the
-// end, as a PPM picture; with --packets, each packet command the drive takes, as it takes it. --press
+// before each); with --shot, the framebuffer at the end, as a PPM picture (--shots n: also every n
+// frames, as video RAM holds it, to <shot>-<frame>.ppm); with --packets, each packet command the
+// drive takes, as it takes it. --press
 // holds a button of the controller on port 0 (a, b, x, y, start, up, down, left, right) for 6 fields
 // from the field given. --clock sets the AICA's clock: to the host's local time, or to seconds since
 // 1950 (otherwise it starts at 1 January 2000), and stamps the flash's settings with it as the core
@@ -59,6 +60,24 @@ static void gfxSaid(void* user, const char* message) {
 	fprintf(stderr, "dcrun: gfx: %s\n", message);
 }
 #endif
+
+// --shots: the framebuffer as it is in video RAM, every n frames, to <shot>-<frame>.ppm
+static void saveShot(struct DC* dc, const char* shot, long frame) {
+	static uint32_t pixels[DC_SHOT_MAX];
+	unsigned w, h;
+	char path[1024];
+	snprintf(path, sizeof(path), "%s-%05ld.ppm", shot, frame);
+	FILE* f = dcFramebuffer(dc, pixels, &w, &h) ? fopen(path, "wb") : NULL;
+	if (!f) {
+		return;
+	}
+	fprintf(f, "P6\n%u %u\n255\n", w, h);
+	for (unsigned i = 0; i < w * h; ++i) {
+		uint8_t rgb[3] = { (uint8_t) (pixels[i] >> 16), (uint8_t) (pixels[i] >> 8), (uint8_t) pixels[i] };
+		fwrite(rgb, 1, 3, f);
+	}
+	fclose(f);
+}
 
 // FNV-1a, for --hashes
 // The monotonic clock in seconds
@@ -333,6 +352,7 @@ static void saveState(const struct DC* dc, const char* path, long frame) {
 int main(int argc, char** argv) {
 	const char* bios = NULL;
 	const char* shot = NULL;
+	long shots = 0;
 	const char* discPath = NULL;
 	bool packets = false;
 	const char* clock = NULL;
@@ -424,6 +444,8 @@ int main(int argc, char** argv) {
 			stateSave = strchr(argv[i], ':') + 1;
 		} else if (!strcmp(argv[i], "--shot") && i + 1 < argc) {
 			shot = argv[++i];
+		} else if (!strcmp(argv[i], "--shots") && i + 1 < argc) {
+			shots = strtol(argv[++i], NULL, 0);
 		} else if ((!strcmp(argv[i], "--trace") || !strcmp(argv[i], "--trace-regs")) && i + 1 < argc) {
 			traceRegs = !strcmp(argv[i], "--trace-regs");
 			trace = strtol(argv[++i], NULL, 0);
@@ -722,6 +744,9 @@ int main(int argc, char** argv) {
 			printf("frame %ld: %llu clocks, PC %08X, RAM %016llX, video RAM %016llX\n", f + 1, (unsigned long long) dc->cpu.cycles,
 				(unsigned) dc->cpu.regs.pc, (unsigned long long) hash(dc->ram, (size_t) dc->ramMask + 1),
 				(unsigned long long) hash(dc->holly.vram, (size_t) dc->holly.vramMask + 1));
+		}
+		if (shot && shots > 0 && (f + 1) % shots == 0) {
+			saveShot(dc, shot, f + 1);
 		}
 		if (stateSave && f + 1 == stateSaveAt) {
 			saveState(dc, stateSave, f + 1);
