@@ -34,9 +34,11 @@ uint channel(uint c, uint s) {
 	return (c >> s) & 255u;
 }
 
-// a times b over 255, rounded
+// a times b over 255, rounded: (x + (x >> 8) + 1) >> 8 is x / 255 for every x below 65536, without the
+// divide a GPU spends a long run of instructions on
 uint mul(uint a, uint b) {
-	return (a * b + 127u) / 255u;
+	uint x = a * b + 127u;
+	return (x + (x >> 8) + 1u) >> 8;
 }
 
 uint argb(uint a, uint red, uint green, uint blue) {
