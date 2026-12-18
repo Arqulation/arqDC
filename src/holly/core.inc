@@ -1710,11 +1710,91 @@ static void hollyTextureSpan(const struct Holly* H, uint32_t tcw, uint32_t tsp, 
 
 // A texture's level (0 the largest) as it is stored (coreTexelStored()), for a renderer on the GPU:
 // (w >> level) by (h >> level) texels, a row after another, pitch texels apart
+// coreTwiddle() a column and a row at a time: its address is the two's bits put together, so each
+// across the level is worked out once, into cu[] and cv[] (w and h up to 1024).
+static void coreTwiddleAxes(unsigned w, unsigned h, uint32_t* cu, uint32_t* cv) {
+	unsigned small = w < h ? w : h, bits = 0;
+	while ((1u << bits) < small) {
+		++bits;
+	}
+	for (unsigned u = 0; u < w; ++u) {
+		uint32_t at = 0;
+		for (unsigned b = 0; b < bits; ++b) {
+			at |= ((u >> b) & 1) << (2 * b + 1);
+		}
+		cu[u] = at | (w > h ? (u >> bits) << (2 * bits) : 0);
+	}
+	for (unsigned v = 0; v < h; ++v) {
+		uint32_t at = 0;
+		for (unsigned b = 0; b < bits; ++b) {
+			at |= ((v >> b) & 1) << (2 * b);
+		}
+		cv[v] = at | (w > h ? 0 : (v >> bits) << (2 * bits));
+	}
+}
+
 static void hollyTextureLevel(const struct Holly* H, uint32_t tcw, uint32_t tsp, unsigned level, uint32_t* out, unsigned pitch) {
 	struct CoreTexture T = { tcw, tsp, 8u << ((tsp >> 3) & 7), 8u << (tsp & 7), level, 0 };
 	unsigned w = T.w >> level, h = T.h >> level;
+	// (coreTexelStored()'s size: the power of two of the level's width, 0 for none)
+	unsigned size = 0;
+	while ((1u << size) < w) {
+		++size;
+	}
 	w = w ? w : 1;
 	h = h ? h : 1;
+	// The twiddled textures but YUV's, and the scanned ones but YUV's and the strided, worked as
+	// coreTexelStored() works them, without its sums for each texel; the rest by it.
+	unsigned format = (tcw >> 27) & 7;
+	bool mip = (tcw & 0x80000000) && (format >= 5 || !(tcw & 0x04000000));
+	bool vq = tcw & 0x40000000, twiddled = !(tcw & 0x04000000) || vq;
+	uint32_t base = (tcw & 0x1FFFFF) << 3, mask = H->vramMask;
+	uint32_t cu[1024], cv[1024];
+	if ((format == 5 || format == 6) && !vq) {
+		coreTwiddleAxes(w, h, cu, cv);
+		uint32_t at0 = mip ? coreMipPalette[size] : 0;
+		for (unsigned v = 0; v < h; ++v) {
+			for (unsigned u = 0; u < w; ++u) {
+				uint32_t at = at0 + (cu[u] | cv[v]);
+				if (format == 5) {
+					uint8_t pair = H->vram[(base + at / 2) & mask];
+					out[v * pitch + u] = (at & 1 ? pair >> 4 : pair & 15) | ((tcw >> 21) & 63) << 4;
+				} else {
+					out[v * pitch + u] = H->vram[(base + at) & mask] | ((tcw >> 25) & 3) << 8;
+				}
+			}
+		}
+		return;
+	}
+	if (format != 3 && format != 5 && format != 6 && vq && w > 1) {
+		coreTwiddleAxes(w / 2, h / 2, cu, cv);
+		uint32_t at0 = base + 0x800 + (mip ? coreMipVq[size] : 0);
+		for (unsigned v = 0; v < h; ++v) {
+			for (unsigned u = 0; u < w; ++u) {
+				uint32_t index = H->vram[(at0 + (cu[u / 2] | cv[v / 2])) & mask], sub = (v & 1) | (u & 1) << 1;
+				out[v * pitch + u] = coreColour16(coreVram16(H, base + index * 8 + sub * 2), format, true);
+			}
+		}
+		return;
+	}
+	if (format != 3 && format != 5 && format != 6 && !vq && twiddled) {
+		coreTwiddleAxes(w, h, cu, cv);
+		uint32_t at0 = base + (mip ? coreMip16[size] : 0);
+		for (unsigned v = 0; v < h; ++v) {
+			for (unsigned u = 0; u < w; ++u) {
+				out[v * pitch + u] = coreColour16(coreVram16(H, at0 + (cu[u] | cv[v]) * 2), format, true);
+			}
+		}
+		return;
+	}
+	if (format != 3 && format != 5 && format != 6 && !twiddled && !(tcw & 0x02000000)) {
+		for (unsigned v = 0; v < h; ++v) {
+			for (unsigned u = 0; u < w; ++u) {
+				out[v * pitch + u] = coreColour16(coreVram16(H, base + (v * w + u) * 2), format, false);
+			}
+		}
+		return;
+	}
 	for (unsigned v = 0; v < h; ++v) {
 		for (unsigned u = 0; u < w; ++u) {
 			out[v * pitch + u] = coreTexelStored(H, &T, u, v);
