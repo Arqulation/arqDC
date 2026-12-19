@@ -372,6 +372,10 @@ struct Jit {
 	// through without reading the entries themselves
 	uint32_t idleLoopPc[IDLE_LOOPS];
 	uint32_t idleCountPc[IDLE_COUNTS];
+	// Each loop's idleHash() of its start, to pass over those whose start can't be the state now, and
+	// the loop idleCheck() last skipped, tried first
+	uint32_t idleLoopHash[IDLE_LOOPS];
+	int idleLoopLast;
 	// Arrivals at a head whose registers differ each time: a probe for a count, put off after each
 	// failure.
 	struct {

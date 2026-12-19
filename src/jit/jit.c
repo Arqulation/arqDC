@@ -1894,6 +1894,7 @@ static void idleProbe(struct DC* dc, const struct IdleState* start) {
 	loop->valid = true;
 	loop->start = *start;
 	jit->idleLoopPc[loop - jit->idleLoops] = start->regs.pc;
+	jit->idleLoopHash[loop - jit->idleLoops] = hash;
 	loop->period = period;
 	// A loop found where compiled code doesn't stop (one that waits in the functions it calls, out of
 	// its span, where the events land) becomes a head: compiled code then stops at its start for the
@@ -2439,16 +2440,21 @@ static bool idleCheck(struct DC* dc) {
 	}
 	struct IdleState now;
 	bool captured = false;
-	for (int i = 0; i < IDLE_LOOPS; ++i) {
-		if (jit->idleLoopPc[i] != S->regs.pc) {
+	uint32_t hash = 0;
+	// (any loop whose start is the state now and whose reads read the same goes round as any other
+	// such would: the one that matched last is tried first, then the others whose start hashes alike)
+	for (int n = -1; n < IDLE_LOOPS; ++n) {
+		int i = n < 0 ? jit->idleLoopLast : n;
+		if (jit->idleLoopPc[i] != S->regs.pc || (n >= 0 && i == jit->idleLoopLast)) {
 			continue;
 		}
 		const struct IdleLoop* loop = &jit->idleLoops[i];
 		if (!captured) {
 			idleCapture(dc, &now);
+			hash = idleHash(&now);
 			captured = true;
 		}
-		if (memcmp(&now, &loop->start, sizeof(now))) {
+		if (jit->idleLoopHash[i] != hash || memcmp(&now, &loop->start, sizeof(now))) {
 			continue;
 		}
 		bool same = true;
@@ -2456,6 +2462,7 @@ static bool idleCheck(struct DC* dc) {
 			same = idlePeek(dc, loop->read[r].address, loop->read[r].size) == loop->read[r].value;
 		}
 		if (same) {
+			jit->idleLoopLast = i;
 			idleSkip(dc, loop);
 			idleHeadCount(jit, S->regs.pc, false);
 			return false;
@@ -2463,11 +2470,11 @@ static bool idleCheck(struct DC* dc) {
 	}
 	if (!captured) {
 		idleCapture(dc, &now);
+		hash = idleHash(&now);
 	}
 	if (idleCountSkip(dc, &now)) {
 		return false;
 	}
-	uint32_t hash = idleHash(&now);
 	unsigned slot = hash & 255;
 	if (jit->idleSeen[slot].hash != hash) {
 		jit->idleSeen[slot].hash = hash;
