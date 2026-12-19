@@ -373,6 +373,160 @@ static inline uint32_t sh4FiprDot(const uint32_t* a, int as, const uint32_t* b, 
 	return sh4FiprRound(sum, emax, towardZero, dn, cause);
 }
 
+// sh4FiprDotQuick()'s exact sum alone, for a row of FTRV whose bounds could round apart: every operand
+// normal or zero (with dn, a denormalized one is a zero) and the sum not known to be zero.
+static inline uint32_t sh4FiprDotExact(const uint32_t* a, const uint32_t* b, int bs, bool towardZero, bool dn,
+		unsigned* cause) {
+	int exps[4], emax = 0;
+	for (int i = 0; i < 4; ++i) {
+		uint32_t ex = (a[i] >> 23) & 0xFF, ey = (b[i * bs] >> 23) & 0xFF;
+		exps[i] = ex != 0 && ey != 0 && ex + ey > 75 ? (int) (ex + ey) : 0;
+		emax = exps[i] > emax ? exps[i] : emax;
+	}
+	int64_t sum = 0;
+	for (int i = 0; i < 4; ++i) {
+		if (exps[i]) {
+			uint32_t x = a[i], y = b[i * bs];
+			int64_t p = (sh4FiprMul((y & 0x7FFFFF) | 0x800000, (x & 0x7FFFFF) | 0x800000) + (1 << 19)) >> 20;
+			int d = emax - exps[i];
+			p >>= d > 40 ? 40 : d;
+			sum += (x ^ y) >> 31 ? -p : p;
+		}
+	}
+	return sh4FiprRound(sum, emax, towardZero, dn, cause);
+}
+
+// FTRV's four inner products: r[i] = sh4FiprDot(v, 1, &xf[i], 4, ...), the causes together in the result.
+// On AArch64 the common case is worked out for the four rows at once, a row in each 32-bit lane: with
+// every operand normal or zero, a product's register less its low 20 bits is under 2^29, so the bounds
+// of sh4FiprDotQuick() add up in 32 bits, and the rounding of both ends goes in the lanes too. A row
+// whose ends could round apart, whose sum could be zero, or whose result leaves the normal range goes
+// to sh4FiprDot() alone; so does every row when an operand is an infinity, a NaN or (without dn) a
+// denormalized number.
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+
+static inline unsigned sh4FiprFtrv(const uint32_t* v, const uint32_t* xf, bool towardZero, bool dn, uint32_t* r) {
+	uint32x4_t emax = vdupq_n_u32(0), bad = vdupq_n_u32(0), sticky = vdupq_n_u32(0);
+	uint32x4_t exps[4], qs[4], lows[4], highs[4], negatives[4];
+	const uint32x4_t expMask = vdupq_n_u32(0xFF), fracMask = vdupq_n_u32(0x7FFFFF);
+	for (int j = 0; j < 4; ++j) {
+		uint32_t x = v[j], ex = (x >> 23) & 0xFF;
+		uint32x4_t y = vld1q_u32(&xf[4 * j]);
+		uint32x4_t ey = vandq_u32(vshrq_n_u32(y, 23), expMask), fy = vandq_u32(y, fracMask);
+		bad = vorrq_u32(bad, vceqq_u32(ey, expMask));
+		if (!dn) {
+			// a denormalized operand: exponent 0 and a fraction
+			bad = vorrq_u32(bad, vandq_u32(vceqzq_u32(ey), vtstq_u32(fy, fy)));
+		}
+		sticky = vorrq_u32(sticky, vdupq_n_u32(ex == 255 || (!dn && ex == 0 && (x & 0x7FFFFF)) ? ~0u : 0));
+		uint32x4_t e = vaddq_u32(ey, vdupq_n_u32(ex));
+		uint32x4_t valid = vandq_u32(vtstq_u32(ey, ey), vcgtq_u32(e, vdupq_n_u32(75)));
+		if (ex == 0) {
+			valid = vdupq_n_u32(0);
+		}
+		uint32x4_t rec = vorrq_u32(fy, vdupq_n_u32(0x800000));
+		uint32_t mul = (x & 0x7FFFFF) | 0x800000;
+		uint64x2_t p0 = vmlal_n_u32(vdupq_n_u64(1 << 19), vget_low_u32(rec), mul);
+		uint64x2_t p1 = vmlal_high_n_u32(vdupq_n_u64(1 << 19), rec, mul);
+		uint32x4_t q = vcombine_u32(vshrn_n_u64(p0, 20), vshrn_n_u64(p1, 20));
+		uint32x4_t rest = vandq_u32(vcombine_u32(vmovn_u64(p0), vmovn_u64(p1)), vdupq_n_u32(0xFFFFF));
+		qs[j] = vandq_u32(q, valid);
+		lows[j] = vandq_u32(vcltq_u32(rest, vdupq_n_u32(655360)), valid);    // all ones: one less
+		highs[j] = vandq_u32(vcgeq_u32(rest, vdupq_n_u32(983040)), valid);   // all ones: one more
+		exps[j] = vandq_u32(e, valid);
+		negatives[j] = vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_u32(veorq_u32(y, vdupq_n_u32(x))), 31));
+		emax = vmaxq_u32(emax, exps[j]);
+	}
+	unsigned all = 0, done = 0;
+	bool checked = vmaxvq_u32(vorrq_u32(bad, sticky)) == 0;  // no operand special: rows left are exact sums
+	if (checked) {
+		int32x4_t lo = vdupq_n_s32(0), hi = vdupq_n_s32(0);
+		for (int j = 0; j < 4; ++j) {
+			uint32x4_t d = vminq_u32(vsubq_u32(emax, exps[j]), vdupq_n_u32(40));
+			int32x4_t shift = vnegq_s32(vreinterpretq_s32_u32(d));
+			// q - low and q + high, lows and highs being 0 or all ones
+			int32x4_t l = vreinterpretq_s32_u32(vshlq_u32(vaddq_u32(qs[j], lows[j]), shift));
+			int32x4_t h = vreinterpretq_s32_u32(vshlq_u32(vsubq_u32(qs[j], highs[j]), shift));
+			lo = vaddq_s32(lo, vbslq_s32(negatives[j], vnegq_s32(h), l));
+			hi = vaddq_s32(hi, vbslq_s32(negatives[j], vnegq_s32(l), h));
+		}
+		// a row whose bounds take in zero goes alone; otherwise both ends have the sum's sign
+		uint32x4_t straddle = vandq_u32(vcleq_s32(lo, vdupq_n_s32(0)), vcgeq_s32(hi, vdupq_n_s32(0)));
+		uint32x4_t negativeSum = vcltq_s32(hi, vdupq_n_s32(0));
+		uint32x4_t ma = vreinterpretq_u32_s32(vabsq_s32(lo)), mb = vreinterpretq_u32_s32(vabsq_s32(hi));
+		uint32x4_t topA = vsubq_u32(vdupq_n_u32(31), vclzq_u32(ma)), topB = vsubq_u32(vdupq_n_u32(31), vclzq_u32(mb));
+		int32x4_t shiftA = vreinterpretq_s32_u32(vsubq_u32(topA, vdupq_n_u32(23)));
+		int32x4_t shiftB = vreinterpretq_s32_u32(vsubq_u32(topB, vdupq_n_u32(23)));
+		uint32x4_t ra, rb;
+		{
+			// rounded at bit shift (shift > 0) or moved up (shift <= 0); to nearest, ties to even
+			int32x4_t s = shiftA;
+			uint32x4_t up = vcgtq_s32(s, vdupq_n_s32(0));
+			uint32x4_t bias = vdupq_n_u32(0);
+			if (!towardZero) {
+				uint32x4_t half1 = vsubq_u32(vshlq_u32(vdupq_n_u32(1), vsubq_s32(s, vdupq_n_s32(1))), vdupq_n_u32(1));
+				uint32x4_t odd = vandq_u32(vshlq_u32(ma, vnegq_s32(s)), vdupq_n_u32(1));
+				bias = vandq_u32(vaddq_u32(half1, odd), up);
+			}
+			ra = vshlq_u32(vaddq_u32(ma, bias), vnegq_s32(s));
+			s = shiftB;
+			up = vcgtq_s32(s, vdupq_n_s32(0));
+			bias = vdupq_n_u32(0);
+			if (!towardZero) {
+				uint32x4_t half1 = vsubq_u32(vshlq_u32(vdupq_n_u32(1), vsubq_s32(s, vdupq_n_s32(1))), vdupq_n_u32(1));
+				uint32x4_t odd = vandq_u32(vshlq_u32(mb, vnegq_s32(s)), vdupq_n_u32(1));
+				bias = vandq_u32(vaddq_u32(half1, odd), up);
+			}
+			rb = vshlq_u32(vaddq_u32(mb, bias), vnegq_s32(s));
+		}
+		// a carry out of the rounding: one place up
+		uint32x4_t carry = vshrq_n_u32(ra, 24);
+		ra = vshlq_u32(ra, vnegq_s32(vreinterpretq_s32_u32(carry)));
+		// the biased exponent + 153: at least 1 before the carry (below, sh4FiprRound() rounds a
+		// denormalized number at its own place) and at most 254 after it
+		uint32x4_t before = vaddq_u32(topA, emax), ebias = vaddq_u32(before, carry);
+		uint32x4_t okE = vandq_u32(vcgeq_u32(before, vdupq_n_u32(154)), vcleq_u32(ebias, vdupq_n_u32(153 + 254)));
+		uint32x4_t carryB = vshrq_n_u32(rb, 24);
+		rb = vshlq_u32(rb, vnegq_s32(vreinterpretq_s32_u32(carryB)));
+		uint32x4_t same = vandq_u32(vandq_u32(vceqq_u32(ra, rb), vceqq_u32(topA, topB)), vceqq_u32(carry, carryB));
+		// a sum known to be zero (every product left out, or bounds meeting at zero) is +0, inexact and
+		// underflowing
+		uint32x4_t zero = vandq_u32(vceqzq_s32(lo), vceqzq_s32(hi));
+		uint32x4_t ok = vandq_u32(vandq_u32(same, okE), vmvnq_u32(straddle));
+		uint32x4_t bits = vorrq_u32(vorrq_u32(vandq_u32(negativeSum, vdupq_n_u32(0x80000000u)),
+				vshlq_n_u32(vsubq_u32(ebias, vdupq_n_u32(153)), 23)), vandq_u32(ra, fracMask));
+		vst1q_u32(r, vbicq_u32(bits, zero));
+		// the rows done as a bit each, and whether any is zero
+		static const uint32_t laneBits[4] = { 1, 2, 4, 8 };
+		uint32x4_t lanes = vld1q_u32(laneBits);
+		done = vaddvq_u32(vandq_u32(vorrq_u32(ok, zero), lanes));
+		unsigned zeros = vaddvq_u32(vandq_u32(zero, lanes));
+		// a rounded sum in the normal range is inexact, as sh4FiprRound() has it
+		all = (done & ~zeros ? 1 : 0) | (zeros ? 1 | 2 : 0);
+	}
+	for (int i = 0; i < 4; ++i) {
+		if (!(done >> i & 1)) {
+			unsigned cause;
+			r[i] = checked ? sh4FiprDotExact(v, &xf[i], 4, towardZero, dn, &cause)
+				: sh4FiprDot(v, 1, &xf[i], 4, towardZero, dn, &cause);
+			all |= cause;
+		}
+	}
+	return all;
+}
+#else
+static inline unsigned sh4FiprFtrv(const uint32_t* v, const uint32_t* xf, bool towardZero, bool dn, uint32_t* r) {
+	unsigned all = 0;
+	for (int i = 0; i < 4; ++i) {
+		unsigned cause;
+		r[i] = sh4FiprDot(v, 1, &xf[i], 4, towardZero, dn, &cause);
+		all |= cause;
+	}
+	return all;
+}
+#endif
+
 // ---- FSCA
 //
 // The angle is FPUL's low 16 bits, a turn being 65536. The turn is cut into 64 nodes 1024 apart, and t,

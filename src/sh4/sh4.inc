@@ -1412,11 +1412,7 @@ static inline __attribute__((always_inline)) bool sh4FpuOp(struct SH4* S, uint32
 			sh4LeanFtrv(&S->regs.fr[n], S->regs.xf);
 			break;
 		}
-		for (int i = 0; i < 4; ++i) {
-			unsigned cause;
-			r[i] = sh4FiprDot(&S->regs.fr[n], 1, &S->regs.xf[i], 4, FPU_RZ, FPU_DN, &cause);
-			all |= cause;
-		}
+		all = sh4FiprFtrv(&S->regs.fr[n], S->regs.xf, FPU_RZ, FPU_DN, r);
 		sh4FpuBegin(S);
 		sh4FpuSet(S, all);
 		if (FPU_ENABLED(SH4_FPE_V | SH4_FPE_O | SH4_FPE_U | SH4_FPE_I)) {
