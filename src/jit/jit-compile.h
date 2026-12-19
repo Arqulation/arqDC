@@ -31,16 +31,25 @@ static bool isTerminator(const struct Inst* in) {
 	return in->kind == I_BRANCH || in->kind == I_STEP || in->kind == I_SYSTEM;
 }
 
+#ifndef JIT_MEM_STATIC
+#define JIT_MEM_STATIC(c, in) false
+#endif
+
 // Instructions whose effects the compiler can't see: compiled code checks for events after them.
 static bool isDynamic(struct Compiler* c, const struct Inst* in) {
 	switch (in->kind) {
 	case I_ALU:
 		return false;
 	case I_MEM:
-		return !(in->id == SH4_OP_MOVWPC || in->id == SH4_OP_MOVLPC) || !jitPlainRead(c->dc, in->target, in->size, NULL);
+		// (unless the backend's access checks for events itself when it goes out of line, as only an
+		// access that isn't to RAM can change them)
+		if (in->id == SH4_OP_MOVWPC || in->id == SH4_OP_MOVLPC) {
+			return !jitPlainRead(c->dc, in->target, in->size, NULL);
+		}
+		return !JIT_MEM_STATIC(c, in);
 	case I_FPU:
 		// an access, a store queue sent, or the arithmetic (which can take extra clocks or trap)
-		return in->size || in->id == SH4_OP_PREF || dcJitFpuHelper(in->id);
+		return (in->size && !JIT_MEM_STATIC(c, in)) || in->id == SH4_OP_PREF || dcJitFpuHelper(in->id);
 	default:
 		return true;
 	}

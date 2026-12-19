@@ -585,6 +585,10 @@ struct Compiler {
 	// entered: its check is left out. A check that finds it set always leaves (the exact CPU takes the
 	// FPU's exception), and only the exact CPU's instructions that write SR (I_SYSTEM) change it.
 	bool fdClear;
+	// FPSCR.SZ before each instruction as compiled code expects it: known (from the value at compile
+	// time, flipped by each FSCHG; not after an FPSCR load) and set; and whether the code since the last
+	// way it could change has checked it
+	bool szKnown[MAX_BLOCK_INSTS + 1], szSet[MAX_BLOCK_INSTS + 1], szChecked;
 	// Cycles counted but not yet added to w20.
 	int pending;
 	// Instructions before this one were compiled with an earlier one (a division's steps, divRun()).
@@ -607,7 +611,12 @@ struct Compiler {
 		uint8_t* resume;
 		uint8_t* access;
 		int pending;
+		int dest;  // the host register a load's result goes to (w0 or a guest register's)
+		bool check;  // checks for events after the instruction (memStatic())
+		uint8_t* after;  // with check: compiled code after the instruction's writing back
+		uint32_t field;  // an FPU load or store's register field
 	} slow[6 * MAX_BLOCK_INSTS];
+	struct SlowAccess* lastSlow;  // the last fast access's way out of line, NULL without room for one
 	int slowCount;
 	// An FPU instruction's other ways, in the cold code: the exact CPU's (sh4Execute(), which counts
 	// the instruction's clocks) when helper is NULL, else the helper's. add: the cycles added first;
@@ -620,9 +629,44 @@ struct Compiler {
 		int siteCount;
 		int add, take;
 		uint8_t* resume;
+		bool leave;  // the instruction done, leaves the block for the next one rather than resume
 	} fpuSlow[4 * MAX_BLOCK_INSTS];
 	int fpuSlowCount;
 };
+
+// A load or store through the fast map: RAM's accesses can't change when events are due, so its way
+// out of line checks for them after the access, and no check follows it inline. (Not in a careful
+// copy, which checks before every instruction, nor in a delay slot or before one, whose branch and it
+// are one step; not with MMUCR.AT set or in user mode, which take the memory routine every time.)
+// An FPU load or store counts when FPSCR.SZ is known to be clear there, so it is one access.
+static bool memStatic(const struct Compiler* c, const struct Inst* in) {
+	if (!c->jit->fast || c->block->user || c->mmu || c->careful || in->slot) {
+		return false;
+	}
+	int index = (int) (in - c->insts);
+	switch (in->id) {
+	case SH4_OP_MOVWPC:
+	case SH4_OP_MOVLPC:
+		return false;
+	case SH4_OP_FMOVLD:
+	case SH4_OP_FMOVLD0:
+	case SH4_OP_FMOVLDP:
+	case SH4_OP_FMOVST:
+	case SH4_OP_FMOVSTM:
+	case SH4_OP_FMOVST0:
+		if (!c->szKnown[index] || c->szSet[index]) {
+			return false;
+		}
+		break;
+	default:
+		if (in->kind != I_MEM) {
+			return false;
+		}
+		break;
+	}
+	return index + 1 < c->count && !c->insts[index + 1].slot;
+}
+#define JIT_MEM_STATIC(c, in) memStatic(c, in)
 
 #include "../jit-compile.h"
 #include "../jit-layout.h"
@@ -692,6 +736,26 @@ static void emitCheck(struct Compiler* c, int index, int ahead) {
 	stub->site = aBcond(e, C_GE, NULL);
 	stub->pc = c->insts[index].address;
 	stub->pending = c->pending;
+	stub->index = index;
+	stub->resume = e->p;
+}
+
+// After an access memStatic() lets go unchecked inline, on its way out of line (or inline when there
+// is no room for one): the check before the next instruction, with pending clocks to add.
+static void emitCheckAfter(struct Compiler* c, const struct Inst* in, int pending) {
+	struct Emitter* e = &c->e;
+	int index = (int) (in - c->insts) + 1;
+	int total = pending + ahead(c, index);
+	if (total < 0x1000) {
+		aDpImm(e, A_ADDS_IMM, ZR, R_CYC, (unsigned) total);
+	} else {
+		aAddImm(e, 16, R_CYC, total, 17);
+		aDpImm(e, A_SUBS_IMM, ZR, 16, 0);
+	}
+	struct Stub* stub = &c->stubs[c->stubCount++];
+	stub->site = aBcond(e, C_GE, NULL);
+	stub->pc = c->insts[index].address;
+	stub->pending = pending;
 	stub->index = index;
 	stub->resume = e->p;
 }
@@ -1173,10 +1237,11 @@ static uint32_t systemField(unsigned id) {
 }
 
 // An access through the fast map (dc->jitFast) in privileged code: w0 = the address, w1 = a store's
-// value; a load's result in w0. A misaligned address, or a store to a word compiled code came from,
-// goes through the memory routine in the cold code; so does an address the map doesn't hold, whose
-// access faults and is made a branch there (backendFastPatch()). Uses w2 and x3.
-static void emitFastAccess(struct Compiler* c, const struct Inst* in, int kind) {
+// value; a load's result in dest (w0 when there is no room for a way out of line), which is returned.
+// A misaligned address, or a store to a word compiled code came from, goes through the memory routine
+// in the cold code; so does an address the map doesn't hold, whose access faults and is made a branch
+// there (backendFastPatch()). Uses w2 and x3.
+static int emitFastAccess(struct Compiler* c, const struct Inst* in, int kind, int dest) {
 	struct Emitter* e = &c->e;
 	int const size = accessSize(kind);
 	bool const store = kind >= MEM_STORE32;
@@ -1190,13 +1255,18 @@ static void emitFastAccess(struct Compiler* c, const struct Inst* in, int kind) 
 		if (c->pending) {
 			aAddImm(e, R_CYC, R_CYC, -c->pending, 17);
 		}
-		return;
+		c->lastSlow = NULL;
+		return 0;
 	}
 	struct SlowAccess* slow = &c->slow[c->slowCount++];
 	slow->in = in;
 	slow->kind = kind;
 	slow->siteCount = 0;
 	slow->pending = c->pending;
+	slow->dest = store ? 0 : dest;
+	slow->check = memStatic(c, in);
+	slow->after = NULL;
+	c->lastSlow = slow;
 	if (size > 1) {
 		aLogicImm(e, A_ANDS_IMM, ZR, 0, (uint32_t) (size - 1));
 		slow->sites[slow->siteCount++] = aBcond(e, C_NE, NULL);
@@ -1210,9 +1280,12 @@ static void emitFastAccess(struct Compiler* c, const struct Inst* in, int kind) 
 	loadField(e, 3, OFF(jitFast), 8);
 	slow->access = e->p;
 	static const uint32_t ops[] = { [MEM_LOAD32] = L_LDR, [MEM_LOADS16] = L_LDRSH, [MEM_LOADS8] = L_LDRSB, [MEM_STORE32] = L_STR, [MEM_STORE16] = L_STRH, [MEM_STORE8] = L_STRB };
-	aLdst(e, ops[kind], store ? 1 : 0, 3, 0, L_UXTW);
+	aLdst(e, ops[kind], store ? 1 : slow->dest, 3, 0, L_UXTW);
 	slow->resume = e->p;
+	return slow->dest;
 }
+
+static void emitMemTail(struct Compiler* c, const struct Inst* in, int into);
 
 // Compiles a load or store: works out the address, calls the shared routine (or takes the inline
 // path for the stack), and then writes the result and the base back, so an access that faults
@@ -1339,8 +1412,32 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 		aAddImm(e, 0, 0, in->imm, 16);
 		break;
 	}
+	// A load's result straight into its register where the fast map's access can put it there
+	int into = 0;
 	if (fast) {
-		emitFastAccess(c, in, kind);
+		int dest = 0;
+		switch (in->id) {
+		case SH4_OP_MOVBL:
+		case SH4_OP_MOVWL:
+		case SH4_OP_MOVLL:
+		case SH4_OP_MOVLL4:
+		case SH4_OP_MOVBL0:
+		case SH4_OP_MOVWL0:
+		case SH4_OP_MOVLL0:
+		case SH4_OP_MOVBP:
+		case SH4_OP_MOVWP:
+		case SH4_OP_MOVLP:
+			dest = rn;
+			break;
+		case SH4_OP_MOVBL4:
+		case SH4_OP_MOVWL4:
+		case SH4_OP_MOVBLG:
+		case SH4_OP_MOVWLG:
+		case SH4_OP_MOVLLG:
+			dest = r0;
+			break;
+		}
+		into = emitFastAccess(c, in, kind, dest);
 	} else if (base == 15 && in->size == 4 && !c->block->user && !c->mmu) {
 		// Through the stack pointer, which points into RAM: inline when it lands there aligned and,
 		// for a store, misses compiled code; otherwise through the memory routine out of line.
@@ -1350,6 +1447,8 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 		slow->siteCount = 0;
 		slow->access = NULL;
 		slow->pending = c->pending;
+		slow->dest = 0;
+		slow->check = false;
 		emitRamGuard(e, 4, slow->sites, &slow->siteCount);
 		aLogicImm(e, A_AND_IMM, 2, 0, c->dc->ramMask & ~3u);
 		if (!in->load) {
@@ -1368,7 +1467,23 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 		aBl(e, memRoutine(c, kind));
 		jitRecordSite(c->block, (uint32_t) (e->p - c->block->entry), in->address, at);
 	}
-	// What the instruction writes back, after the access.
+	emitMemTail(c, in, into);
+	if (fast && memStatic(c, in)) {
+		if (c->lastSlow) {
+			c->lastSlow->after = e->p;
+		} else {
+			// (no room for a way out of line: the check inline)
+			clobberFlags(c);
+			emitCheckAfter(c, in, c->pending);
+		}
+	}
+}
+
+// What a load or store writes back after its access (a load's result in w0 unless into, put in its
+// register by the access).
+static void emitMemTail(struct Compiler* c, const struct Inst* in, int into) {
+	struct Emitter* e = &c->e;
+	int n = in->n, m = in->m, rn = hostReg[n], rm = hostReg[m], r0 = hostReg[0];
 	switch (in->id) {
 	case SH4_OP_MOVBL:
 	case SH4_OP_MOVWL:
@@ -1377,14 +1492,18 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 	case SH4_OP_MOVBL0:
 	case SH4_OP_MOVWL0:
 	case SH4_OP_MOVLL0:
-		aMov(e, rn, 0);
+		if (!into) {
+			aMov(e, rn, 0);
+		}
 		break;
 	case SH4_OP_MOVBL4:
 	case SH4_OP_MOVWL4:
 	case SH4_OP_MOVBLG:
 	case SH4_OP_MOVWLG:
 	case SH4_OP_MOVLLG:
-		aMov(e, r0, 0);
+		if (!into) {
+			aMov(e, r0, 0);
+		}
 		break;
 	case SH4_OP_MOVBP:
 	case SH4_OP_MOVWP:
@@ -1392,7 +1511,9 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 		if (n != m) {
 			aDpImm(e, A_ADD_IMM, rm, rm, (unsigned) in->size);
 		}
-		aMov(e, rn, 0);
+		if (!into) {
+			aMov(e, rn, 0);
+		}
 		break;
 	case SH4_OP_MOVBM:
 	case SH4_OP_MOVWM:
@@ -1473,7 +1594,10 @@ static void fpuAccess(struct Compiler* c, const struct Inst* in, uint32_t field,
 		loadField(e, 1, field, 4);
 	}
 	if (c->jit->fast && !c->block->user && !c->mmu) {
-		emitFastAccess(c, in, in->load ? MEM_LOAD32 : MEM_STORE32);
+		emitFastAccess(c, in, in->load ? MEM_LOAD32 : MEM_STORE32, 0);
+		if (c->lastSlow) {
+			c->lastSlow->field = field;
+		}
 	} else {
 		aBl(e, memRoutine(c, in->load ? MEM_LOAD32 : MEM_STORE32));
 		jitRecordSite(c->block, (uint32_t) (e->p - c->block->entry), in->address, in->slot ? in->address - 2 : in->address);
@@ -1830,6 +1954,7 @@ static void fpuSlowWay(struct Compiler* c, const struct Inst* in, const void* he
 	s->add = add;
 	s->take = 0;
 	s->resume = NULL;
+	s->leave = false;
 }
 
 // The FPU instructions compiled (I_FPU). Their clocks are pending like any instruction's; the other
@@ -1906,6 +2031,7 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 		storeField(e, 16, OFF(cpu.regs.fpscr), 4);
 		break;
 	case SH4_OP_FSCHG:
+		c->szChecked = false;
 		loadField(e, 16, OFF(cpu.regs.fpscr), 4);
 		aLogicImm(e, A_EOR_IMM, 16, 16, SH4_FPSCR_SZ);
 		storeField(e, 16, OFF(cpu.regs.fpscr), 4);
@@ -1917,9 +2043,30 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 	case SH4_OP_FMOVST:
 	case SH4_OP_FMOVSTM:
 	case SH4_OP_FMOVST0: {
-		// FMOV, by FPSCR.SZ: one register or a pair
-		loadField(e, 16, OFF(cpu.regs.fpscr), 4);
-		uint8_t* pair = aTbnz(e, 16, 20, NULL);
+		// FMOV, by FPSCR.SZ: one register or a pair. Where SZ is known, only that way is compiled,
+		// SZ checked once from the last way it could change on: when it differs, the exact CPU runs
+		// the instruction and the block is left after it. (Not in a delay slot, which goes on at the
+		// branch's target, nor in a careful copy, entered at any instruction.)
+		uint8_t* pair = NULL;
+		int const at = (int) (in - c->insts);
+		bool const set = c->szSet[at];
+		bool known = c->szKnown[at] && !in->slot && !c->careful;
+		if (known) {
+			if (!c->szChecked) {
+				loadField(e, 16, OFF(cpu.regs.fpscr), 4);
+				aLogicImm(e, A_ANDS_IMM, ZR, 16, SH4_FPSCR_SZ);
+				uint8_t* other = aBcond(e, set ? C_EQ : C_NE, NULL);
+				fpuSlowWay(c, in, NULL, &other, 1, post - (int) in->clocks);
+				c->fpuSlow[c->fpuSlowCount - 1].leave = true;
+				c->szChecked = true;
+			}
+			if (set) {
+				goto pairs;
+			}
+		} else {
+			loadField(e, 16, OFF(cpu.regs.fpscr), 4);
+			pair = aTbnz(e, 16, 20, NULL);
+		}
 		if (in->id == SH4_OP_FMOV) {
 			loadField(e, 16, FR(m), 4);
 			storeField(e, 16, FR(n), 4);
@@ -1927,9 +2074,21 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 			fpuAddress(c, in, 4);
 			fpuAccess(c, in, in->load ? FR(n) : FR(m), 0);
 			fpuWriteBack(c, in, 4);
+			if (memStatic(c, in)) {
+				if (c->lastSlow) {
+					c->lastSlow->after = e->p;
+				} else {
+					clobberFlags(c);
+					emitCheckAfter(c, in, c->pending);
+				}
+			}
+		}
+		if (known) {
+			break;
 		}
 		done[doneCount++] = aB(e, NULL);
 		patchHere(e, pair);
+	pairs:
 		if (in->id == SH4_OP_FMOV) {
 			loadField(e, 16, pairField(m), 8);
 			storeField(e, 16, pairField(n), 8);
@@ -2031,6 +2190,12 @@ static void emitFpuSlow(struct Compiler* c, const struct FpuSlow* s) {
 	uint8_t* on = aBcond(e, C_EQ, NULL);
 	aB(e, c->jit->dispatchKey);
 	patchHere(e, on);
+	if (s->leave) {
+		// all the cycles to the end of the instruction counted: on at the next one, events first
+		aMovImm(e, 0, blockKey(in->address + 2, c->block->user));
+		aB(e, c->jit->dispatchKey);
+		return;
+	}
 	if (s->take) {
 		aAddImm(e, R_CYC, R_CYC, -s->take, 17);
 	}
@@ -2235,7 +2400,9 @@ static void emitInst(struct Compiler* c, int index) {
 	c->cur = index;
 	if (index == 0 || c->careful) {
 		c->fdClear = false;
+		c->szChecked = false;
 	}
+
 	if (c->careful) {
 		// Enters here between instructions, with T in w21 and nothing pending.
 		c->block->entries[index] = c->e.p;
@@ -2246,7 +2413,9 @@ static void emitInst(struct Compiler* c, int index) {
 	emitOne(c, in, index);
 	if (in->kind == I_SYSTEM || in->kind == I_EXEC || in->kind == I_STEP) {
 		c->fdClear = false;
+		c->szChecked = false;
 	}
+
 	if (c->careful) {
 		clobberFlags(c);
 		flushPending(c);
@@ -2376,6 +2545,15 @@ static bool compileInStretch(struct Jit* jit, struct Block* block, struct Inst* 
 	c.mmu = (jit->dc->cpu.mmucr & 1) != 0;
 	c.lastUnit = count > 1 && insts[count - 1].slot ? count - 2 : count - 1;
 	resetPending(&c);
+	bool szKnown = true, szSet = (jit->dc->cpu.regs.fpscr & SH4_FPSCR_SZ) != 0;
+	for (int i = 0; i <= count; ++i) {
+		c.szKnown[i] = szKnown;
+		c.szSet[i] = szSet;
+		if (i < count) {
+			szSet ^= insts[i].id == SH4_OP_FSCHG;
+			szKnown &= insts[i].id != SH4_OP_LDSFPSCR && insts[i].id != SH4_OP_LDSMFPSCR;
+		}
+	}
 	analyze(&c);
 	c.idleExit = c.mmu ? 0 : idleExit(&c);
 
@@ -2429,7 +2607,24 @@ static bool compileInStretch(struct Jit* jit, struct Block* block, struct Inst* 
 		if (slow->pending) {
 			aAddImm(e, R_CYC, R_CYC, -slow->pending, 17);
 		}
-		aB(e, slow->resume);
+		if (slow->dest) {
+			aMov(e, slow->dest, 0);
+		}
+		if (slow->check) {
+			// the rest of the instruction, then the check before the next
+			if (in->kind == I_FPU) {
+				if (in->load) {
+					storeField(e, 0, slow->field, 4);
+				}
+				fpuWriteBack(&c, in, 4);
+			} else {
+				emitMemTail(&c, in, slow->dest);
+			}
+			emitCheckAfter(&c, in, slow->pending);
+			aB(e, slow->after);
+		} else {
+			aB(e, slow->resume);
+		}
 	}
 	for (int i = 0; i < c.fpuSlowCount; ++i) {
 		emitFpuSlow(&c, &c.fpuSlow[i]);
