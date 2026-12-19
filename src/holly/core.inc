@@ -403,6 +403,18 @@ static inline uint32_t coreVram16(const struct Holly* H, uint32_t a) {
 	return H->vram[a] | (uint32_t) H->vram[a + 1] << 8;
 }
 
+// coreByte() of a value given in 32nds
+static inline uint32_t coreByte32(int32_t v) {
+	return v > 0 ? v < 255 * 32 ? (uint32_t) (v + 16) >> 5 : 255 : 0;
+}
+
+// Y, U and V (U in bits 0-7 of uv, V in 8-15) to red, green and blue (§3.6.3): Y + 11/8 V,
+// Y - 11/32 U - 11/16 V and Y + 55/32 U, worked in 32nds, where every one is a whole number
+static inline uint32_t coreYuv(uint32_t y, uint32_t uv) {
+	int32_t y32 = (int32_t) y * 32, cb = (int32_t) (uv & 255) - 128, cr = (int32_t) ((uv >> 8) & 255) - 128;
+	return coreArgb(255, coreByte32(y32 + 44 * cr), coreByte32(y32 - 11 * cb - 22 * cr), coreByte32(y32 + 55 * cb));
+}
+
 // A texture as the TSP reads it: its words, its size, the mipmap level picked (0 the largest)
 struct CoreTexture {
 	uint32_t tcw, tsp;
@@ -472,11 +484,8 @@ static uint32_t coreTexelStored(const struct Holly* H, const struct CoreTexture*
 		t = coreVram16(H, at + coreTwiddle(u, v, w, h) * 2);
 	}
 	return coreColour16(t, format, twiddled);  // (a bump map's as it is)
-yuv: {
-	// Y, U, V to red, green and blue (§3.6.3)
-	double y = t & 255, cb = ((t >> 8) & 255) - 128.0, cr = ((t >> 16) & 255) - 128.0;
-	return coreArgb(255, coreByte(y + 11.0 / 8 * cr), coreByte(y - 0.25 * 11.0 / 8 * cb - 0.5 * 11.0 / 8 * cr), coreByte(y + 1.25 * 11.0 / 8 * cb));
-}
+yuv:
+	return coreYuv(t & 255, (t >> 8) & 0xFFFF);
 }
 
 // The texel at (u, v) as ARGB: a palette texture's from the palette, a bump map's alpha from its S (bits
@@ -1787,10 +1796,35 @@ static void hollyTextureLevel(const struct Holly* H, uint32_t tcw, uint32_t tsp,
 		}
 		return;
 	}
-	if (format != 3 && format != 5 && format != 6 && !twiddled && !(tcw & 0x02000000)) {
+	uint32_t stride = tcw & 0x02000000 ? (HOLLY_PVR(H, PVR_TEXT_CONTROL) & 31) * 32 : w;
+	if (format != 5 && format != 6 && !twiddled && (format != 3 || !(w & 1))) {
 		for (unsigned v = 0; v < h; ++v) {
+			uint32_t row = base + v * stride * 2;
+			if (format == 3) {
+				// YUV422: two texels in a word, Y0 and U, then Y1 and V
+				for (unsigned u = 0; u < w; u += 2) {
+					uint32_t first = coreVram16(H, row + u * 2), second = coreVram16(H, row + u * 2 + 2);
+					uint32_t uv = (first & 0xFF) | (second & 0xFF) << 8;
+					out[v * pitch + u] = coreYuv(first >> 8, uv);
+					out[v * pitch + u + 1] = coreYuv(second >> 8, uv);
+				}
+				continue;
+			}
 			for (unsigned u = 0; u < w; ++u) {
-				out[v * pitch + u] = coreColour16(coreVram16(H, base + (v * w + u) * 2), format, false);
+				out[v * pitch + u] = coreColour16(coreVram16(H, row + u * 2), format, false);
+			}
+		}
+		return;
+	}
+	if (format == 3 && !vq && twiddled && !(w & 1)) {
+		coreTwiddleAxes(w, h, cu, cv);
+		uint32_t at0 = base + (mip ? coreMip16[size] : 0);
+		for (unsigned v = 0; v < h; ++v) {
+			for (unsigned u = 0; u < w; u += 2) {
+				uint32_t first = coreVram16(H, at0 + (cu[u] | cv[v]) * 2), second = coreVram16(H, at0 + (cu[u + 1] | cv[v]) * 2);
+				uint32_t uv = (first & 0xFF) | (second & 0xFF) << 8;
+				out[v * pitch + u] = coreYuv(first >> 8, uv);
+				out[v * pitch + u + 1] = coreYuv(second >> 8, uv);
 			}
 		}
 		return;
