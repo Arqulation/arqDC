@@ -553,7 +553,9 @@ uint32_t jitSlowAccess(struct DC* dc, int kind, uint32_t address, uint32_t value
 	struct SH4* S = &dc->cpu;
 	int size = accessSize(kind);
 	dc->siteValid = true;
-	if (!dcJitDataOk(dc, address, size, kind >= MEM_STORE32)) {
+	// (privileged, with MMUCR.AT clear, an aligned access can't fault: sh4DataWouldFault() is false)
+	bool plain = (S->regs.sr & SH4_SR_MD) && !(S->mmucr & 1) && !(address & (uint32_t) (size - 1));
+	if (!plain && !dcJitDataOk(dc, address, size, kind >= MEM_STORE32)) {
 		syncSite(dc);
 		uint32_t at = S->at;
 		S->cycles -= dcJitOpClocks(dcJitOpId(dcJitFetch(dc, at)));

@@ -374,6 +374,43 @@ static void emitTcntRead(struct Emitter* e, uint8_t** toSlow, int* slowCount) {
 	aRet(e);
 }
 
+// A longword read of a register (w0 = the address, aligned): SB_ISTNRM, SB_ISTEXT and SB_FFST, which a
+// game waiting for an interrupt polls, read as hollySbRead() reads them (not with dc->ioWatch set);
+// anything else jumps the slow way with w0 as it was. Uses w1-w4.
+static void emitStatusRead(struct Emitter* e, uint8_t** toSlow, int* slowCount) {
+	uint32_t const sb = OFF(holly.sb);
+	loadField(e, 1, OFF(ioWatch), 1);
+	toSlow[(*slowCount)++] = aCbnz(e, 1, NULL);
+	// w2 = the physical address less SB_ISTNRM's (H'005F6900; with bit 25 set, the NAOMI 2's other CLX2)
+	aLogicImm(e, A_AND_IMM, 2, 0, 0x1FFFFFFF);
+	aMovImm(e, 1, 0x005F6900);
+	aDp(e, A_SUBS, 2, 2, 1, S_LSL, 0);
+	uint8_t* notNrm = aBcond(e, C_NE, NULL);
+	// SB_ISTNRM: its bits, with bit 30 for anything in SB_ISTEXT and bit 31 for anything in SB_ISTERR
+	loadField(e, 1, sb + 0x100, 4);
+	loadField(e, 3, sb + 0x104, 4);
+	loadField(e, 4, sb + 0x108, 4);
+	aLogicImm(e, A_AND_IMM, 0, 1, 0x3FFFFFFF);
+	aDpImm(e, A_SUBS_IMM, ZR, 3, 0);
+	aCset(e, 3, C_NE);
+	aDp(e, A_ORR, 0, 0, 3, S_LSL, 30);
+	aDpImm(e, A_SUBS_IMM, ZR, 4, 0);
+	aCset(e, 4, C_NE);
+	aDp(e, A_ORR, 0, 0, 4, S_LSL, 31);
+	aRet(e);
+	patchHere(e, notNrm);
+	aDpImm(e, A_SUBS_IMM, ZR, 2, 4);
+	uint8_t* notExt = aBcond(e, C_NE, NULL);
+	loadField(e, 0, sb + 0x104, 4);
+	aRet(e);
+	patchHere(e, notExt);
+	// SB_FFST (H'005F688C): every FIFO empty
+	aDpImm(e, A_ADDS_IMM, ZR, 2, 0x74);
+	toSlow[(*slowCount)++] = aBcond(e, C_NE, NULL);
+	aMovImm(e, 0, 0);
+	aRet(e);
+}
+
 static uint8_t* emitMemRoutine(struct Jit* jit, struct Emitter* e, int kind, bool user) {
 	uint8_t* start = e->p;
 	if (user) {
@@ -430,10 +467,15 @@ static uint8_t* emitMemRoutine(struct Jit* jit, struct Emitter* e, int kind, boo
 	aRet(e);
 	patchHere(e, notCache);
 	patchHere(e, notRam);
+	uint8_t* toIo = NULL;
 	if (!store) {
 		// The boot ROM: physical addresses below H'00200000
 		aLogicImm(e, A_ANDS_IMM, ZR, 0, 0x1FE00000);
-		toSlow[slowCount++] = aBcond(e, C_NE, NULL);
+		if (kind == MEM_LOAD32) {
+			toIo = aBcond(e, C_NE, NULL);
+		} else {
+			toSlow[slowCount++] = aBcond(e, C_NE, NULL);
+		}
 		aLogicImm(e, A_AND_IMM, 2, 0, DC_BIOS_SIZE - 1);
 		fieldAddress(e, 3, OFF(bios));
 		emitLoadData(e, kind);
@@ -468,6 +510,10 @@ static uint8_t* emitMemRoutine(struct Jit* jit, struct Emitter* e, int kind, boo
 	if (toP4) {
 		patchHere(e, toP4);
 		emitTcntRead(e, toSlow, &slowCount);
+	}
+	if (toIo) {
+		patchHere(e, toIo);
+		emitStatusRead(e, toSlow, &slowCount);
 	}
 	for (int i = 0; i < slowCount; ++i) {
 		patchHere(e, toSlow[i]);
