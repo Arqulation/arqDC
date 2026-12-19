@@ -368,6 +368,10 @@ struct Jit {
 	int idleNext;
 	struct IdleCount idleCounts[IDLE_COUNTS];
 	int idleCountNext;
+	// Each loop's and count's start PC while it is valid, else 1 (no PC), for idleCheck() to look
+	// through without reading the entries themselves
+	uint32_t idleLoopPc[IDLE_LOOPS];
+	uint32_t idleCountPc[IDLE_COUNTS];
 	// Arrivals at a head whose registers differ each time: a probe for a count, put off after each
 	// failure.
 	struct {

@@ -608,6 +608,12 @@ void jitFlush(struct DC* dc) {
 	memset(jit->siteCache, 0, sizeof(jit->siteCache));
 	memset(jit->idleLoops, 0, sizeof(jit->idleLoops));
 	memset(jit->idleCounts, 0, sizeof(jit->idleCounts));
+	for (int i = 0; i < IDLE_LOOPS; ++i) {
+		jit->idleLoopPc[i] = 1;
+	}
+	for (int i = 0; i < IDLE_COUNTS; ++i) {
+		jit->idleCountPc[i] = 1;
+	}
 	memset(jit->idleCountSeen, 0, sizeof(jit->idleCountSeen));
 	memset(jit->idleSpans, 0, sizeof(jit->idleSpans));
 	memset(jit->idleHeads, 0, sizeof(jit->idleHeads));
@@ -1873,6 +1879,7 @@ static void idleProbe(struct DC* dc, const struct IdleState* start) {
 	// One that reads or writes more than a loop's summary holds backs off like one not found.
 	if (found && period > 0 && !idleSummarize(jit, loop)) {
 		loop->valid = false;
+		jit->idleLoopPc[loop - jit->idleLoops] = 1;
 		found = false;
 	}
 	if (!found || period <= 0) {
@@ -1886,6 +1893,7 @@ static void idleProbe(struct DC* dc, const struct IdleState* start) {
 	jit->idleNext = (jit->idleNext + 1) % IDLE_LOOPS;
 	loop->valid = true;
 	loop->start = *start;
+	jit->idleLoopPc[loop - jit->idleLoops] = start->regs.pc;
 	loop->period = period;
 	// A loop found where compiled code doesn't stop (one that waits in the functions it calls, out of
 	// its span, where the events land) becomes a head: compiled code then stops at its start for the
@@ -2074,13 +2082,13 @@ static bool idleCountFollow(struct Jit* jit, struct IdleCount* cl, int steps, ui
 }
 
 static bool idleSameButCount(const struct IdleState* a, const struct IdleState* b, uint16_t mask) {
-	struct IdleState x = *a;
 	for (int r = 0; r < 16; ++r) {
-		if (mask >> r & 1) {
-			x.regs.r[r] = b->regs.r[r];
+		if (!(mask >> r & 1) && a->regs.r[r] != b->regs.r[r]) {
+			return false;
 		}
 	}
-	return !memcmp(&x, b, sizeof(x));
+	size_t rest = offsetof(struct SH4Regs, rbank);
+	return !memcmp((const uint8_t*) &a->regs + rest, (const uint8_t*) &b->regs + rest, sizeof(a->regs) - rest);
 }
 
 // Goes round from here twice with the exact CPU, for a waiting loop with a count.
@@ -2232,10 +2240,12 @@ static void idleCountProbe(struct DC* dc, const struct IdleState* start, unsigne
 		if (found) {
 			cl->start = first;
 			cl->period = period;
+			jit->idleCountPc[cl - jit->idleCounts] = cl->valid ? first.regs.pc : 1;
 		}
 	}
 	if (!found) {
 		cl->valid = false;
+		jit->idleCountPc[cl - jit->idleCounts] = 1;
 		if (jit->idleCountSeen[slot].fails < 6) {
 			++jit->idleCountSeen[slot].fails;
 		}
@@ -2244,6 +2254,7 @@ static void idleCountProbe(struct DC* dc, const struct IdleState* start, unsigne
 	}
 	jit->idleCountSeen[slot].fails = 0;
 	cl->valid = true;
+	jit->idleCountPc[cl - jit->idleCounts] = cl->start.regs.pc;
 	jit->idleCountNext = (jit->idleCountNext + 1) % IDLE_COUNTS;
 	uint32_t key = blockKey(start->regs.pc, user);
 	if (!jitIsIdleHead(jit, key)) {
@@ -2257,8 +2268,11 @@ static bool idleCountSkip(struct DC* dc, const struct IdleState* now) {
 	struct Jit* jit = dc->jit;
 	struct SH4* S = &dc->cpu;
 	for (int i = 0; i < IDLE_COUNTS; ++i) {
+		if (jit->idleCountPc[i] != now->regs.pc) {
+			continue;
+		}
 		const struct IdleCount* cl = &jit->idleCounts[i];
-		if (!cl->valid || cl->start.regs.pc != now->regs.pc || !idleSameButCount(now, &cl->start, cl->mask)) {
+		if (!idleSameButCount(now, &cl->start, cl->mask)) {
 			continue;
 		}
 		uint32_t base = cl->base < 0 ? idlePeek(dc, cl->memory, 4) : now->regs.r[cl->base];
@@ -2426,10 +2440,10 @@ static bool idleCheck(struct DC* dc) {
 	struct IdleState now;
 	bool captured = false;
 	for (int i = 0; i < IDLE_LOOPS; ++i) {
-		const struct IdleLoop* loop = &jit->idleLoops[i];
-		if (!loop->valid || loop->start.regs.pc != S->regs.pc) {
+		if (jit->idleLoopPc[i] != S->regs.pc) {
 			continue;
 		}
+		const struct IdleLoop* loop = &jit->idleLoops[i];
 		if (!captured) {
 			idleCapture(dc, &now);
 			captured = true;
