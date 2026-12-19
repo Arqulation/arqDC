@@ -347,6 +347,29 @@ static uint8_t* emitMemRoutine(struct Jit* jit, struct Emitter* e, int kind, boo
 	aUbfx(e, 2, 0, 26, 3);
 	aDpImm(e, A_SUBS_IMM, ZR, 2, 3);
 	uint8_t* toRam = aBcond(e, C_EQ, NULL);
+	// The operand cache's RAM: H'7C000000-H'7FFFFFFF with CCR.ORA set, area 1 or 2 by bit 13 (bit 25
+	// with CCR.OIX), as sh4OcRamAt() picks it
+	aLsrImm(e, 2, 0, 26);
+	aDpImm(e, A_SUBS_IMM, ZR, 2, 0x1F);
+	uint8_t* notCache = aBcond(e, C_NE, NULL);
+	loadField(e, 3, OFF(cpu.ccr), 4);
+	aLogicImm(e, A_ANDS_IMM, ZR, 3, 0x20);
+	uint8_t* notRam = aBcond(e, C_EQ, NULL);
+	aUbfx(e, 2, 0, 13, 1);
+	aUbfx(e, 4, 0, 25, 1);
+	aLogicImm(e, A_ANDS_IMM, ZR, 3, 0x80);
+	aCsel(e, 2, 4, 2, C_NE);
+	aLogicImm(e, A_AND_IMM, 4, 0, 0xFFF);
+	aDp(e, A_ORR, 2, 4, 2, S_LSL, 12);
+	fieldAddress(e, 3, OFF(cpu.ocram));
+	if (store) {
+		aLdst(e, size == 4 ? L_STR : size == 2 ? L_STRH : L_STRB, 1, 3, 2, L_UXTW);
+	} else {
+		emitLoadData(e, kind);
+	}
+	aRet(e);
+	patchHere(e, notCache);
+	patchHere(e, notRam);
 	if (!store) {
 		// The boot ROM: physical addresses below H'00200000
 		aLogicImm(e, A_ANDS_IMM, ZR, 0, 0x1FE00000);
