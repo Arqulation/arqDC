@@ -99,7 +99,50 @@ static inline void dcVramWritten(struct DC* dc, uint32_t at) {
 #define AICA_MIDI_OUT(A, byte) dcMidiOut(DC_OF_AICA(A), byte)
 static void dcCdda(struct DC* dc, uint64_t clock, int16_t lr[2]);
 static void dcMidiOut(struct DC* dc, uint8_t byte);
+static bool dcArmRun(struct AICA* A, uint64_t stop);
+static void dcArmJumped(struct AICA* A);
+static void dcAicaWritten(struct AICA* A, uint32_t at, unsigned size);
+static void dcArmRegStored(struct AICA* A);
+#define AICA_ARM_RUN(A, stop) dcArmRun(A, stop)
+#define AICA_ARM_JUMPED(A) dcArmJumped(A)
+#define AICA_RAM_WRITTEN(A, at, size) dcAicaWritten(A, at, size)
+#define AICA_ARM_REG_STORED(A) dcArmRegStored(A)
 #include "aica/aica.inc"
+#include "aica/armjit.inc"
+
+// The ARM from blocks while the recompiler is on
+static bool dcArmRun(struct AICA* A, uint64_t stop) {
+	struct DC* dc = DC_OF_AICA(A);
+	if (!dc->jit) {
+		return false;
+	}
+	if (!dc->armJit) {
+		dc->armJit = aicaJitCreate();
+		if (!dc->armJit) {
+			return false;
+		}
+		aicaJitCodeStart(dc->armJit, A);
+	}
+	return aicaJitRun(dc->armJit, A, stop);
+}
+
+static void dcArmJumped(struct AICA* A) {
+	struct AicaJit* J = DC_OF_AICA(A)->armJit;
+	if (J && J->running) {
+		J->jumped = true;
+	}
+}
+
+static inline void dcAicaWritten(struct AICA* A, uint32_t at, unsigned size) {
+	aicaJitCheck(DC_OF_AICA(A)->armJit, at, size);
+}
+
+static void dcArmRegStored(struct AICA* A) {
+	struct AicaJit* J = DC_OF_AICA(A)->armJit;
+	if (J && J->running) {
+		J->leave = true;
+	}
+}
 #define GDROM_NOW(G) (DC_OF_GDROM(G)->cpu.cycles)
 #define GDROM_HZ DC_CPU_HZ
 #define GDROM_SCHEDULE(G) dcSchedule(DC_OF_GDROM(G))
@@ -954,6 +997,7 @@ uint8_t* dcEeprom(struct DC* dc, int which, bool* changed) {
 void dcDestroy(struct DC* dc) {
 	if (dc) {
 		jitDeinit(dc);
+		aicaJitDestroy(dc->armJit);
 		free(dc->elanRam);
 		free(dc->holly.vramB);
 		free(dc->core.polys);
@@ -1002,6 +1046,7 @@ static void dcResetParts(struct DC* dc) {
 	dc->resetPending = false;
 	sh4Reset(&dc->cpu);
 	aicaReset(&dc->aica);
+	aicaJitFlush(dc->armJit);  // (the sound RAM cleared)
 	hollyReset(&dc->holly);
 	gdromReset(&dc->gdrom);
 	// the video RAM cleared: whatever a renderer made from it is gone
@@ -1195,6 +1240,7 @@ bool dcStateLoad(struct DC* dc, const void* data, size_t size) {
 	dc->aica.regTrace = regTrace;
 	dc->aica.regTraceUser = regTraceUser;
 	aicaDecodedClear(&dc->aica);
+	aicaJitFlush(dc->armJit);
 	aicaArm_Loaded(&dc->aica);
 	p = dcTake(p, &dc->gdrom, sizeof(dc->gdrom));
 	gdromLoaded(&dc->gdrom);  // (checked too: one crafted could index past its buffer)

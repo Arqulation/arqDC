@@ -562,6 +562,7 @@ static void aicaDspRun(struct AICA* A) {
 			}
 			if (p->mwt) {
 				uint16_t v = p->nofl ? (uint16_t) (shifted >> 8) : aicaDspPack(shifted);
+				AICA_RAM_WRITTEN(A, at, 2);
 				A->ram[at] = (uint8_t) v;
 				A->ram[at + 1] = (uint8_t) (v >> 8);
 			}

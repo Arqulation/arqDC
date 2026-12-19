@@ -11,6 +11,12 @@
 //   AICA_CDDA(A, clock, lr) the drive's CD-DA at that clock of the machine's: left and right, 16 bits
 //   AICA_MIDI_OUT(A, byte) a byte written to the MIDI output (MOBUF), for what's on its other end
 //                          (optional: without it, nothing is)
+// and optionally, for running the ARM from blocks (armjit.inc, while the recompiler is on):
+//   AICA_ARM_RUN(A, stop)  runs the ARM from its next instruction while it is before stop, as many
+//                          as the steps would; false to step it instead
+//   AICA_ARM_JUMPED(A)     the ARM's PC written and its pipeline refilled
+//   AICA_RAM_WRITTEN(A, at, size) the sound RAM about to be written at offset at
+//   AICA_ARM_REG_STORED(A) the ARM wrote a register (its interrupt may come next)
 // defined, and calls aicaReset() at power-on, aicaEvents() when its clock reaches A->nextEvent, and the
 // main CPU's functions at the end for H'00700000-H'00707FFF, the sound RAM and H'00710000-H'0071000B
 // (the CPU reaches them over the G2 bus).
@@ -26,6 +32,18 @@
 // The samples the sound side goes at most without catching up with the machine
 #define AICA_SLICE 16u
 
+#ifndef AICA_ARM_JUMPED
+#define AICA_ARM_JUMPED(A) ((void) 0)
+#endif
+#ifndef AICA_RAM_WRITTEN
+#define AICA_RAM_WRITTEN(A, at, size) ((void) 0)
+#endif
+#ifndef AICA_ARM_REG_STORED
+#define AICA_ARM_REG_STORED(A) ((void) 0)
+#endif
+#ifndef AICA_ARM_RUN
+#define AICA_ARM_RUN(A, stop) false
+#endif
 #ifndef AICA_MIDI_OUT
 #define AICA_MIDI_OUT(A, byte) ((void) (A), (void) (byte))
 #endif
@@ -282,6 +300,7 @@ static void aicaArmStore(struct AICA* A, uint32_t a, uint32_t v, unsigned size) 
 	a &= ~(size - 1);
 	if (a < 0x00800000) {
 		uint8_t* p = &A->ram[a & A->ramMask];
+		AICA_RAM_WRITTEN(A, a & A->ramMask, size);
 		if (size == 4) {
 			memcpy(p, &v, 4);
 		} else if (size == 2) {
@@ -292,6 +311,7 @@ static void aicaArmStore(struct AICA* A, uint32_t a, uint32_t v, unsigned size) 
 		}
 	} else if (a < 0x00800000 + AICA_REGS_SIZE) {
 		aicaRegStore(A, a & (AICA_REGS_SIZE - 1), size, v, true);
+		AICA_ARM_REG_STORED(A);
 	} else {
 		++A->armStrays;
 		A->armStrayAddress = a;
@@ -333,7 +353,7 @@ static uint32_t aicaArmFetch(struct AICA* A, uint32_t a, bool thumb) {
 #define ARM_IDLE(A) ((void) ++(A)->armClock)
 #define ARM_CODE16(A, a) aicaArmLoad(A, a, 2)
 #define ARM_CODE32(A, a) aicaArmLoad(A, a, 4)
-#define ARM_JUMPED(A, pc) ((void) 0)
+#define ARM_JUMPED(A, pc) AICA_ARM_JUMPED(A)
 #define ARM_FETCH_NEEDED(A, pc, thumb) true
 #define ARM_BLOCK_ADDRESS(A, a) ((a) & ~3u)
 #define ARM_IRQ_LINE(A) false
@@ -390,7 +410,9 @@ static void aicaRunTo(struct AICA* A, uint64_t until) {
 				if (A->level && !(A->arm.cpsr & PSR_F)) {
 					aicaArmFiq(A);
 				}
-				aicaArm_stepInstruction(A);
+				if (!AICA_ARM_RUN(A, stop)) {
+					aicaArm_stepInstruction(A);
+				}
 			}
 		}
 		while (A->armClock >= (A->samples + 1) * AICA_SAMPLE_CLOCKS) {
@@ -490,6 +512,7 @@ static uint32_t aicaRamRead(struct AICA* A, uint32_t a) {
 static void aicaRamWrite(struct AICA* A, uint32_t a, unsigned size, uint32_t v) {
 	aicaCatchUp(A);
 	if (!A->readOnly) {
+		AICA_RAM_WRITTEN(A, a & (A->ramMask & ~(size - 1)), size);
 		memcpy(&A->ram[a & (A->ramMask & ~(size - 1))], &v, size);
 	}
 }

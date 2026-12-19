@@ -67,6 +67,8 @@ struct DC {
 	uint8_t* jitCodeMap;
 	// The recompiler's map of 4 KB pages the MMU translates, for code run while MMUCR.AT is set (jit.c),
 	// and the UTLB searches its compiled code made that MMUCR's URC hasn't counted yet
+	// The AICA's ARM run from blocks while the recompiler is on (aica/armjit.inc)
+	struct AicaJit* armJit;
 	uint32_t* jitMmuMap;
 	uint32_t utlbSearches;
 	void* hostStack;
