@@ -195,7 +195,7 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 	{ "arq_dc_resolution", "Resolution", NULL,
 		"How many times the console's resolution the Vulkan and OpenGL renderers draw at. Applies when a game next starts.",
 		NULL, "video",
-		CHOICES({ "1x", NULL }, { "2x", NULL }, { "3x", NULL }, { "4x", NULL }, { "5x", NULL }, { "6x", NULL }, { "7x", NULL }, { "8x", NULL }), "2x" },
+		CHOICES({ "1x", NULL }, { "2x", NULL }, { "3x", NULL }, { "4x", NULL }, { "5x", NULL }, { "6x", NULL }, { "7x", NULL }, { "8x", NULL }), "1x" },
 	{ "arq_dc_texture_filtering", "Texture Filtering", NULL,
 		"Exact blends a smooth texture's texels as the console does, to the last bit. Fast lets the GPU blend them, "
 		"which is quicker on handheld GPUs and now and then a shade different. For the Vulkan and OpenGL renderers.",
@@ -452,7 +452,7 @@ static void askRenderer(void) {
 		return;
 	}
 	const char* resolution = optionValue(environ_cb, "arq_dc_resolution");
-	int asked = resolution ? atoi(resolution) : 2;
+	int asked = resolution ? atoi(resolution) : 1;
 	asked = asked < 1 ? 1 : asked > 8 ? 8 : asked;
 	if ((wantVulkan && askVulkan()) || (wantGl && askContext()) || (wantVulkan && askContext())) {
 		scale = asked;
