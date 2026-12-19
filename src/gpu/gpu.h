@@ -35,6 +35,9 @@ void gpuDestroy(struct Gpu* gpu);
 // Fast filtering: bilinear texels inside the texture blended by the GPU's own filter, with its own
 // rounding (a step off now and then) instead of the console's exact arithmetic. Off at first.
 void gpuSetFastFiltering(struct Gpu* gpu, bool fast);
+// Fast shading: the polygons shaded in floats, with the GPU's own bilinear filter (Fast filtering's) and
+// without the TSP's sampling offset; a shade different now and then, and lighter on handheld GPUs
+void gpuSetFastShading(struct Gpu* gpu, bool fast);
 // dcSetRenderer()'s draw, with the struct Gpu: the render in dc->scene.
 bool gpuRender(void* gpu, struct DC* dc);
 // The picture the video output shows, scale times its size (dcFramebuffer()'s), drawn into target from

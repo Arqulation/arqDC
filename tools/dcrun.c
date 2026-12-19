@@ -5,7 +5,7 @@
 // dcrun --bios folder [--disc image] [--frames n] [--trace n] [--trace-regs n] [--shot file.ppm] [--packets]
 //       [--press button@frame ...] [--clock now|seconds] [--device port=kind ...] [--socket A1=kind ...]
 //       [--vmu A1=file ...] [--lcd] [--flash file] [--wav file.wav] [--aica-writes n] [--jit] [--hashes n]
-//       [--gpu vulkan|gl] [--fast-gpu] [--lean-float] [--scale n] [--state-save frame:file] [--state-load file] [--runahead] [--io-from frame]
+//       [--gpu vulkan|gl] [--fast-gpu] [--fast-shading] [--lean-float] [--scale n] [--state-save frame:file] [--state-load file] [--runahead] [--io-from frame]
 //       [--region auto|japan|usa|europe] [--tv auto|ntsc|pal] [--reset frame]
 // Runs the Dreamcast headless from its boot ROM (dc_boot.bin, and dc_flash.bin if it is there, in the
 // folder given), with a disc in the drive if one is given (src/disc/gdimage.h's kinds), and says where
@@ -78,6 +78,43 @@ static void saveShot(struct DC* dc, const char* shot, long frame) {
 	}
 	fclose(f);
 }
+
+#ifdef ARQ_DC_GPU
+// The GPU's picture, read back, to path
+static void gpuShot(GfxDevice* device, struct Gpu* gpu, struct DC* dc, int scale, const char* shot) {
+	unsigned w, h;
+	GfxTexture* picture = NULL;
+	GfxReadback* readback = NULL;
+	const uint8_t* rgba = NULL;
+	if (dcFramebuffer(dc, NULL, &w, &h)) {
+		w *= (unsigned) scale;
+		h *= (unsigned) scale;
+		picture = gfxCreateTexture(device, &(struct GfxTextureInfo) { (int) w, (int) h, GFX_FORMAT_RGBA8, GFX_TEXTURE_TARGET, 1 });
+		readback = gfxCreateReadback(device, (size_t) w * h * 4);
+	}
+	if (picture && readback && gpuShow(gpu, dc, picture)) {
+		gfxReadTexture(device, readback, picture, 0, 0, (int) w, (int) h);
+		rgba = gfxReadbackWait(device, readback);
+	}
+	FILE* f = rgba ? fopen(shot, "wb") : NULL;
+	if (f) {
+		fprintf(f, "P6\n%u %u\n255\n", w, h);
+		for (size_t i = 0; i < (size_t) w * h; ++i) {
+			fwrite(rgba + 4 * i, 1, 3, f);
+		}
+		fclose(f);
+		printf("picture: %ux%u in %s (GPU)\n", w, h, shot);
+	} else {
+		printf("no picture from the GPU (%s)\n", rgba ? "can't write the file" : "the video output is off");
+	}
+	if (picture) {
+		gfxDestroyTexture(device, picture);
+	}
+	if (readback) {
+		gfxDestroyReadback(device, readback);
+	}
+}
+#endif
 
 // FNV-1a, for --hashes
 // The monotonic clock in seconds
@@ -366,7 +403,7 @@ int main(int argc, char** argv) {
 	long traceUntil = -1;  // --trace-until: the trace stops at this PC, only its last lines printed
 	bool lcd = false;
 	bool jit = false;
-	bool leanFloat = false, fastGpu = false;
+	bool leanFloat = false, fastGpu = false, fastShading = false;
 	long hashes = 0;
 	const char* gpuName = NULL;
 	int scale = 1;
@@ -411,6 +448,8 @@ int main(int argc, char** argv) {
 			jit = true;
 		} else if (!strcmp(argv[i], "--fast-gpu")) {
 			fastGpu = true;
+		} else if (!strcmp(argv[i], "--fast-shading")) {
+			fastShading = true;
 		} else if (!strcmp(argv[i], "--lean-float")) {
 			leanFloat = true;
 		} else if (!strcmp(argv[i], "--gpu") && i + 1 < argc) {
@@ -462,7 +501,7 @@ int main(int argc, char** argv) {
 		fprintf(stderr, "usage: dcrun --bios folder [--disc image] [--frames n] [--trace n] [--trace-regs n] [--shot file.ppm] [--packets] [--press button@frame ...] [--clock now|seconds]\n"
 			"             [--device A=controller|arcade|twin|racing|pedals|fishing|gun|mouse|keyboard|none ...] [--socket A1=vmu|pack|empty ...] [--vmu A1=file ...] [--lcd] [--flash file] [--wav file.wav] [--aica-writes n] [--jit] [--hashes n]\n"
 			"             [--region auto|japan|usa|europe] [--tv auto|ntsc|pal] [--reset frame]\n"
-			"             [--gpu vulkan|gl] [--fast-gpu] [--lean-float] [--scale n] [--state-save frame:file] [--state-load file] [--runahead] [--io-from frame]\n");
+			"             [--gpu vulkan|gl] [--fast-gpu] [--fast-shading] [--lean-float] [--scale n] [--state-save frame:file] [--state-load file] [--runahead] [--io-from frame]\n");
 		return 2;
 	}
 	struct DC* dc = dcCreate();
@@ -609,6 +648,7 @@ int main(int argc, char** argv) {
 		}
 		printf("GPU: %s\n", gfxCaps(device)->renderer);
 		gpuSetFastFiltering(gpu, fastGpu);
+		gpuSetFastShading(gpu, fastShading);
 		dcSetRenderer(dc, gpuRender, gpu);
 	}
 #else
@@ -749,6 +789,13 @@ int main(int argc, char** argv) {
 				(unsigned long long) hash(dc->holly.vram, (size_t) dc->holly.vramMask + 1));
 		}
 		if (shot && shots > 0 && (f + 1) % shots == 0) {
+#ifdef ARQ_DC_GPU
+			if (gpu) {
+				char path[1024];
+				snprintf(path, sizeof(path), "%s-%05ld.ppm", shot, f + 1);
+				gpuShot(device, gpu, dc, scale, path);
+			} else
+#endif
 			saveShot(dc, shot, f + 1);
 		}
 		if (stateSave && f + 1 == stateSaveAt) {
@@ -908,38 +955,7 @@ int main(int argc, char** argv) {
 	}
 #ifdef ARQ_DC_GPU
 	if (shot && gpu) {
-		// the GPU's picture, read back
-		unsigned w, h;
-		GfxTexture* picture = NULL;
-		GfxReadback* readback = NULL;
-		const uint8_t* rgba = NULL;
-		if (dcFramebuffer(dc, NULL, &w, &h)) {
-			w *= (unsigned) scale;
-			h *= (unsigned) scale;
-			picture = gfxCreateTexture(device, &(struct GfxTextureInfo) { (int) w, (int) h, GFX_FORMAT_RGBA8, GFX_TEXTURE_TARGET, 1 });
-			readback = gfxCreateReadback(device, (size_t) w * h * 4);
-		}
-		if (picture && readback && gpuShow(gpu, dc, picture)) {
-			gfxReadTexture(device, readback, picture, 0, 0, (int) w, (int) h);
-			rgba = gfxReadbackWait(device, readback);
-		}
-		FILE* f = rgba ? fopen(shot, "wb") : NULL;
-		if (f) {
-			fprintf(f, "P6\n%u %u\n255\n", w, h);
-			for (size_t i = 0; i < (size_t) w * h; ++i) {
-				fwrite(rgba + 4 * i, 1, 3, f);
-			}
-			fclose(f);
-			printf("picture: %ux%u in %s (GPU)\n", w, h, shot);
-		} else {
-			printf("no picture from the GPU (%s)\n", rgba ? "can't write the file" : "the video output is off");
-		}
-		if (picture) {
-			gfxDestroyTexture(device, picture);
-		}
-		if (readback) {
-			gfxDestroyReadback(device, readback);
-		}
+		gpuShot(device, gpu, dc, scale, shot);
 		shot = NULL;
 	}
 	if (gpu) {

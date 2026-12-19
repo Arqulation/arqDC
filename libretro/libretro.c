@@ -199,6 +199,11 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"Exact blends a smooth texture's texels as the console does, to the last bit. Fast lets the GPU blend them, "
 		"which is quicker on handheld GPUs and now and then a shade different. For the Vulkan and OpenGL renderers.",
 		NULL, "video", CHOICES({ "Exact", NULL }, { "Fast", NULL }), "Exact" },
+	{ "arq_dc_shading", "Shading", NULL,
+		"Exact shades every pixel as the console does, to the last bit. Fast shades in the GPU's own arithmetic and "
+		"blends smooth textures with its filter: much lighter on handheld GPUs, which the exact shading keeps busy in "
+		"some games, and now and then a shade different. For the Vulkan and OpenGL renderers.",
+		NULL, "video", CHOICES({ "Exact", NULL }, { "Fast", NULL }), "Exact" },
 	{ "arq_dc_cable", "Video Cable", NULL,
 		"What the console is connected to the screen with. Every game plays over Composite and RGB; VGA gives a sharper "
 		"picture (480p) in the games that allow it, and the rest refuse it. Applies on Restart.",
@@ -263,6 +268,8 @@ static bool showOptions(void) {
 	environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &resolution);
 	struct retro_core_option_display filtering = { "arq_dc_texture_filtering", !optionIs(environ_cb, "arq_dc_renderer", "Software") };
 	environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &filtering);
+	struct retro_core_option_display shading = { "arq_dc_shading", !optionIs(environ_cb, "arq_dc_renderer", "Software") };
+	environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &shading);
 	return true;
 }
 
@@ -319,6 +326,7 @@ static void gpuStart(GfxDevice* made, const char* error) {
 		log_cb(RETRO_LOG_INFO, "arqDC: GPU renderer on %s, at %dx\n", gfxCaps(made)->renderer, scale);
 	}
 	gpuSetFastFiltering(gpu, optionIs(environ_cb, "arq_dc_texture_filtering", "Fast"));
+	gpuSetFastShading(gpu, optionIs(environ_cb, "arq_dc_shading", "Fast"));
 	if (dc) {
 		dcSetRenderer(dc, gpuRender, gpu);
 	}
@@ -776,6 +784,7 @@ void retro_run(void) {
 	bool onGpu = gpu != NULL;
 	if (gpu) {
 		gpuSetFastFiltering(gpu, optionIs(environ_cb, "arq_dc_texture_filtering", "Fast"));
+		gpuSetFastShading(gpu, optionIs(environ_cb, "arq_dc_shading", "Fast"));
 	}
 #else
 	bool onGpu = false;

@@ -40,6 +40,34 @@
 #include "linear_v19_pvr.frag.h"
 #include "linear_v21_pvr.frag.h"
 #include "linear_v23_pvr.frag.h"
+#include "f0_pvr.frag.h"
+#include "linear_f0_pvr.frag.h"
+#include "f1_pvr.frag.h"
+#include "linear_f1_pvr.frag.h"
+#include "f3_pvr.frag.h"
+#include "linear_f3_pvr.frag.h"
+#include "f4_pvr.frag.h"
+#include "linear_f4_pvr.frag.h"
+#include "f5_pvr.frag.h"
+#include "linear_f5_pvr.frag.h"
+#include "f7_pvr.frag.h"
+#include "linear_f7_pvr.frag.h"
+#include "f9_pvr.frag.h"
+#include "linear_f9_pvr.frag.h"
+#include "f11_pvr.frag.h"
+#include "linear_f11_pvr.frag.h"
+#include "f13_pvr.frag.h"
+#include "linear_f13_pvr.frag.h"
+#include "f15_pvr.frag.h"
+#include "linear_f15_pvr.frag.h"
+#include "f17_pvr.frag.h"
+#include "linear_f17_pvr.frag.h"
+#include "f19_pvr.frag.h"
+#include "linear_f19_pvr.frag.h"
+#include "f21_pvr.frag.h"
+#include "linear_f21_pvr.frag.h"
+#include "f23_pvr.frag.h"
+#include "linear_f23_pvr.frag.h"
 #include "pvr.vert.h"
 #include "volume.frag.h"
 
@@ -127,8 +155,9 @@ struct Gpu {
 	int scale;
 	// The render's whole area, the scissor of a polygon inside its tiles (draws())
 	int whole[4];
-	// the polygons' programs by variant() (the unused ones NULL), the modifier volumes' and the fill's
-	GfxProgram *polygons[GPU_VARIANTS], *volumes, *fill;
+	// the polygons' programs by variant() (the unused ones NULL), exact and with Fast shading, the modifier
+	// volumes' and the fill's
+	GfxProgram *polygons[GPU_VARIANTS], *fastPolygons[GPU_VARIANTS], *volumes, *fill;
 	// the depth from the corners, in 32-bit float depth (pvr.glsl's ARQ_DC_LINEAR_DEPTH)
 	bool linearDepth;
 	GfxTexture *depth, *palette, *blank, *picture, *copy;
@@ -152,8 +181,8 @@ struct Gpu {
 	size_t pixelCapacity;
 	uint32_t render;
 	struct GfxState base;
-	// gpuSetFastFiltering's
-	bool fastFiltering;
+	// gpuSetFastFiltering's and gpuSetFastShading's
+	bool fastFiltering, fastShading;
 };
 
 // ---- Resources
@@ -191,6 +220,10 @@ struct Gpu* gpuCreate(GfxDevice* device, int scale, char* error, size_t errorSiz
 		{ [0] = GFX_CODE(v0_pvr_frag), [1] = GFX_CODE(v1_pvr_frag), [3] = GFX_CODE(v3_pvr_frag), [4] = GFX_CODE(v4_pvr_frag), [5] = GFX_CODE(v5_pvr_frag), [7] = GFX_CODE(v7_pvr_frag), [9] = GFX_CODE(v9_pvr_frag), [11] = GFX_CODE(v11_pvr_frag), [13] = GFX_CODE(v13_pvr_frag), [15] = GFX_CODE(v15_pvr_frag), [17] = GFX_CODE(v17_pvr_frag), [19] = GFX_CODE(v19_pvr_frag), [21] = GFX_CODE(v21_pvr_frag), [23] = GFX_CODE(v23_pvr_frag) },
 		{ [0] = GFX_CODE(linear_v0_pvr_frag), [1] = GFX_CODE(linear_v1_pvr_frag), [3] = GFX_CODE(linear_v3_pvr_frag), [4] = GFX_CODE(linear_v4_pvr_frag), [5] = GFX_CODE(linear_v5_pvr_frag), [7] = GFX_CODE(linear_v7_pvr_frag), [9] = GFX_CODE(linear_v9_pvr_frag), [11] = GFX_CODE(linear_v11_pvr_frag), [13] = GFX_CODE(linear_v13_pvr_frag), [15] = GFX_CODE(linear_v15_pvr_frag), [17] = GFX_CODE(linear_v17_pvr_frag), [19] = GFX_CODE(linear_v19_pvr_frag), [21] = GFX_CODE(linear_v21_pvr_frag), [23] = GFX_CODE(linear_v23_pvr_frag) },
 	};
+	static const struct GfxCode fastFragments[2][GPU_VARIANTS] = {
+		{ [0] = GFX_CODE(f0_pvr_frag), [1] = GFX_CODE(f1_pvr_frag), [3] = GFX_CODE(f3_pvr_frag), [4] = GFX_CODE(f4_pvr_frag), [5] = GFX_CODE(f5_pvr_frag), [7] = GFX_CODE(f7_pvr_frag), [9] = GFX_CODE(f9_pvr_frag), [11] = GFX_CODE(f11_pvr_frag), [13] = GFX_CODE(f13_pvr_frag), [15] = GFX_CODE(f15_pvr_frag), [17] = GFX_CODE(f17_pvr_frag), [19] = GFX_CODE(f19_pvr_frag), [21] = GFX_CODE(f21_pvr_frag), [23] = GFX_CODE(f23_pvr_frag) },
+		{ [0] = GFX_CODE(linear_f0_pvr_frag), [1] = GFX_CODE(linear_f1_pvr_frag), [3] = GFX_CODE(linear_f3_pvr_frag), [4] = GFX_CODE(linear_f4_pvr_frag), [5] = GFX_CODE(linear_f5_pvr_frag), [7] = GFX_CODE(linear_f7_pvr_frag), [9] = GFX_CODE(linear_f9_pvr_frag), [11] = GFX_CODE(linear_f11_pvr_frag), [13] = GFX_CODE(linear_f13_pvr_frag), [15] = GFX_CODE(linear_f15_pvr_frag), [17] = GFX_CODE(linear_f17_pvr_frag), [19] = GFX_CODE(linear_f19_pvr_frag), [21] = GFX_CODE(linear_f21_pvr_frag), [23] = GFX_CODE(linear_f23_pvr_frag) },
+	};
 	bool programs = true;
 	for (unsigned v = 0; v < GPU_VARIANTS; ++v) {
 		if (!fragments[0][v].size) {
@@ -199,7 +232,10 @@ struct Gpu* gpuCreate(GfxDevice* device, int scale, char* error, size_t errorSiz
 		G->polygons[v] = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = vertex, .fragment = fragments[G->linearDepth][v],
 		                                                                  .bindings = { GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_UNIFORM },
 		                                                                  .constantBytes = sizeof(struct Constants), .specs = 3, .name = "arqDC polygons" });
-		programs &= G->polygons[v] != NULL;
+		G->fastPolygons[v] = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = vertex, .fragment = fastFragments[G->linearDepth][v],
+		                                                                      .bindings = { GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_UNIFORM },
+		                                                                      .constantBytes = sizeof(struct Constants), .specs = 3, .name = "arqDC polygons (fast)" });
+		programs &= G->polygons[v] != NULL && G->fastPolygons[v] != NULL;
 	}
 	G->volumes = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = vertex, .fragment = G->linearDepth ? (struct GfxCode) GFX_CODE(linear_volume_frag) : (struct GfxCode) GFX_CODE(volume_frag),
 	                                                              .constantBytes = sizeof(struct Constants), .name = "arqDC modifier volumes" });
@@ -249,8 +285,9 @@ void gpuDestroy(struct Gpu* G) {
 			gfxDestroyTexture(D, textures[i]);
 		}
 	}
-	GfxProgram* programs[2 + GPU_VARIANTS] = { G->volumes, G->fill };
+	GfxProgram* programs[2 + 2 * GPU_VARIANTS] = { G->volumes, G->fill };
 	memcpy(&programs[2], G->polygons, sizeof(G->polygons));
+	memcpy(&programs[2 + GPU_VARIANTS], G->fastPolygons, sizeof(G->fastPolygons));
 	for (unsigned i = 0; i < sizeof(programs) / sizeof(programs[0]); ++i) {
 		if (programs[i]) {
 			gfxDestroyProgram(D, programs[i]);
@@ -487,8 +524,9 @@ static void specialize(struct Gpu* G, struct GfxState* state, uint8_t variant, u
 	state->specs[1] = textured ? tcw & 0xFE000000u : 0;
 	state->specs[2] = 1u | (textured && (isp & (1u << 24)) ? 2u : 0) | flags << 4 | (pass == 1 ? 0x100u : 0) | (textured && G->fastFiltering ? 0x200u : 0);
 	struct GfxLayout layout = { { GFX_FORMAT_RGBA8 }, G->linearDepth ? GFX_FORMAT_DEPTH32F_STENCIL : GFX_FORMAT_DEPTH_STENCIL, 1 };
-	if (!gfxPrepared(G->device, G->polygons[variant], state, &layout)) {
-		gfxPrepare(G->device, G->polygons[variant], state, &layout);
+	GfxProgram* program = G->fastShading ? G->fastPolygons[variant] : G->polygons[variant];
+	if (!gfxPrepared(G->device, program, state, &layout)) {
+		gfxPrepare(G->device, program, state, &layout);
 		state->specs[0] = state->specs[1] = state->specs[2] = 0;
 	}
 }
@@ -700,6 +738,10 @@ void gpuSetFastFiltering(struct Gpu* G, bool fast) {
 	G->fastFiltering = fast;
 }
 
+void gpuSetFastShading(struct Gpu* G, bool fast) {
+	G->fastShading = fast;
+}
+
 // pvr.glsl's with ARQ_DC_LINEAR_DEPTH: Z times 2^-64
 static float linearDepthOf(float z) {
 	return z > 0 ? ldexpf(z, -64) : 0;
@@ -814,14 +856,14 @@ bool gpuRender(void* user, struct DC* dc) {
 			gfxDraw(D, 3, 0);
 			continue;
 		}
-		gfxUse(D, B->kind == DRAW_VOLUMES ? G->volumes : G->polygons[B->variant], &B->state);
+		gfxUse(D, B->kind == DRAW_VOLUMES ? G->volumes : (G->fastShading ? G->fastPolygons : G->polygons)[B->variant], &B->state);
 		if (!sent || k.pass != B->pass) {
 			k.pass = B->pass;
 			gfxConstants(D, &k, sizeof(k));
 			sent = true;
 		}
 		if (B->kind == DRAW_POLYGONS) {
-			gfxBindTexture(D, 0, B->texture, (struct GfxSampler) { G->fastFiltering ? GFX_LINEAR : GFX_NEAREST, GFX_CLAMP, GFX_CLAMP });
+			gfxBindTexture(D, 0, B->texture, (struct GfxSampler) { G->fastFiltering || G->fastShading ? GFX_LINEAR : GFX_NEAREST, GFX_CLAMP, GFX_CLAMP });
 			gfxBindTexture(D, 1, G->palette, (struct GfxSampler) { 0 });
 			gfxBindBuffer(D, 2, uniforms, sizeof(struct Registers));
 		}

@@ -38,6 +38,9 @@ const uint F_PUNCH_THROUGH = 1u, F_SHADOW = 2u, F_VOLUMES = 4u, F_BACKGROUND = 8
 // general one does.
 const uint S_ON = 1u, S_OFFSET = 2u, S_AREA = 0x100u, S_FAST = 0x200u;
 const uint TSP_SPECIAL = 0x00FFE0C0u, TCW_SPECIAL = 0xFE000000u;
+#ifndef V_FAST
+#define V_FAST 0
+#endif
 layout(constant_id = 0) const uint SPEC_TSP = 0u;
 layout(constant_id = 1) const uint SPEC_TCW = 0u;
 layout(constant_id = 2) const uint SPEC_MORE = 0u;
@@ -184,6 +187,54 @@ uint fogTable(float z) {
 	return uint(here + (d >= 0 ? d / 16 : -(-d / 16)));
 }
 
+// ---- Fast shading (gpu.c's gpuSetFastShading): the same steps in floats, the GPU's own bilinear filter
+// where the four texels are inside the level and a float one elsewhere, no TSP offset. Off by default;
+// a shade different now and then, for the handhelds whose GPUs the exact steps keep busy.
+
+// A texel of the level, its channels 0 to 1 (blue, green, red, alpha), from the palette for one
+vec4 fastTexel(uint u, uint v, bool mip) {
+	ivec2 at = ivec2(u, v);
+	if (mip && level > 0u) {
+		at += ivec2(w, w - (w >> (level - 1u)));
+	}
+	vec4 t = texelFetch(tex, at, 0).bgra;
+	if (V_KIND == 1) {
+		uvec2 i = uvec2(t.xy * 255.0 + 0.5);
+		return texelFetch(palette, ivec2(i.x | (i.y & 3u) << 8, 0), 0).bgra;
+	}
+	return t;
+}
+
+vec4 fastFiltered(float u, float v, bool bilinear, bool mip) {
+	if (V_KIND == 2) {
+		return vec4(filtered(u, v, bilinear)) / 255.0;
+	}
+	uint lw = max(w >> level, 1u), lh = max(h >> level, 1u);
+	bool clampU = (tsp & (1u << 16)) != 0u, clampV = (tsp & (1u << 15)) != 0u, flipU = (tsp & (1u << 18)) != 0u, flipV = (tsp & (1u << 17)) != 0u;
+	float fu = u * float(lw), fv = v * float(lh);
+	fu = isnan(fu) ? 0.0 : clamp(fu, -1e9, 1e9);
+	fv = isnan(fv) ? 0.0 : clamp(fv, -1e9, 1e9);
+	if (!bilinear) {
+		return fastTexel(wrap(int(floor(fu + 1.0 / 1024.0)), lw, clampU, flipU), wrap(int(floor(fv + 1.0 / 1024.0)), lh, clampV, flipV), mip);
+	}
+	if ((r.misc.w & 4u) != 0u) {
+		fu -= 0.5;
+		fv -= 0.5;
+	}
+	float iu = floor(fu), iv = floor(fv);
+	if (V_KIND == 0 && iu >= 0.0 && iv >= 0.0 && iu + 1.0 < float(lw) && iv + 1.0 < float(lh)) {
+		vec2 at = vec2(fu, fv) + 0.5;
+		if (mip && level > 0u) {
+			at += vec2(float(w), float(w - (w >> (level - 1u))));
+		}
+		return textureLod(tex, at / vec2(textureSize(tex, 0)), 0.0).bgra;
+	}
+	float wu = fu - iu, wv = fv - iv;
+	uint u0 = wrap(int(iu), lw, clampU, flipU), u1 = wrap(int(iu) + 1, lw, clampU, flipU);
+	uint v0 = wrap(int(iv), lh, clampV, flipV), v1 = wrap(int(iv) + 1, lh, clampV, flipV);
+	return mix(mix(fastTexel(u0, v0, mip), fastTexel(u1, v0, mip), wu), mix(fastTexel(u0, v1, mip), fastTexel(u1, v1, mip), wu), wv);
+}
+
 void main() {
 	bool special = (SPEC_MORE & S_ON) != 0u;
 	uint flags = special ? (SPEC_MORE >> 4) & 15u : vMore.y;
@@ -202,7 +253,7 @@ void main() {
 	vec4 baseIn = vol ? vBase1 : vBase0, offsetIn = vol ? vOffset1 : vOffset0;
 	// (the derivatives here, where every pixel of the quad takes them)
 	vec2 dx = dFdx(uv), dy = dFdy(uv);
-	if (c.tsp != 0.0) {
+	if (V_FAST == 0 && c.tsp != 0.0) {
 		// Where the TSP samples: U, V and the colours times Z, and Z, are planes on the screen, so their
 		// derivatives take them there exactly. dFdy goes down the picture or up it (gfx's GL draws a
 		// window's picture upside down), as gl_FragCoord's y says.
@@ -216,6 +267,79 @@ void main() {
 		offsetIn = (f + df * c.tsp) / z;
 	}
 	float u = uv.x, v = uv.y;
+#if V_FAST
+	{
+		vec4 fb = clamp(baseIn, 0.0, 1.0), fo = offset ? clamp(offsetIn, 0.0, 1.0) : vec4(0.0);
+		if ((tsp & (1u << 20)) == 0u) {
+			fb.w = 1.0;
+		}
+		if (area && (flags & F_SHADOW) != 0u && !volumes) {
+			float scale = float(r.misc.y & 255u) / 256.0;
+			fb.xyz *= scale;
+			fo.xyz *= scale;
+		}
+		vec4 fc = fb;
+		if (textured) {
+			bump = packed(colourOf(fo));
+			w = 8u << ((tsp >> 3) & 7u);
+			h = 8u << (tsp & 7u);
+			level = 0u;
+			uint filtering = V_BILINEAR != 0 ? (tsp >> 13) & 3u : 0u, format = (tcw >> 27) & 7u;
+			bool mip = (tcw & 0x80000000u) != 0u && (format >= 5u || (tcw & 0x04000000u) == 0u);
+			float fraction = 0.0;
+			if (mip) {
+				float d = max(max(abs(dx.x) * float(w), abs(dx.y) * float(h)), max(abs(dy.x) * float(w), abs(dy.y) * float(h)));
+				d *= float((tsp >> 8) & 15u) / 4.0;
+				if (d > 1.0) {
+					int l = int(floor(log2(d)));
+					fraction = d / exp2(float(l)) - 1.0;
+					uint most = 3u + ((tsp >> 3) & 7u);
+					level = uint(l) > most ? most : uint(l);
+					fraction = uint(l) >= most ? 0.0 : fraction;
+				}
+			}
+			bool tri = filtering >= 2u && mip;
+			if (tri && filtering == 3u && level < 10u) {
+				++level;
+			}
+			vec4 t = fastFiltered(u, v, V_BILINEAR != 0, mip);
+			if (tri) {
+				t *= filtering == 2u ? 1.0 - fraction : fraction;
+			}
+			if ((tsp & (1u << 19)) != 0u) {
+				t.w = 1.0;
+			}
+			uint instruction = (tsp >> 6) & 3u;
+			vec3 x = instruction == 0u ? t.xyz : instruction == 2u ? mix(fb.xyz, t.xyz, t.w) : fb.xyz * t.xyz;
+			float a = instruction <= 1u ? t.w : instruction == 2u ? fb.w : fb.w * t.w;
+			fc = vec4(min(x + fo.xyz, vec3(1.0)), a);
+		}
+		if ((tsp & (1u << 21)) != 0u) {
+			fc = clamp(fc, vec4(unpacked(r.colours.z)) / 255.0, vec4(unpacked(r.colours.w)) / 255.0);
+		}
+		uint fog = (tsp >> 22) & 3u;
+		if (V_FOG != 0 && (fog == 0u || (fog == 1u && offset) || fog == 3u)) {
+			float f = fog == 1u ? fo.w : float(fogTable(z)) / 255.0;
+			vec3 colourOfFog = vec3(unpacked(fog == 1u ? r.colours.y : r.colours.x).xyz) / 255.0;
+			if (fog == 3u) {
+				fc = vec4(colourOfFog, f);
+			} else {
+				fc.xyz = mix(fc.xyz, colourOfFog, f);
+			}
+		}
+		if ((flags & F_PUNCH_THROUGH) != 0u) {
+			if (uint(fc.w * 255.0 + 0.5) < (r.misc.z & 255u)) {
+				discard;
+			}
+			fc.w = 1.0;
+		}
+		o = fc.zyxw;
+#ifndef ARQ_DC_LINEAR_DEPTH
+		gl_FragDepth = (flags & F_BACKGROUND) != 0u ? depthOf(c.background) : depthOf(gl_FragCoord.w);
+#endif
+		return;
+	}
+#endif
 	// the colours' channels, blue, green, red and alpha
 	uvec4 base = colourOf(baseIn), off = offset ? colourOf(offsetIn) : uvec4(0u);
 	bump = packed(off);
