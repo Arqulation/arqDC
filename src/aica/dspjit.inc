@@ -21,7 +21,8 @@
 struct AicaDspJit {
 	bool valid, off;
 	uint8_t* code;
-	void (*run)(struct AicaDsp* D, uint8_t* ram, const uint8_t* coef, const uint32_t* ring, struct AICA* A);
+	void (*run)(struct AicaDsp* D, uint8_t* ram, const uint8_t* coef, const uint32_t* ring, struct AICA* A,
+		const uint32_t* armWords);
 	uint8_t readAt;  // where the program leaves a read on its way (0xFF: none)
 	uint64_t runs, compiles;  // (ARQDC_STATS)
 };
@@ -36,17 +37,20 @@ enum {
 
 _Static_assert(offsetof(struct AicaDsp, temp) == 0, "TEMP first, for the host code");
 
-// A sound memory read (MRD) and write (MWT), as the steps make them.
-static uint32_t aicaDspJitRead(struct AICA* A, uint32_t at, uint32_t nofl) {
-	uint16_t v = (uint16_t) (A->ram[at] | A->ram[at + 1] << 8);
-	return (uint32_t) (nofl ? (int16_t) v * 256 : aicaDspUnpack(v));
+// The bit per sound RAM word the ARM's recompiler has code from (NULL without it): a sound memory write
+// (MWT) is compiled inline, with a call only when it lands on such a word.
+#ifndef AICA_ARM_WORDS
+#define AICA_ARM_WORDS(A) ((const uint32_t*) NULL)
+#endif
+
+// A sound memory write to a word the ARM's recompiler has code from, before the store.
+static void aicaDspJitCode(struct AICA* A, uint32_t at) {
+	AICA_RAM_WRITTEN(A, at, 2);
 }
 
-static void aicaDspJitWrite(struct AICA* A, uint32_t at, int32_t shifted, uint32_t nofl) {
-	uint16_t v = nofl ? (uint16_t) (shifted >> 8) : aicaDspPack(shifted);
-	AICA_RAM_WRITTEN(A, at, 2);
-	A->ram[at] = (uint8_t) v;
-	A->ram[at + 1] = (uint8_t) (v >> 8);
+// CLS wd, wn: the bits after the sign bit that equal it
+static void aicaDspCls(struct Emitter* e, int rd, int rn) {
+	emit32(e, 0x5AC01400 | (rn << 5) | rd);
 }
 
 #define ADJ(field) ((unsigned) offsetof(struct AicaDsp, field))
@@ -84,6 +88,7 @@ static bool aicaDspJitEmit(struct AicaDspJit* J, const struct AicaDsp* D) {
 	aStp(e, 25, 26, 64);
 	aStp(e, 27, 28, 80);
 	aStrX(e, 3, SP, 96);
+	aStrX(e, 5, SP, 104);
 	aStrX(e, 4, SP, 112);
 	aMovX(e, 19, 0);
 	aMovX(e, 20, 1);
@@ -207,23 +212,67 @@ static bool aicaDspJitEmit(struct AicaDspJit* J, const struct AicaDsp* D) {
 				aStr(e, 5, SP, 120);
 			}
 			if (p->mrd) {
+				// the sample at w9 in sound RAM (x20), as the interpreter reads it
+				if (p->nofl) {
+					aLdst(e, L_LDRSH, 0, 20, 9, L_UXTW);
+					aLslImm(e, 28, 0, 8);
+				} else {
+					// aicaDspUnpack(): sign, exponent and mantissa; an exponent of 12 or more is
+					// the mantissa less 2048 when negative, else the 24-bit number with the
+					// mantissa under the sign and its complement, shifted right by the exponent
+					aLdst(e, L_LDRH, 0, 20, 9, L_UXTW);
+					aLsrImm(e, 1, 0, 15);
+					aUbfx(e, 2, 0, 11, 4);
+					aUbfx(e, 3, 0, 0, 11);
+					aLslImm(e, 16, 1, 23);
+					aLogicImm(e, A_EOR_IMM, 17, 1, 1);
+					aDp(e, A_ORR, 16, 16, 17, S_LSL, 22);
+					aDp(e, A_ORR, 16, 16, 3, S_LSL, 11);
+					aicaDspSbfx(e, 16, 16, 0, 24);
+					aDp(e, A_ASRV, 16, 16, 2, S_LSL, 0);
+					aDp(e, A_SUB, 17, 3, 1, S_LSL, 11);
+					aDpImm(e, A_SUBS_IMM, ZR, 2, 12);
+					aCsel(e, 28, 17, 16, C_HS);
+				}
+				pending = i + 2;
+			}
+			if (p->mwt) {
+				// a word the ARM's code came from is the recompiler's to know of first
+				aLdrX(e, 1, SP, 104);
+				uint8_t* none = emitSite(e, 0xB4000000 | 1);  // CBZ x1
+				aLsrImm(e, 2, 9, 2);
+				aLsrImm(e, 3, 2, 5);
+				aLdst(e, L_LDR, 3, 1, 3, L_UXTW | 0x1000);
+				aDp(e, A_LSRV, 3, 3, 2, S_LSL, 0);
+				uint8_t* clear = aTbz(e, 3, 0, NULL);
 				aStr(e, 9, SP, 124);
 				aLdrX(e, 0, SP, 112);
 				aMov(e, 1, 9);
-				aMovImm(e, 2, p->nofl);
-				aicaDspCall(e, (const void*) aicaDspJitRead);
-				aMov(e, 28, 0);
-				pending = i + 2;
-				if (p->mwt) {
-					aLdr(e, 9, SP, 124);
+				aicaDspCall(e, (const void*) aicaDspJitCode);
+				aLdr(e, 9, SP, 124);
+				patchHere(e, none);
+				patchHere(e, clear);
+				// as aicaDspPack() (or the top 16 bits with NOFL), into the halfword at w9
+				aLdr(e, 5, SP, 120);
+				if (p->nofl) {
+					aAsrImm(e, 0, 5, 8);
+				} else {
+					aUbfx(e, 1, 5, 0, 24);
+					aLslImm(e, 2, 1, 8);
+					aicaDspCls(e, 2, 2);
+					aMovImm(e, 3, 12);
+					aDpImm(e, A_SUBS_IMM, ZR, 2, 12);
+					aCsel(e, 2, 2, 3, C_LO);
+					aDp(e, A_LSLV, 3, 1, 2, S_LSL, 0);
+					aUbfx(e, 3, 3, 11, 11);
+					aUbfx(e, 4, 1, 0, 11);
+					aDpImm(e, A_SUBS_IMM, ZR, 2, 12);
+					aCsel(e, 3, 4, 3, C_EQ);
+					aLsrImm(e, 4, 1, 23);
+					aDp(e, A_ORR, 0, 3, 2, S_LSL, 11);
+					aDp(e, A_ORR, 0, 0, 4, S_LSL, 15);
 				}
-			}
-			if (p->mwt) {
-				aLdrX(e, 0, SP, 112);
-				aMov(e, 1, 9);
-				aLdr(e, 2, SP, 120);
-				aMovImm(e, 3, p->nofl);
-				aicaDspCall(e, (const void*) aicaDspJitWrite);
+				aLdst(e, L_STRH, 0, 20, 9, L_UXTW);
 			}
 		}
 	}
@@ -245,7 +294,8 @@ static bool aicaDspJitEmit(struct AicaDspJit* J, const struct AicaDsp* D) {
 		return false;
 	}
 	__builtin___clear_cache((char*) J->code, (char*) e->p);
-	J->run = (void (*)(struct AicaDsp*, uint8_t*, const uint8_t*, const uint32_t*, struct AICA*)) (void*) J->code;
+	J->run = (void (*)(struct AicaDsp*, uint8_t*, const uint8_t*, const uint32_t*, struct AICA*, const uint32_t*))
+		(void*) J->code;
 	return true;
 }
 #undef ADJ
@@ -294,7 +344,7 @@ static bool aicaDspJitRun(struct AicaDspJit* J, struct AICA* A, uint32_t ringMas
 	}
 	++J->runs;
 	uint32_t ring[3] = { ringMask, base, A->ramMask & ~1u };
-	J->run(D, A->ram, &A->regs[AICA_COEF], ring, A);
+	J->run(D, A->ram, &A->regs[AICA_COEF], ring, A, AICA_ARM_WORDS(A));
 	D->readAt = J->readAt;
 	return true;
 }

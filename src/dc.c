@@ -113,6 +113,7 @@ static void dcDspDecoded(struct AICA* A);
 #define AICA_DSP_DECODED(A) dcDspDecoded(A)
 #include "aica/aica.inc"
 #include "aica/armjit.inc"
+#define AICA_ARM_WORDS(A) (DC_OF_AICA(A)->armJit ? (const uint32_t*) DC_OF_AICA(A)->armJit->words : NULL)
 #include "aica/dspjit.inc"
 
 // The ARM from blocks while the recompiler is on
