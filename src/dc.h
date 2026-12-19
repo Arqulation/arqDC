@@ -69,6 +69,7 @@ struct DC {
 	// and the UTLB searches its compiled code made that MMUCR's URC hasn't counted yet
 	// The AICA's ARM run from blocks while the recompiler is on (aica/armjit.inc)
 	struct AicaJit* armJit;
+	struct AicaDspJit* dspJit;
 	uint32_t* jitMmuMap;
 	uint32_t utlbSearches;
 	void* hostStack;

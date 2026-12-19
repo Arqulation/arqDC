@@ -44,6 +44,13 @@
 #ifndef AICA_ARM_RUN
 #define AICA_ARM_RUN(A, stop) false
 #endif
+// The DSP's steps for a sample run elsewhere (true), and MPRO decoded again
+#ifndef AICA_DSP_RUN
+#define AICA_DSP_RUN(A, ringMask, base) false
+#endif
+#ifndef AICA_DSP_DECODED
+#define AICA_DSP_DECODED(A) ((void) 0)
+#endif
 #ifndef AICA_MIDI_OUT
 #define AICA_MIDI_OUT(A, byte) ((void) (A), (void) (byte))
 #endif

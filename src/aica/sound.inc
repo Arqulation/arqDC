@@ -473,6 +473,7 @@ static void aicaDspDecode(struct AICA* A) {
 		}
 	}
 	D->changed = false;
+	AICA_DSP_DECODED(A);
 }
 
 // The sound memory's 16-bit floating format, to and from 24 bits: a sign, a 4-bit exponent (the bits
@@ -517,7 +518,7 @@ static void aicaDspRun(struct AICA* A) {
 		return;
 	}
 	uint32_t ring = aicaReg(A, AICA_RING), ringMask = (0x2000u << (ring >> 13 & 3)) - 1, base = (ring & 0xFFF) << 11;
-	for (unsigned i = 0; i < D->steps; ++i) {
+	for (unsigned i = AICA_DSP_RUN(A, ringMask, base) ? D->steps : 0; i < D->steps; ++i) {
 		const struct AicaDspStep* p = &D->step[i];
 		if (i >= D->readAt) {
 			D->readData = D->readNext;

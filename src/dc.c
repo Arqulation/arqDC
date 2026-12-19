@@ -107,8 +107,13 @@ static void dcArmRegStored(struct AICA* A);
 #define AICA_ARM_JUMPED(A) dcArmJumped(A)
 #define AICA_RAM_WRITTEN(A, at, size) dcAicaWritten(A, at, size)
 #define AICA_ARM_REG_STORED(A) dcArmRegStored(A)
+static bool dcDspRun(struct AICA* A, uint32_t ringMask, uint32_t base);
+static void dcDspDecoded(struct AICA* A);
+#define AICA_DSP_RUN(A, ringMask, base) dcDspRun(A, ringMask, base)
+#define AICA_DSP_DECODED(A) dcDspDecoded(A)
 #include "aica/aica.inc"
 #include "aica/armjit.inc"
+#include "aica/dspjit.inc"
 
 // The ARM from blocks while the recompiler is on
 static bool dcArmRun(struct AICA* A, uint64_t stop) {
@@ -135,6 +140,22 @@ static void dcArmJumped(struct AICA* A) {
 
 static inline void dcAicaWritten(struct AICA* A, uint32_t at, unsigned size) {
 	aicaJitCheck(DC_OF_AICA(A)->armJit, at, size);
+}
+
+// The DSP's program from host code while the recompiler is on
+static bool dcDspRun(struct AICA* A, uint32_t ringMask, uint32_t base) {
+	struct DC* dc = DC_OF_AICA(A);
+	if (!dc->jit) {
+		return false;
+	}
+	if (!dc->dspJit) {
+		dc->dspJit = aicaDspJitCreate();
+	}
+	return aicaDspJitRun(dc->dspJit, A, ringMask, base);
+}
+
+static void dcDspDecoded(struct AICA* A) {
+	aicaDspJitChanged(DC_OF_AICA(A)->dspJit);
 }
 
 static void dcArmRegStored(struct AICA* A) {
@@ -998,6 +1019,7 @@ void dcDestroy(struct DC* dc) {
 	if (dc) {
 		jitDeinit(dc);
 		aicaJitDestroy(dc->armJit);
+		aicaDspJitDestroy(dc->dspJit);
 		free(dc->elanRam);
 		free(dc->holly.vramB);
 		free(dc->core.polys);
@@ -1241,6 +1263,7 @@ bool dcStateLoad(struct DC* dc, const void* data, size_t size) {
 	dc->aica.regTraceUser = regTraceUser;
 	aicaDecodedClear(&dc->aica);
 	aicaJitFlush(dc->armJit);
+	aicaDspJitChanged(dc->dspJit);
 	aicaArm_Loaded(&dc->aica);
 	p = dcTake(p, &dc->gdrom, sizeof(dc->gdrom));
 	gdromLoaded(&dc->gdrom);  // (checked too: one crafted could index past its buffer)
