@@ -319,6 +319,61 @@ static void emitRamGuard(struct Emitter* e, int size, uint8_t** toSlow, int* slo
 	}
 }
 
+// A longword read in P4 (w0 = the address, aligned): TCNT0-2 (H'FFD8000C, H'FFD80018, H'FFD80024) of a
+// channel that counts read as sh4P4Read() reads them, brought up to date as sh4TimerSync() does it when
+// the count doesn't pass 0; anything else, or a count that would, jumps the slow way with w0 as it was.
+// (A game that times itself by polling TCNT reads it hundreds of thousands of times a second.) Uses w1-w4,
+// x16 and x17.
+static void emitTcntRead(struct Emitter* e, uint8_t** toSlow, int* slowCount) {
+	uint32_t const tmu = OFF(cpu.tmu);
+	uint32_t const since = (uint32_t) offsetof(struct SH4Timer, since);
+	uint32_t const tcnt = (uint32_t) offsetof(struct SH4Timer, tcnt);
+	uint32_t const tcr = (uint32_t) offsetof(struct SH4Timer, tcr);
+	_Static_assert(sizeof(struct SH4Timer) == 24, "the channels are 24 bytes apart");
+	// w2 = the offset from TCNT0, w4 = the channel (offset / 12, checked)
+	aMovImm(e, 2, 0xFFD8000C);
+	aDp(e, A_SUB, 2, 0, 2, S_LSL, 0);
+	aDpImm(e, A_SUBS_IMM, ZR, 2, 24);
+	toSlow[(*slowCount)++] = aBcond(e, C_HI, NULL);
+	aMovImm(e, 3, 0xAAAB);
+	aMadd(e, 4, 2, 3, ZR);
+	aLsrImm(e, 4, 4, 19);
+	aDp(e, A_ADD, 3, 4, 4, S_LSL, 1);
+	aDp(e, A_SUBS, ZR, 2, 3, S_LSL, 2);
+	toSlow[(*slowCount)++] = aBcond(e, C_NE, NULL);
+	// x2 = the channel's struct SH4Timer
+	fieldAddress(e, 2, tmu);
+	aDp(e, A_ADD | W64, 2, 2, 3, S_LSL, 3);
+	// counting: TSTR's bit, and a TPSC of 0-4 (sh4TimerCounting())
+	loadField(e, 3, OFF(cpu.tstr), 1);
+	aDp(e, A_LSRV, 3, 3, 4, S_LSL, 0);
+	toSlow[(*slowCount)++] = aTbz(e, 3, 0, NULL);
+	aLdrh(e, 3, 2, tcr);
+	aLogicImm(e, A_AND_IMM, 3, 3, 7);
+	aDpImm(e, A_SUBS_IMM, ZR, 3, 4);
+	toSlow[(*slowCount)++] = aBcond(e, C_HI, NULL);
+	// x4 = the period (sh4TimerPeriod()), x16 = the cycles since `since`, x3 = the counts in them
+	loadField(e, 4, OFF(cpu.peripheralClocks), 4);
+	aDp(e, A_ADD, 3, 3, 3, S_LSL, 0);
+	aDpImm(e, A_ADD_IMM, 3, 3, 2);
+	aDp(e, A_LSLV | W64, 4, 4, 3, S_LSL, 0);
+	aSxtw(e, 16, R_CYC);
+	loadField(e, 17, OFF(cpu.nextEvent), 8);
+	aDp(e, A_ADD | W64, 16, 16, 17, S_LSL, 0);
+	aLdrX(e, 17, 2, since);
+	aDp(e, A_SUB | W64, 16, 16, 17, S_LSL, 0);
+	emit32(e, 0x9AC00800 | (4u << 16) | (16u << 5) | 3u);  // UDIV x3, x16, x4
+	// past 0: the slow way
+	aLdr(e, 1, 2, tcnt);
+	aDp(e, A_SUBS | W64, ZR, 3, 1, S_LSL, 0);
+	toSlow[(*slowCount)++] = aBcond(e, C_HI, NULL);
+	emit32(e, 0x9B000000 | (4u << 16) | (17u << 10) | (3u << 5) | 17u);  // MADD x17, x3, x4, x17
+	aStrX(e, 17, 2, since);
+	aDp(e, A_SUB, 0, 1, 3, S_LSL, 0);
+	aStr(e, 0, 2, tcnt);
+	aRet(e);
+}
+
 static uint8_t* emitMemRoutine(struct Jit* jit, struct Emitter* e, int kind, bool user) {
 	uint8_t* start = e->p;
 	if (user) {
@@ -328,8 +383,9 @@ static uint8_t* emitMemRoutine(struct Jit* jit, struct Emitter* e, int kind, boo
 	}
 	bool store = kind >= MEM_STORE32;
 	int size = accessSize(kind);
-	uint8_t* toSlow[8];
+	uint8_t* toSlow[16];
 	int slowCount = 0;
+	uint8_t* toP4 = NULL;
 	if (size > 1) {
 		aLogicImm(e, A_ANDS_IMM, ZR, 0, (uint32_t) (size - 1));
 		toSlow[slowCount++] = aBcond(e, C_NE, NULL);
@@ -343,7 +399,11 @@ static uint8_t* emitMemRoutine(struct Jit* jit, struct Emitter* e, int kind, boo
 	}
 	aLsrImm(e, 2, 0, 29);
 	aDpImm(e, A_SUBS_IMM, ZR, 2, 7);
-	toSlow[slowCount++] = aBcond(e, C_EQ, NULL);
+	if (kind == MEM_LOAD32) {
+		toP4 = aBcond(e, C_EQ, NULL);
+	} else {
+		toSlow[slowCount++] = aBcond(e, C_EQ, NULL);
+	}
 	aUbfx(e, 2, 0, 26, 3);
 	aDpImm(e, A_SUBS_IMM, ZR, 2, 3);
 	uint8_t* toRam = aBcond(e, C_EQ, NULL);
@@ -404,6 +464,10 @@ static uint8_t* emitMemRoutine(struct Jit* jit, struct Emitter* e, int kind, boo
 		fieldAddress(e, 3, OFF(cpu.sq));
 		aLdst(e, L_STR, 1, 3, 2, L_UXTW);
 		aRet(e);
+	}
+	if (toP4) {
+		patchHere(e, toP4);
+		emitTcntRead(e, toSlow, &slowCount);
 	}
 	for (int i = 0; i < slowCount; ++i) {
 		patchHere(e, toSlow[i]);
@@ -589,6 +653,13 @@ struct Compiler {
 	// time, flipped by each FSCHG; not after an FPSCR load) and set; and whether the code since the last
 	// way it could change has checked it
 	bool szKnown[MAX_BLOCK_INSTS + 1], szSet[MAX_BLOCK_INSTS + 1], szChecked;
+	// What each of R0-R15 is known to be a multiple of (as a power of 2, 0-3) since the block was
+	// entered: an access through the fast map that went on (a misaligned one never does) shows its
+	// base aligned, until an instruction changes the register otherwise. An access whose address is
+	// known aligned leaves its check out; alignOk says so for the one being compiled. (Not in a careful
+	// copy, entered at any instruction.)
+	uint8_t align[16];
+	bool alignOk;
 	// Cycles counted but not yet added to w20.
 	int pending;
 	// Instructions before this one were compiled with an earlier one (a division's steps, divRun()).
@@ -1267,7 +1338,7 @@ static int emitFastAccess(struct Compiler* c, const struct Inst* in, int kind, i
 	slow->check = memStatic(c, in);
 	slow->after = NULL;
 	c->lastSlow = slow;
-	if (size > 1) {
+	if (size > 1 && !c->alignOk) {
 		aLogicImm(e, A_ANDS_IMM, ZR, 0, (uint32_t) (size - 1));
 		slow->sites[slow->siteCount++] = aBcond(e, C_NE, NULL);
 	}
@@ -1325,8 +1396,10 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 		}
 		return;
 	}
-	// The address into w0, a store's value into w1; base: the register the address comes from.
+	// The address into w0, a store's value into w1; base: the register the address comes from, and
+	// offset what is added to it (when base is the address's only register).
 	int base = -1;
+	int32_t offset = 0;
 	switch (in->id) {
 	case SH4_OP_MOVBS:
 	case SH4_OP_MOVWS:
@@ -1353,6 +1426,7 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 	case SH4_OP_MOVWM:
 	case SH4_OP_MOVLM:
 		base = n;
+		offset = -(int32_t) in->size;
 		aDpImm(e, A_SUB_IMM, 0, rn, (unsigned) in->size);
 		aMov(e, 1, rm);
 		break;
@@ -1361,6 +1435,7 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 	case SH4_OP_STSMMACL:
 	case SH4_OP_STSMPR:
 		base = n;
+		offset = -4;
 		aDpImm(e, A_SUB_IMM, 0, rn, 4);
 		loadField(e, 1, systemField(in->id), 4);
 		break;
@@ -1374,11 +1449,13 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 	case SH4_OP_MOVBS4:
 	case SH4_OP_MOVWS4:
 		base = m;
+		offset = in->imm;
 		aAddImm(e, 0, rm, in->imm, 16);
 		aMov(e, 1, r0);
 		break;
 	case SH4_OP_MOVLS4:
 		base = n;
+		offset = in->imm;
 		aAddImm(e, 0, rn, in->imm, 16);
 		aMov(e, 1, rm);
 		break;
@@ -1386,6 +1463,7 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 	case SH4_OP_MOVWL4:
 	case SH4_OP_MOVLL4:
 		base = m;
+		offset = in->imm;
 		aAddImm(e, 0, rm, in->imm, 16);
 		break;
 	case SH4_OP_MOVBS0:
@@ -1437,7 +1515,16 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 			dest = r0;
 			break;
 		}
+		// (the base register is a multiple of the size when the address is one, the offset being one)
+		int lg = in->size == 4 ? 2 : in->size == 2 ? 1 : 0;
+		// (a delay slot, compiled for each way its branch goes, learns nothing for the other)
+		bool track = !c->careful && base >= 0 && !(offset & (in->size - 1));
+		c->alignOk = track && c->align[base] >= lg;
 		into = emitFastAccess(c, in, kind, dest);
+		c->alignOk = false;
+		if (track && !in->slot && c->align[base] < lg) {
+			c->align[base] = (uint8_t) lg;
+		}
 	} else if (base == 15 && in->size == 4 && !c->block->user && !c->mmu) {
 		// Through the stack pointer, which points into RAM: inline when it lands there aligned and,
 		// for a store, misses compiled code; otherwise through the memory routine out of line.
@@ -2473,6 +2560,61 @@ static void emitOne(struct Compiler* c, const struct Inst* in, int index) {
 	}
 }
 
+// What an instruction leaves R0-R15 known to be multiples of (Compiler.align), after any access it
+// made has noted its base. One not listed may change any of them as far as this knows.
+static void alignAfter(struct Compiler* c, const struct Inst* in) {
+	uint8_t* al = c->align;
+	int n = in->n, m = in->m;
+	uint8_t lg = in->size == 4 ? 2 : in->size == 2 ? 1 : 0;
+	switch (in->id) {
+	// R0-R15 as they were
+	case SH4_OP_CMPEQ: case SH4_OP_CMPHS: case SH4_OP_CMPGE: case SH4_OP_CMPHI: case SH4_OP_CMPGT:
+	case SH4_OP_TST: case SH4_OP_CMPPZ: case SH4_OP_CMPPL: case SH4_OP_CMPIM: case SH4_OP_TSTI:
+	case SH4_OP_NOP: case SH4_OP_CLRT: case SH4_OP_SETT:
+	case SH4_OP_MOVBS: case SH4_OP_MOVWS: case SH4_OP_MOVLS: case SH4_OP_MOVCAL:
+	case SH4_OP_MOVBS4: case SH4_OP_MOVWS4: case SH4_OP_MOVLS4:
+	case SH4_OP_MOVBS0: case SH4_OP_MOVWS0: case SH4_OP_MOVLS0:
+	case SH4_OP_MOVBSG: case SH4_OP_MOVWSG: case SH4_OP_MOVLSG:
+		return;
+	case SH4_OP_MOV:
+		al[n] = al[m];
+		return;
+	case SH4_OP_ADD:
+	case SH4_OP_SUB:
+		al[n] = al[n] < al[m] ? al[n] : al[m];
+		return;
+	case SH4_OP_ADDI: {
+		uint8_t k = in->imm ? (uint8_t) __builtin_ctz((uint32_t) in->imm) : 3;
+		al[n] = al[n] < k ? al[n] : k;
+		return;
+	}
+	// a load's register: anything
+	case SH4_OP_MOVBL: case SH4_OP_MOVWL: case SH4_OP_MOVLL: case SH4_OP_MOVLL4:
+	case SH4_OP_MOVBL0: case SH4_OP_MOVWL0: case SH4_OP_MOVLL0: case SH4_OP_MOVI:
+	case SH4_OP_MOVWPC: case SH4_OP_MOVLPC:
+		al[n] = 0;
+		return;
+	case SH4_OP_MOVBL4: case SH4_OP_MOVWL4: case SH4_OP_MOVBLG: case SH4_OP_MOVWLG: case SH4_OP_MOVLLG:
+		al[0] = 0;
+		return;
+	// the base moved by the size; then the loaded register, which may be the base
+	case SH4_OP_MOVBP: case SH4_OP_MOVWP: case SH4_OP_MOVLP:
+		al[m] = al[m] < lg ? al[m] : lg;
+		al[n] = 0;
+		return;
+	case SH4_OP_MOVBM: case SH4_OP_MOVWM: case SH4_OP_MOVLM:
+		al[n] = al[n] < lg ? al[n] : lg;
+		return;
+	case SH4_OP_STCMGBR: case SH4_OP_STSMMACH: case SH4_OP_STSMMACL: case SH4_OP_STSMPR:
+	case SH4_OP_LDCMGBR: case SH4_OP_LDSMMACH: case SH4_OP_LDSMMACL: case SH4_OP_LDSMPR:
+		al[n] = al[n] < 2 ? al[n] : 2;
+		return;
+	default:
+		memset(al, 0, sizeof(c->align));
+		return;
+	}
+}
+
 // Emits one instruction with what surrounds it: the entry point a careful copy needs before it, the
 // check, and the cycle counting after it. A delay slot goes with its branch.
 static void emitInst(struct Compiler* c, int index) {
@@ -2484,6 +2626,7 @@ static void emitInst(struct Compiler* c, int index) {
 	if (index == 0 || c->careful) {
 		c->fdClear = false;
 		c->szChecked = false;
+		memset(c->align, 0, sizeof(c->align));
 	}
 
 	if (c->careful) {
@@ -2494,6 +2637,10 @@ static void emitInst(struct Compiler* c, int index) {
 		emitCheck(c, index, ahead(c, index));
 	}
 	emitOne(c, in, index);
+	alignAfter(c, in);
+	if (in->delayed && index + 1 < c->count) {
+		alignAfter(c, &c->insts[index + 1]);
+	}
 	if (in->kind == I_SYSTEM || in->kind == I_EXEC || in->kind == I_STEP) {
 		c->fdClear = false;
 		c->szChecked = false;
