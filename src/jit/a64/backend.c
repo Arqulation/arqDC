@@ -1555,6 +1555,15 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 		}
 		break;
 	case SH4_OP_FDIV:
+		if (c->dc->leanFloat) {
+			mask = SH4_FPSCR_PR;
+			break;
+		}
+		mask = SH4_FPSCR_PR | SH4_FPSCR_RM | 0x1Fu << SH4_FPSCR_ENABLE_SHIFT;
+		if ((fpscr & SH4_FPSCR_RM) > 1) {
+			return false;
+		}
+		break;
 	case SH4_OP_FMAC:
 	case SH4_OP_FSQRT:
 	case SH4_OP_FSRRA:
@@ -1670,6 +1679,67 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 		storeField(e, 0, OFF(cpu.regs.fpscr), 4);
 		aDp(e, A_SUBS, ZR, 2, 3, S_LSL, 0);
 		aCset(e, R_T, in->id == SH4_OP_FCMPEQ ? C_EQ : C_GT);
+		return true;
+	}
+	if (in->id == SH4_OP_FDIV) {
+		// A normal number by a normal number: the quotient rounded to double and then to single is
+		// rounded once to single (53 bits being at least twice 24 and 2 more), and exact if it
+		// times the divisor (exact in double) is the dividend; toward zero, one less in its last
+		// place if that product's magnitude is the larger. A result that isn't a normal number, a
+		// zero divisor and the rest to the helper; a zero dividend as sh4ArithS() works it.
+		loadField(e, 0, FR(n), 4);
+		loadField(e, 1, FR(m), 4);
+		aFmovSW(e, 0, 0);
+		aFmovSW(e, 1, 1);
+		aUbfx(e, 2, 0, 23, 8);
+		aUbfx(e, 3, 1, 23, 8);
+		aDpImm(e, A_SUB_IMM, 4, 3, 1);
+		aDpImm(e, A_SUBS_IMM, ZR, 4, 253);
+		fail[(*failCount)++] = aBcond(e, C_HI, NULL);
+		aDpImm(e, A_SUB_IMM, 4, 2, 1);
+		aDpImm(e, A_SUBS_IMM, ZR, 4, 253);
+		uint8_t* odd = aBcond(e, C_HI, NULL);
+		aFcvtDS(e, 0, 0);
+		aFcvtDS(e, 1, 1);
+		aFpD(e, A_FDIV_D, 2, 0, 1);
+		aFcvtSD(e, 3, 2);
+		aFmovWS(e, 0, 3);
+		aUbfx(e, 2, 0, 23, 8);
+		aDpImm(e, A_SUB_IMM, 2, 2, 1);
+		aDpImm(e, A_SUBS_IMM, ZR, 2, 253);
+		fail[(*failCount)++] = aBcond(e, C_HI, NULL);
+		aFcvtDS(e, 3, 3);
+		aFpD(e, A_FMUL_D, 3, 3, 1);
+		aFmovXD(e, 2, 3);
+		aFmovXD(e, 3, 0);
+		aLslImmX(e, 2, 2, 1);
+		aLslImmX(e, 3, 3, 1);
+		aDp(e, A_SUBS | W64, ZR, 2, 3, S_LSL, 0);
+		aCset(e, 2, C_HI);
+		aCset(e, 3, C_NE);
+		if (fpscr & SH4_FPSCR_RM) {
+			aDp(e, A_SUB, 0, 0, 2, S_LSL, 0);
+			aUbfx(e, 4, 0, 23, 8);
+			fail[(*failCount)++] = aCbz(e, 4, NULL);
+		}
+		storeField(e, 0, FR(n), 4);
+		aDp(e, A_ORR, 4, ZR, 3, S_LSL, SH4_FPSCR_CAUSE_SHIFT);
+		aDp(e, A_ORR, 4, 4, 3, S_LSL, SH4_FPSCR_FLAG_SHIFT);
+		loadField(e, 0, OFF(cpu.regs.fpscr), 4);
+		logicConst(e, A_AND_IMM, A_AND, 0, 0, ~(0x3Fu << SH4_FPSCR_CAUSE_SHIFT));
+		aDp(e, A_ORR, 0, 0, 4, S_LSL, 0);
+		storeField(e, 0, OFF(cpu.regs.fpscr), 4);
+		uint8_t* done = aB(e, NULL);
+		patchHere(e, odd);
+		aLslImm(e, 4, 0, 1);
+		fail[(*failCount)++] = aCbnz(e, 4, NULL);
+		aFpD(e, A_FDIV_S, 0, 0, 1);
+		aFmovWS(e, 0, 0);
+		storeField(e, 0, FR(n), 4);
+		loadField(e, 0, OFF(cpu.regs.fpscr), 4);
+		logicConst(e, A_AND_IMM, A_AND, 0, 0, ~(0x3Fu << SH4_FPSCR_CAUSE_SHIFT));
+		storeField(e, 0, OFF(cpu.regs.fpscr), 4);
+		patchHere(e, done);
 		return true;
 	}
 	loadField(e, 0, FR(n), 4);
