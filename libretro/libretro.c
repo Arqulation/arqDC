@@ -6,6 +6,7 @@
 #include "dc.h"
 #include "disc/gdimage.h"
 #include "files.h"
+#include "jit/jit.h"
 #include "libretro.h"
 #include "options.h"
 #include "vmu.h"
@@ -763,12 +764,15 @@ unsigned retro_get_region(void) {
 	return RETRO_REGION_NTSC;
 }
 
+static void cheatsApply(void);
+
 void retro_run(void) {
 	input_poll_cb();
 	if (dc) {
 		readOptions();
 		controlsRead(dc, input_state_cb, shown);
 		arcadeRead(dc, input_state_cb);
+		cheatsApply();
 		dcRunFrame(dc);
 		followRate();
 		controlsRumble(dc);
@@ -857,11 +861,94 @@ bool retro_unserialize(const void* data, size_t size) {
 	return dc && dcStateLoad(dc, data, size);
 }
 
+// Cheats from the frontend: writes to system RAM, made again before every frame. A code is one or more
+// pairs of hex numbers, an address and a value, split by spaces, plus signs, semicolons or new lines. The
+// address's top byte gives the write's size, as in the cheat devices' plain codes: 00 a byte, 01 a
+// halfword, 02 a word, at the RAM's offset in its low 24 bits; a plain RAM address (0C, 8C or AC in its
+// top byte) writes a word. "ADDRESS:VALUE" works too, sized by the value's digits (2, 4 or 8).
+enum { CHEAT_WRITES = 1024 };
+struct CheatWrite {
+	unsigned index;
+	uint32_t offset, value;
+	uint8_t size;
+};
+static struct CheatWrite cheatWrites[CHEAT_WRITES];
+static size_t cheatCount;
+
+static void cheatsApply(void) {
+	if (!dc) {
+		return;
+	}
+	for (size_t i = 0; i < cheatCount; i++) {
+		struct CheatWrite const* w = &cheatWrites[i];
+		uint32_t const offset = w->offset & dc->ramMask & ~(uint32_t) (w->size - 1);
+		uint8_t bytes[4] = { (uint8_t) w->value, (uint8_t) (w->value >> 8), (uint8_t) (w->value >> 16),
+			(uint8_t) (w->value >> 24) };
+		if (memcmp(dc->ram + offset, bytes, w->size)) {
+			memcpy(dc->ram + offset, bytes, w->size);
+			// The recompiler drops code built from these bytes, as for any write by the CPU
+			jitInvalidate(dc, 0x0C000000 + offset, w->size);
+		}
+	}
+}
+
+static void cheatsDrop(unsigned index) {
+	size_t kept = 0;
+	for (size_t i = 0; i < cheatCount; i++) {
+		if (cheatWrites[i].index != index) {
+			cheatWrites[kept++] = cheatWrites[i];
+		}
+	}
+	cheatCount = kept;
+}
+
 void retro_cheat_reset(void) {
+	cheatCount = 0;
 }
 
 void retro_cheat_set(unsigned index, bool enabled, const char* code) {
-	(void) index, (void) enabled, (void) code;
+	cheatsDrop(index);
+	if (!enabled || !code) {
+		return;
+	}
+	char const* p = code;
+	for (;;) {
+		while (*p && !((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') || (*p >= 'A' && *p <= 'F'))) {
+			p++;
+		}
+		if (!*p) {
+			return;
+		}
+		char* end;
+		uint32_t address = (uint32_t) strtoul(p, &end, 16);
+		bool const colon = *end == ':';
+		p = end;
+		while (*p && !((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') || (*p >= 'A' && *p <= 'F'))) {
+			p++;
+		}
+		if (!*p) {
+			return;
+		}
+		uint32_t const value = (uint32_t) strtoul(p, &end, 16);
+		size_t const digits = (size_t) (end - p);
+		p = end;
+		uint8_t size;
+		if (colon) {
+			size = digits <= 2 ? 1 : digits <= 4 ? 2 : 4;
+		} else if ((address >> 24 & 0x1E) == 0x0C) {
+			size = 4;  // (0D too, for an arcade board's 32 megabytes)
+		} else {
+			unsigned const kind = address >> 24;
+			if (kind > 2) {
+				continue;  // a device's conditional or other code this doesn't do
+			}
+			size = (uint8_t) (1 << kind);
+		}
+		if (cheatCount < CHEAT_WRITES) {
+			uint32_t const offset = address >> 24 > 2 ? address & 0x01FFFFFF : address & 0x00FFFFFF;
+			cheatWrites[cheatCount++] = (struct CheatWrite) { index, offset, value, size };
+		}
+	}
 }
 
 void* retro_get_memory_data(unsigned id) {

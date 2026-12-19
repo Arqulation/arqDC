@@ -169,6 +169,15 @@ and gives the same frames as running without it (checked over 1200 frames: RAM a
 renderers, the recompiler and the interpreter). dcrun saves one with `--state-save frame:file`, starts
 from one with `--state-load file`, and runs as run-ahead does with `--runahead`.
 
+## Cheats
+
+The frontend's cheats write to the RAM before every frame (not into states: the frontend gives them again).
+A code is pairs of hex numbers, an address and a value. The address's top byte gives the size, as in the
+cheat devices' plain codes: `00` a byte, `01` a halfword, `02` a word, at the RAM offset in the low 24
+bits (`02123456 0000270F`); a RAM address (`8C123456 0000270F`) writes a word, and `8C123456:0F` is sized
+by the value's digits. A cheat device's encrypted codes and conditional codes aren't taken. A write over
+code the recompiler built drops that code, as a store by the CPU does.
+
 ## Controllers and VMUs
 
 Each port's device is chosen in the frontend's controls (port A has a controller to start with). A
