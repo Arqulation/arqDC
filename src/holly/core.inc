@@ -415,6 +415,24 @@ static inline uint32_t coreYuv(uint32_t y, uint32_t uv) {
 	return coreArgb(255, coreByte32(y32 + 44 * cr), coreByte32(y32 - 11 * cb - 22 * cr), coreByte32(y32 + 55 * cb));
 }
 
+// A row of YUV422 texels from its words (Y0 and U, then Y1 and V), n of them (n even), as coreYuv()
+// works each: written for the compiler to do several at once, coreByte32() as a clamp of the same sum
+static void coreYuvRow(const uint16_t* restrict words, unsigned n, uint32_t* restrict out) {
+	for (unsigned u = 0; u < n; u += 2) {
+		int32_t first = words[u], second = words[u + 1];
+		int32_t cb = (first & 255) - 128, cr = (second & 255) - 128;
+		int32_t red = 44 * cr + 16, green = -11 * cb - 22 * cr + 16, blue = 55 * cb + 16;
+		for (int k = 0; k < 2; ++k) {
+			int32_t y32 = (k ? second : first) >> 8 << 5;
+			int32_t r = (y32 + red) >> 5, g = (y32 + green) >> 5, b = (y32 + blue) >> 5;
+			r = r < 0 ? 0 : r > 255 ? 255 : r;
+			g = g < 0 ? 0 : g > 255 ? 255 : g;
+			b = b < 0 ? 0 : b > 255 ? 255 : b;
+			out[u + k] = 0xFF000000u | (uint32_t) r << 16 | (uint32_t) g << 8 | (uint32_t) b;
+		}
+	}
+}
+
 // A texture as the TSP reads it: its words, its size, the mipmap level picked (0 the largest)
 struct CoreTexture {
 	uint32_t tcw, tsp;
@@ -1802,12 +1820,11 @@ static void hollyTextureLevel(const struct Holly* H, uint32_t tcw, uint32_t tsp,
 			uint32_t row = base + v * stride * 2;
 			if (format == 3) {
 				// YUV422: two texels in a word, Y0 and U, then Y1 and V
-				for (unsigned u = 0; u < w; u += 2) {
-					uint32_t first = coreVram16(H, row + u * 2), second = coreVram16(H, row + u * 2 + 2);
-					uint32_t uv = (first & 0xFF) | (second & 0xFF) << 8;
-					out[v * pitch + u] = coreYuv(first >> 8, uv);
-					out[v * pitch + u + 1] = coreYuv(second >> 8, uv);
+				uint16_t words[1024];
+				for (unsigned u = 0; u < w; ++u) {
+					words[u] = (uint16_t) coreVram16(H, row + u * 2);
 				}
+				coreYuvRow(words, w, out + v * pitch);
 				continue;
 			}
 			for (unsigned u = 0; u < w; ++u) {
@@ -1820,12 +1837,11 @@ static void hollyTextureLevel(const struct Holly* H, uint32_t tcw, uint32_t tsp,
 		coreTwiddleAxes(w, h, cu, cv);
 		uint32_t at0 = base + (mip ? coreMip16[size] : 0);
 		for (unsigned v = 0; v < h; ++v) {
-			for (unsigned u = 0; u < w; u += 2) {
-				uint32_t first = coreVram16(H, at0 + (cu[u] | cv[v]) * 2), second = coreVram16(H, at0 + (cu[u + 1] | cv[v]) * 2);
-				uint32_t uv = (first & 0xFF) | (second & 0xFF) << 8;
-				out[v * pitch + u] = coreYuv(first >> 8, uv);
-				out[v * pitch + u + 1] = coreYuv(second >> 8, uv);
+			uint16_t words[1024];
+			for (unsigned u = 0; u < w; ++u) {
+				words[u] = (uint16_t) coreVram16(H, at0 + (cu[u] | cv[v]) * 2);
 			}
+			coreYuvRow(words, w, out + v * pitch);
 		}
 		return;
 	}
