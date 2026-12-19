@@ -187,7 +187,8 @@ static inline bool sh4FiprDotQuick(const uint32_t* a, int as, const uint32_t* b,
 		lo += negative[i] ? -h : l;
 		hi += negative[i] ? -l : h;
 	}
-	if (lo <= 0 && hi >= 0) {
+	// (bounds that meet are the sum: each product's do, the array's product register lying between)
+	if (lo <= 0 && hi >= 0 && lo != hi) {
 		goto exact;
 	}
 	// The end nearer zero first; selected with masks, the sum's sign being as likely either way
