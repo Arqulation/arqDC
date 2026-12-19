@@ -153,7 +153,7 @@ struct PageNode {
 struct Block {
 	// The idle span (see jit.c) this block lies in, plus one, or 0. Worked out again when the spans
 	// change.
-	uint8_t idleSpan;
+	uint16_t idleSpan;
 	// Times an event fell inside it before it had a careful copy (jit.c: CAREFUL_AFTER), counted
 	// from the frame in firesFrom.
 	uint8_t checkFires;
@@ -262,8 +262,8 @@ enum {
 	IDLE_PROBE_STEPS = 128,
 	// Each time round's reads and writes of memory that can change.
 	IDLE_ACCESSES = 32,
-	IDLE_SPANS = 64,
-	IDLE_HEADS = 8,
+	IDLE_SPANS = 256,
+	IDLE_HEADS = 32,
 	// Events landing in a loop this many times in a frame make its head an idle head; a head where
 	// this many probes skipped nothing stops being one.
 	IDLE_NOMINATE = 16,

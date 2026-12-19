@@ -2406,7 +2406,7 @@ static void idleNote(struct Jit* jit, const struct Block* constBlock) {
 		for (int i = 0; i < IDLE_SPANS; ++i) {
 			uint32_t head = jit->idleSpans[i].head;
 			if (head && key >= head && key <= jit->idleSpans[i].end && (key & 1) == (head & 1)) {
-				block->idleSpan = (uint8_t) (i + 1);
+				block->idleSpan = (uint16_t) (i + 1);
 				break;
 			}
 		}
