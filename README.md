@@ -4,7 +4,7 @@ arqDC is Arqulation's emulator for the Sega Dreamcast, the Sega NAOMI and NAOMI 
 Atomiswave, written from scratch in C11. It is built as a libretro core, with a headless runner for the
 checks, on the Arqulators submodule like the other Arqulators.
 
-It is at the start. What there is:
+Version 1.0 is its first release; `docs/PLAN.md` says what comes next. What there is:
 
 - **The SH-4** (the SH7091): an interpreter of every instruction, written from Renesas's manuals, with
   the exceptions, the register banks, the FPU in single and double precision (rounded the same way on
