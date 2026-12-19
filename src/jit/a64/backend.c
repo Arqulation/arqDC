@@ -1681,10 +1681,11 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 	aFmovSW(e, 1, 1);
 	aUbfx(e, 2, 0, 23, 8);
 	aUbfx(e, 3, 1, 23, 8);
+	uint8_t* odd[2];
 	for (int i = 0; i < 2; ++i) {
 		aDpImm(e, A_SUB_IMM, 4, 2 + i, 1);
 		aDpImm(e, A_SUBS_IMM, ZR, 4, 253);
-		fail[(*failCount)++] = aBcond(e, C_HI, NULL);  // not a normal number
+		odd[i] = aBcond(e, C_HI, NULL);  // not a normal number: a zero below, or the helper
 	}
 	if (in->id != SH4_OP_FMUL) {
 		aDp(e, A_SUB, 4, 2, 3, S_LSL, 0);
@@ -1723,6 +1724,26 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 	logicConst(e, A_AND_IMM, A_AND, 0, 0, ~(0x3Fu << SH4_FPSCR_CAUSE_SHIFT));
 	aDp(e, A_ORR, 0, 0, 4, S_LSL, 0);
 	storeField(e, 0, OFF(cpu.regs.fpscr), 4);
+	uint8_t* done = aB(e, NULL);
+	// A zero with a zero or a normal number, as sh4ArithS() works it: the host's single precision
+	// (exact), no cause. Anything else (a denormalized number, an infinity, a NaN) to the helper.
+	patchHere(e, odd[0]);
+	patchHere(e, odd[1]);
+	for (int i = 0; i < 2; ++i) {
+		aLslImm(e, 4, i, 1);
+		uint8_t* zero = aCbz(e, 4, NULL);
+		aDpImm(e, A_SUB_IMM, 4, 2 + i, 1);
+		aDpImm(e, A_SUBS_IMM, ZR, 4, 253);
+		fail[(*failCount)++] = aBcond(e, C_HI, NULL);
+		patchHere(e, zero);
+	}
+	aFpD(e, in->id == SH4_OP_FMUL ? A_FMUL_S : A_FADD_S, 0, 0, 1);  // (FSUB's FRm negated above)
+	aFmovWS(e, 0, 0);
+	storeField(e, 0, FR(n), 4);
+	loadField(e, 0, OFF(cpu.regs.fpscr), 4);
+	logicConst(e, A_AND_IMM, A_AND, 0, 0, ~(0x3Fu << SH4_FPSCR_CAUSE_SHIFT));
+	storeField(e, 0, OFF(cpu.regs.fpscr), 4);
+	patchHere(e, done);
 	return true;
 }
 
