@@ -1636,6 +1636,46 @@ static void compareConst(struct Emitter* e, int rn, uint32_t value) {
 	}
 }
 
+// SCVTF dd, wn
+static inline void aScvtfDW(struct Emitter* e, int rd, int rn) {
+	emit32(e, 0x1E620000 | (rn << 5) | rd);
+}
+
+// The exact result of a single-precision operation in d0 (no more than 53 bits, so the host's
+// rounding to single is the one rounding): rounded to the nearest single, which must be a normal
+// number, or toward zero; into FRn with the inexact cause and flag. Uses w0-w4 and d1.
+static void fpuRoundExact(struct Compiler* c, int n, uint8_t** fail, int* failCount) {
+	struct Emitter* e = &c->e;
+	// the exact result in d0; rounded to the nearest single in w0, which must be a normal number
+	aFcvtSD(e, 1, 0);
+	aFmovWS(e, 0, 1);
+	aUbfx(e, 2, 0, 23, 8);
+	aDpImm(e, A_SUB_IMM, 2, 2, 1);
+	aDpImm(e, A_SUBS_IMM, ZR, 2, 253);
+	fail[(*failCount)++] = aBcond(e, C_HI, NULL);
+	// inexact if it differs from the exact result; rounded away from zero if its magnitude is larger
+	aFcvtDS(e, 1, 1);
+	aFmovXD(e, 2, 1);
+	aFmovXD(e, 3, 0);
+	aLslImmX(e, 2, 2, 1);
+	aLslImmX(e, 3, 3, 1);
+	aDp(e, A_SUBS | W64, ZR, 2, 3, S_LSL, 0);
+	aCset(e, 2, C_HI);
+	aCset(e, 3, C_NE);
+	if (c->dc->cpu.regs.fpscr & SH4_FPSCR_RM) {
+		aDp(e, A_SUB, 0, 0, 2, S_LSL, 0);
+		aUbfx(e, 4, 0, 23, 8);
+		fail[(*failCount)++] = aCbz(e, 4, NULL);
+	}
+	storeField(e, 0, FR(n), 4);
+	aDp(e, A_ORR, 4, ZR, 3, S_LSL, SH4_FPSCR_CAUSE_SHIFT);
+	aDp(e, A_ORR, 4, 4, 3, S_LSL, SH4_FPSCR_FLAG_SHIFT);
+	loadField(e, 0, OFF(cpu.regs.fpscr), 4);
+	logicConst(e, A_AND_IMM, A_AND, 0, 0, ~(0x3Fu << SH4_FPSCR_CAUSE_SHIFT));
+	aDp(e, A_ORR, 0, 0, 4, S_LSL, 0);
+	storeField(e, 0, OFF(cpu.regs.fpscr), 4);
+}
+
 // The FPU arithmetic compiled code does itself, as the x64 backend's fpuNative() says.
 static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail, int* failCount) {
 	struct Emitter* e = &c->e;
@@ -1688,7 +1728,23 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 			return false;
 		}
 		break;
+	case SH4_OP_FLOAT:
+		// (exact with Balanced float too, as sh4FpuOp() has it)
+		mask = SH4_FPSCR_PR | SH4_FPSCR_RM | 0x1Fu << SH4_FPSCR_ENABLE_SHIFT;
+		if ((fpscr & SH4_FPSCR_RM) > 1) {
+			return false;
+		}
+		break;
 	case SH4_OP_FMAC:
+		if (c->dc->leanFloat) {
+			mask = SH4_FPSCR_PR;
+			break;
+		}
+		mask = SH4_FPSCR_PR | SH4_FPSCR_RM | 0x1Fu << SH4_FPSCR_ENABLE_SHIFT;
+		if ((fpscr & SH4_FPSCR_RM) > 1) {
+			return false;
+		}
+		break;
 	case SH4_OP_FSQRT:
 	case SH4_OP_FSRRA:
 		if (!c->dc->leanFloat) {
@@ -1728,6 +1784,22 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 		loadField(e, 0, OFF(cpu.regs.fpscr), 4);
 		logicConst(e, A_AND_IMM, A_AND, 0, 0, ~(0x3Fu << SH4_FPSCR_CAUSE_SHIFT));
 		storeField(e, 0, OFF(cpu.regs.fpscr), 4);
+		return true;
+	}
+	if (in->id == SH4_OP_FLOAT) {
+		// FPUL as a signed integer into FRn: exact in double, rounded once to single by
+		// fpuRoundExact(); 0 is +0, no cause.
+		loadField(e, 0, OFF(cpu.regs.fpul), 4);
+		uint8_t* zero = aCbz(e, 0, NULL);
+		aScvtfDW(e, 0, 0);
+		fpuRoundExact(c, n, fail, failCount);
+		uint8_t* done = aB(e, NULL);
+		patchHere(e, zero);
+		storeFieldImm(e, FR(n), 0, 4);
+		loadField(e, 0, OFF(cpu.regs.fpscr), 4);
+		logicConst(e, A_AND_IMM, A_AND, 0, 0, ~(0x3Fu << SH4_FPSCR_CAUSE_SHIFT));
+		storeField(e, 0, OFF(cpu.regs.fpscr), 4);
+		patchHere(e, done);
 		return true;
 	}
 	if (c->dc->leanFloat && in->id != SH4_OP_FIPR && in->id != SH4_OP_FTRV && in->id != SH4_OP_FCMPEQ && in->id != SH4_OP_FCMPGT) {
@@ -1866,6 +1938,44 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 		patchHere(e, done);
 		return true;
 	}
+	if (in->id == SH4_OP_FMAC) {
+		// FR0 times FRm plus FRn, rounded once (sh4Fmac()), with FR0 and FRm normal numbers and FRn
+		// one or a zero: the product is exact in double, and when the error of the sum (by Knuth's
+		// two-sum) is zero the double sum is exact, so fpuRoundExact() rounds it once. Anything else
+		// (an inexact double sum included) to the helper.
+		loadField(e, 0, FR(0), 4);
+		loadField(e, 1, FR(m), 4);
+		loadField(e, 2, FR(n), 4);
+		for (int i = 0; i < 2; ++i) {
+			aUbfx(e, 3, i, 23, 8);
+			aDpImm(e, A_SUB_IMM, 3, 3, 1);
+			aDpImm(e, A_SUBS_IMM, ZR, 3, 253);
+			fail[(*failCount)++] = aBcond(e, C_HI, NULL);
+		}
+		aLslImm(e, 3, 2, 1);
+		uint8_t* zero = aCbz(e, 3, NULL);
+		aUbfx(e, 3, 2, 23, 8);
+		aDpImm(e, A_SUB_IMM, 3, 3, 1);
+		aDpImm(e, A_SUBS_IMM, ZR, 3, 253);
+		fail[(*failCount)++] = aBcond(e, C_HI, NULL);
+		patchHere(e, zero);
+		for (int i = 0; i < 3; ++i) {
+			aFmovSW(e, i, i);
+			aFcvtDS(e, i, i);
+		}
+		aFpD(e, A_FMUL_D, 5, 0, 1);  // p
+		aFpD(e, A_FADD_D, 0, 5, 2);  // s = p + c
+		aFpD(e, A_FSUB_D, 3, 0, 5);  // b' = s - p
+		aFpD(e, A_FSUB_D, 4, 0, 3);  // s - b'
+		aFpD(e, A_FSUB_D, 4, 5, 4);  // p - (s - b')
+		aFpD(e, A_FSUB_D, 3, 2, 3);  // c - b'
+		aFpD(e, A_FADD_D, 4, 4, 3);  // the error
+		aFmovXD(e, 3, 4);
+		aLslImmX(e, 3, 3, 1);
+		fail[(*failCount)++] = aCbnzX(e, 3, NULL);
+		fpuRoundExact(c, n, fail, failCount);
+		return true;
+	}
 	loadField(e, 0, FR(n), 4);
 	loadField(e, 1, FR(m), 4);
 	if (in->id == SH4_OP_FSUB) {
@@ -1890,34 +2000,7 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 	aFcvtDS(e, 0, 0);
 	aFcvtDS(e, 1, 1);
 	aFpD(e, in->id == SH4_OP_FMUL ? A_FMUL_D : A_FADD_D, 0, 0, 1);  // FSUB's FRm was negated above
-	// the exact result in d0; rounded to the nearest single in w0, which must be a normal number
-	aFcvtSD(e, 1, 0);
-	aFmovWS(e, 0, 1);
-	aUbfx(e, 2, 0, 23, 8);
-	aDpImm(e, A_SUB_IMM, 2, 2, 1);
-	aDpImm(e, A_SUBS_IMM, ZR, 2, 253);
-	fail[(*failCount)++] = aBcond(e, C_HI, NULL);
-	// inexact if it differs from the exact result; rounded away from zero if its magnitude is larger
-	aFcvtDS(e, 1, 1);
-	aFmovXD(e, 2, 1);
-	aFmovXD(e, 3, 0);
-	aLslImmX(e, 2, 2, 1);
-	aLslImmX(e, 3, 3, 1);
-	aDp(e, A_SUBS | W64, ZR, 2, 3, S_LSL, 0);
-	aCset(e, 2, C_HI);
-	aCset(e, 3, C_NE);
-	if (fpscr & SH4_FPSCR_RM) {
-		aDp(e, A_SUB, 0, 0, 2, S_LSL, 0);
-		aUbfx(e, 4, 0, 23, 8);
-		fail[(*failCount)++] = aCbz(e, 4, NULL);
-	}
-	storeField(e, 0, FR(n), 4);
-	aDp(e, A_ORR, 4, ZR, 3, S_LSL, SH4_FPSCR_CAUSE_SHIFT);
-	aDp(e, A_ORR, 4, 4, 3, S_LSL, SH4_FPSCR_FLAG_SHIFT);
-	loadField(e, 0, OFF(cpu.regs.fpscr), 4);
-	logicConst(e, A_AND_IMM, A_AND, 0, 0, ~(0x3Fu << SH4_FPSCR_CAUSE_SHIFT));
-	aDp(e, A_ORR, 0, 0, 4, S_LSL, 0);
-	storeField(e, 0, OFF(cpu.regs.fpscr), 4);
+	fpuRoundExact(c, n, fail, failCount);
 	uint8_t* done = aB(e, NULL);
 	// A zero with a zero or a normal number, as sh4ArithS() works it: the host's single precision
 	// (exact), no cause. Anything else (a denormalized number, an infinity, a NaN) to the helper.
