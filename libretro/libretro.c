@@ -171,6 +171,12 @@ static struct retro_core_option_v2_category categories[] = {
 		NULL, "input", CHOICES({ SOCKETS }), "Vibration Pack" }
 
 static struct retro_core_option_v2_definition optionDefinitions[] = {
+	{ "arq_dc_mode", "Mode", NULL,
+		"Exact works the floating point as the console's chip does, bit for bit, and draws every pixel as the console "
+		"does. Balanced works single precision in the host's own floating point: much faster, a hair different in "
+		"the last bits, which few games show. Fast adds the GPU's own texture filtering and shading on the Vulkan and "
+		"OpenGL renderers, lighter on handheld GPUs and now and then a shade different. Applies on Restart.",
+		NULL, "system", CHOICES({ "Fast", NULL }, { "Balanced", NULL }, { "Exact", NULL }), "Fast" },
 	{ "arq_dc_region", "Region", NULL,
 		"A console starts only the discs made for its own region. Auto keeps the flash's region when the disc is made for "
 		"it, and otherwise takes one the disc is made for. Applies on Restart.",
@@ -182,11 +188,6 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 	{ "arq_dc_cpu", "CPU Emulation", NULL,
 		"The recompiler is much faster; the interpreter is there for checking a problem. Applies on Restart.",
 		NULL, "system", CHOICES({ "Recompiler", NULL }, { "Interpreter", NULL }), "Recompiler" },
-	{ "arq_dc_float", "Float Accuracy", NULL,
-		"Exact works the floating point as the console's chip does: its rounding, its vector instructions (FIPR and "
-		"FTRV) bit for bit, and its exception flags. Balanced works single precision in the host's own floating point: "
-		"much faster, a hair different in the last bits, which few games show. Applies on Restart.",
-		NULL, "system", CHOICES({ "Exact", NULL }, { "Balanced", NULL }), "Exact" },
 	{ "arq_dc_renderer", "Renderer", NULL,
 		"Auto draws on the GPU with whatever the frontend draws with (Vulkan or OpenGL), else on the CPU. Software "
 		"draws on the CPU. Vulkan and OpenGL draw on the GPU, at the Resolution below, and leave the CPU much "
@@ -198,13 +199,15 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		CHOICES({ "1x", NULL }, { "2x", NULL }, { "3x", NULL }, { "4x", NULL }, { "5x", NULL }, { "6x", NULL }, { "7x", NULL }, { "8x", NULL }), "1x" },
 	{ "arq_dc_texture_filtering", "Texture Filtering", NULL,
 		"Exact blends a smooth texture's texels as the console does, to the last bit. Fast lets the GPU blend them, "
-		"which is quicker on handheld GPUs and now and then a shade different. For the Vulkan and OpenGL renderers.",
-		NULL, "video", CHOICES({ "Exact", NULL }, { "Fast", NULL }), "Exact" },
+		"which is quicker on handheld GPUs and now and then a shade different. Auto follows the Mode (Fast in Fast). "
+		"For the Vulkan and OpenGL renderers.",
+		NULL, "video", CHOICES({ "Auto", NULL }, { "Exact", NULL }, { "Fast", NULL }), "Auto" },
 	{ "arq_dc_shading", "Shading", NULL,
 		"Exact shades every pixel as the console does, to the last bit. Fast shades in the GPU's own arithmetic and "
 		"blends smooth textures with its filter: much lighter on handheld GPUs, which the exact shading keeps busy in "
-		"some games, and now and then a shade different. For the Vulkan and OpenGL renderers.",
-		NULL, "video", CHOICES({ "Exact", NULL }, { "Fast", NULL }), "Exact" },
+		"some games, and now and then a shade different. Auto follows the Mode (Fast in Fast). For the Vulkan and "
+		"OpenGL renderers.",
+		NULL, "video", CHOICES({ "Auto", NULL }, { "Exact", NULL }, { "Fast", NULL }), "Auto" },
 	{ "arq_dc_cable", "Video Cable", NULL,
 		"What the console is connected to the screen with. Every game plays over Composite and RGB; VGA gives a sharper "
 		"picture (480p) in the games that allow it, and the rest refuse it. Applies on Restart.",
@@ -258,6 +261,16 @@ static void readOptions(void) {
 			}
 		}
 	}
+}
+
+// The Mode's parts: Balanced and Fast work floats in the host's; Fast filters and shades in the GPU's own
+// way unless Texture Filtering or Shading says otherwise
+static bool modeIs(const char* mode) {
+	return optionIs(environ_cb, "arq_dc_mode", mode) || (!strcmp(mode, "Fast") && !optionValue(environ_cb, "arq_dc_mode"));
+}
+
+static bool fastGpuOption(const char* key) {
+	return optionIs(environ_cb, key, "Fast") || (!optionIs(environ_cb, key, "Exact") && modeIs("Fast"));
 }
 
 // The VMU screen's size shows only while the screen is on, the resolution and texture filtering only
@@ -326,8 +339,8 @@ static void gpuStart(GfxDevice* made, const char* error) {
 	if (log_cb) {
 		log_cb(RETRO_LOG_INFO, "arqDC: GPU renderer on %s, at %dx\n", gfxCaps(made)->renderer, scale);
 	}
-	gpuSetFastFiltering(gpu, optionIs(environ_cb, "arq_dc_texture_filtering", "Fast"));
-	gpuSetFastShading(gpu, optionIs(environ_cb, "arq_dc_shading", "Fast"));
+	gpuSetFastFiltering(gpu, fastGpuOption("arq_dc_texture_filtering"));
+	gpuSetFastShading(gpu, fastGpuOption("arq_dc_shading"));
 	if (dc) {
 		dcSetRenderer(dc, gpuRender, gpu);
 	}
@@ -696,7 +709,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 	}
 	readOptions();
 	dc->cable = (uint8_t) cableOption();
-	dcSetLeanFloat(dc, optionIs(environ_cb, "arq_dc_float", "Balanced"));
+	dcSetLeanFloat(dc, !modeIs("Exact"));
 	if (!optionIs(environ_cb, "arq_dc_cpu", "Interpreter") && !dcSetRecompiler(dc, true) && log_cb) {
 		log_cb(RETRO_LOG_INFO, "arqDC: no recompiler for this CPU; the interpreter runs the games\n");
 	}
@@ -782,8 +795,8 @@ void retro_run(void) {
 #ifdef ARQ_DC_GPU
 	bool onGpu = gpu != NULL;
 	if (gpu) {
-		gpuSetFastFiltering(gpu, optionIs(environ_cb, "arq_dc_texture_filtering", "Fast"));
-		gpuSetFastShading(gpu, optionIs(environ_cb, "arq_dc_shading", "Fast"));
+		gpuSetFastFiltering(gpu, fastGpuOption("arq_dc_texture_filtering"));
+		gpuSetFastShading(gpu, fastGpuOption("arq_dc_shading"));
 	}
 #else
 	bool onGpu = false;

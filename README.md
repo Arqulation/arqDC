@@ -79,13 +79,16 @@ frames to check that. The core's System: CPU Emulation option turns it off; on o
 interpreter runs everything.
 
 How fast it is (9 December, the Retroid Pocket Nova's Cortex-X3 with Vulkan, 1200 frames from a state
-in play): a 3D fighting game at 52 frames a second, another game at 118; with Float Accuracy at
-Balanced, 98 and 209.
+in play): a 3D fighting game at 52 frames a second, another game at 118; with Balanced float, 98 and
+209.
 
-The core's System: Float Accuracy option picks Exact (the default: the console's rounding, FIPR and
-FTRV bit for bit, its exception flags) or Balanced, which works single precision in the host's own
-float: much faster, a hair different in the last bits, with no exception flags. Double precision stays
-exact. The recompiler and the interpreter give the same bits in either (`dcrun --lean-float`).
+The core's System: Mode option picks Fast (the default), Balanced or Exact. Exact works the floating
+point as the console's chip does (its rounding, FIPR and FTRV bit for bit, its exception flags) and
+draws every pixel as the console does. Balanced works single precision in the host's own float: much
+faster, a hair different in the last bits, with no exception flags; double precision stays exact. Fast
+adds the GPU's own texture filtering and shading (Video: Texture Filtering and Shading, whose Auto
+follows the Mode). The recompiler and the interpreter give the same bits in each (`dcrun --lean-float`,
+`--fast-gpu`, `--fast-shading`).
 
 Some of arqGBA's mechanisms have nothing to do on the Dreamcast and are left out:
 
