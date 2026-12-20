@@ -167,6 +167,10 @@ struct Gpu {
 	bool paletteSent, fogSent;
 	struct Texture textures[TEXTURES_MOST];
 	uint32_t textureCount;
+	// textures let go while the draws are made, which earlier draws of the render may still use: freed
+	// once the render's pass is drawn (dropDone())
+	GfxTexture** dropped;
+	uint32_t droppedCount, droppedCapacity;
 	struct Frame frames[FRAMES];
 	uint64_t frameClock;
 	struct Vertex* vertices;
@@ -265,11 +269,15 @@ struct Gpu* gpuCreate(GfxDevice* device, int scale, char* error, size_t errorSiz
 	return G;
 }
 
+static void dropDone(struct Gpu* G);
+
 void gpuDestroy(struct Gpu* G) {
 	if (!G) {
 		return;
 	}
 	GfxDevice* D = G->device;
+	dropDone(G);
+	free(G->dropped);
 	for (uint32_t i = 0; i < G->textureCount; ++i) {
 		gfxDestroyTexture(D, G->textures[i].texture);
 	}
@@ -334,7 +342,29 @@ static bool makeFrom(struct Gpu* G, struct DC* dc, struct Texture* T, uint32_t t
 	return true;
 }
 
-// The textures not used lately let go, and all of them if that isn't enough
+static void dropLater(struct Gpu* G, GfxTexture* texture) {
+	if (G->droppedCount == G->droppedCapacity) {
+		uint32_t capacity = G->droppedCapacity ? 2 * G->droppedCapacity : TEXTURES_MOST;
+		GfxTexture** dropped = realloc(G->dropped, capacity * sizeof(*dropped));
+		if (!dropped) {
+			gfxDestroyTexture(G->device, texture);  // (out of memory: as before, at once)
+			return;
+		}
+		G->dropped = dropped;
+		G->droppedCapacity = capacity;
+	}
+	G->dropped[G->droppedCount++] = texture;
+}
+
+static void dropDone(struct Gpu* G) {
+	for (uint32_t i = 0; i < G->droppedCount; ++i) {
+		gfxDestroyTexture(G->device, G->dropped[i]);
+	}
+	G->droppedCount = 0;
+}
+
+// The textures not used lately let go, and all of them if that isn't enough (after the pass: the
+// render's draws so far may use some)
 static void forget(struct Gpu* G) {
 	uint32_t kept = 0;
 	for (uint32_t i = 0; i < G->textureCount; ++i) {
@@ -342,13 +372,13 @@ static void forget(struct Gpu* G) {
 		if (G->render - T->used < TEXTURES_IDLE) {
 			G->textures[kept++] = *T;
 		} else {
-			gfxDestroyTexture(G->device, T->texture);
+			dropLater(G, T->texture);
 		}
 	}
 	G->textureCount = kept;
 	if (kept > TEXTURES_MOST / 2) {
 		for (uint32_t i = 0; i < kept; ++i) {
-			gfxDestroyTexture(G->device, G->textures[i].texture);
+			dropLater(G, G->textures[i].texture);
 		}
 		G->textureCount = 0;
 	}
@@ -760,6 +790,7 @@ bool gpuRender(void* user, struct DC* dc) {
 	GfxDevice* D = G->device;
 	const struct HollyScene* S = &dc->scene;
 	G->render = dc->core.renders;
+	dropDone(G);  // (any a render that ended early left)
 	uint32_t sof1 = PVR(dc, PVR_FB_W_SOF1), scaler = PVR(dc, PVR_SCALER_CTL);
 	bool toTexture = sof1 & 0x01000000;
 	int scale = toTexture ? 1 : G->scale, width = (int) S->width * scale, height = (int) S->height * scale;
@@ -892,6 +923,7 @@ bool gpuRender(void* user, struct DC* dc) {
 		gfxDraw(D, (int) B->count, (int) B->first);
 	}
 	gfxEndPass(D);
+	dropDone(G);
 	if (!toTexture) {
 		F->width = S->width;
 		F->height = S->height;
