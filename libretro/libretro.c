@@ -24,7 +24,7 @@
 #endif
 
 // The libretro core. For now it boots the Dreamcast's BIOS from the system folder (dc/dc_boot.bin,
-// and dc/dc_flash.bin if it is there) and runs the machine a frame at a time, with the devices the
+// and dc/dc_flash.bin if it is there, or those files in the system folder itself) and runs the machine a frame at a time, with the devices the
 // frontend chose in the ports (controls.c) and the VMUs and vibration packs the options put in their
 // sockets (vmu.c keeps the VMUs' files), with the disc it was given in the drive (src/disc/gdimage.h's
 // kinds; none: the BIOS's own screens). The picture is the framebuffer as it stands in video RAM, which
@@ -652,6 +652,15 @@ void retro_reset(void) {
 	}
 }
 
+// A file of the console's from the system folder: in its dc folder, as Flycast and ROCKNIX keep them, or
+// else in the system folder itself, where some setups put them
+static uint8_t* systemFile(const char* name, size_t* size) {
+	char path[256];
+	snprintf(path, sizeof(path), "dc/%s", name);
+	uint8_t* data = arqSystemFile(environ_cb, path, size);
+	return data ? data : arqSystemFile(environ_cb, name, size);
+}
+
 bool retro_load_game(const struct retro_game_info* game) {
 	enum retro_pixel_format format = RETRO_PIXEL_FORMAT_XRGB8888;
 	if (!environ_cb(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &format)) {
@@ -675,9 +684,10 @@ bool retro_load_game(const struct retro_game_info* game) {
 		}
 		snprintf(gamePath, sizeof(gamePath), "%s", game->path);
 	} else {
-		uint8_t* bios = arqSystemFile(environ_cb, "dc/dc_boot.bin", &size);
+		uint8_t* bios = systemFile("dc_boot.bin", &size);
 		if (!bios || !dcLoadBios(dc, bios, size)) {
-			arqLoadError(environ_cb, log_cb, "arqDC", bios ? "dc/dc_boot.bin isn't 2 MB" : "dc/dc_boot.bin, the Dreamcast's BIOS, isn't in the system folder");
+			arqLoadError(environ_cb, log_cb, "arqDC", bios ? "dc_boot.bin isn't 2 MB"
+			             : "dc_boot.bin, the Dreamcast's BIOS, isn't in the system folder's dc folder or in the system folder itself");
 			free(bios);
 			dcDestroy(dc);
 			dc = NULL;
@@ -686,9 +696,9 @@ bool retro_load_game(const struct retro_game_info* game) {
 		free(bios);
 	}
 	askRenderer();
-	uint8_t* flash = arcade ? NULL : arqSystemFile(environ_cb, "dc/dc_flash.bin", &size);
+	uint8_t* flash = arcade ? NULL : systemFile("dc_flash.bin", &size);
 	if (flash && !dcLoadFlash(dc, flash, size) && log_cb) {
-		log_cb(RETRO_LOG_WARN, "arqDC: dc/dc_flash.bin isn't 128 KB; left out\n");
+		log_cb(RETRO_LOG_WARN, "arqDC: dc_flash.bin isn't 128 KB; left out\n");
 	}
 	free(flash);
 	controlsStart(dc, environ_cb);

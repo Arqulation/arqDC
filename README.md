@@ -128,7 +128,8 @@ with `-DARQ_DC_GPU=ON`, the default; it needs a C++ compiler for `gfx/`.
 ## The BIOS
 
 The core reads `dc/dc_boot.bin` (the Dreamcast's 2 MB boot ROM, needed) and `dc/dc_flash.bin` (its
-128 KB flash, optional) from the frontend's system folder. What the console then writes to the flash
+128 KB flash, optional) from the frontend's system folder (on ROCKNIX `/storage/roms/bios`), or the
+same names in the system folder itself when they aren't in its `dc` folder. What the console then writes to the flash
 (its settings: the date, the language, the sound) is kept in the saves folder, `arqDC/dc_flash.bin`,
 and read from there in place of the system folder's from then on; the system folder's file is never
 written. The console's clock follows the host's, and the BIOS asks for the date when that is far from
