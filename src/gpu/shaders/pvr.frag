@@ -14,14 +14,14 @@ layout(location = 6) flat in uvec2 vMore;   // TCW of volume 1, flags
 layout(location = 0) out vec4 o;
 
 // The polygon's texture as gpu.c keeps it: each texel the word video RAM gives (coreTexelStored) in a
-// BGRA8 texel, its mipmaps beside it. The palette: 1024 ARGB words, BGRA8 too.
+// BGRA8 texel, its mipmaps beside it. The palette: 1024 ARGB words, BGRA8 too, in its row 0; its rows 1
+// and 2 the fog table's coefficients (fogTable()).
 layout(set = 0, binding = 0) uniform sampler2D tex;
 layout(set = 0, binding = 1) uniform sampler2D palette;
-// The registers the TSP reads: the fog table's 128 entries, four to a vector; FOG_COL_RAM, FOG_COL_VERT,
+// The registers the TSP reads: FOG_COL_RAM, FOG_COL_VERT,
 // FOG_CLAMP_MIN, FOG_CLAMP_MAX; FOG_DENSITY, FPU_SHAD_SCALE, PT_ALPHA_REF, HALF_OFFSET (with fast
 // filtering in its bit 31).
 layout(std140, set = 0, binding = 2) uniform Registers {
-	uvec4 fog[32];
 	uvec4 colours;
 	uvec4 misc;
 } r;
@@ -180,11 +180,10 @@ uint fogTable(float z) {
 	int exponent = int(density << 24) >> 24;
 	float v = z * (float((density >> 8) & 255u) / 128.0) * exp2(float(exponent));
 	v = v >= 1.0 ? (v < 255.9999 ? v : 255.9999) : 1.0;
-	uint bits = floatBitsToUint(v);
-	uint index = ((bits >> 23) & 7u) << 4 | ((bits >> 19) & 15u), between = (bits >> 15) & 15u;
-	uint entry = r.fog[index >> 2][index & 3u];
-	int here = int((entry >> 8) & 255u), next = int(entry & 255u), d = (next - here) * int(between);
-	return uint(here + (d >= 0 ? d / 16 : -(-d / 16)));
+	// the entry (the exponent's 3 bits and the mantissa's top 4), the sixteenths to the next (its next 4):
+	// gpu.c works the coefficient out for each of these 11 bits' values, in the palette's rows 1 and 2
+	uint key = (floatBitsToUint(v) >> 15) & 2047u;
+	return uint(texelFetch(palette, ivec2(key & 1023u, 1u + (key >> 10)), 0).x * 255.0 + 0.5);
 }
 
 // ---- Fast shading (gpu.c's gpuSetFastShading): the same steps in floats, the GPU's own bilinear filter
@@ -208,6 +207,13 @@ vec4 fastTexel(uint u, uint v, bool mip) {
 vec4 fastFiltered(float u, float v, bool bilinear, bool mip) {
 	if (V_KIND == 2) {
 		return vec4(filtered(u, v, bilinear)) / 255.0;
+	}
+	if (V_KIND == 0 && (SPEC_MORE & S_ON) != 0u && !mip) {
+		// a specialized program's texture without mipmaps is its level 0 alone, and gpu.c's sampler wraps
+		// and filters it as the TSP says: the GPU does it all
+		vec2 size = vec2(float(w), float(h)), f = vec2(u, v) * size;
+		f += !bilinear ? 1.0 / 1024.0 : (r.misc.w & 4u) != 0u ? 0.0 : 0.5;
+		return textureLod(tex, f / size, 0.0).bgra;
 	}
 	uint lw = max(w >> level, 1u), lh = max(h >> level, 1u);
 	bool clampU = (tsp & (1u << 16)) != 0u, clampV = (tsp & (1u << 15)) != 0u, flipU = (tsp & (1u << 18)) != 0u, flipV = (tsp & (1u << 17)) != 0u;

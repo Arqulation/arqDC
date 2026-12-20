@@ -109,7 +109,6 @@ struct Constants {
 
 // pvr.frag's registers
 struct Registers {
-	uint32_t fog[128];
 	uint32_t colours[4];
 	uint32_t misc[4];
 };
@@ -164,8 +163,8 @@ struct Gpu {
 	int depthWidth, depthHeight, pictureWidth, pictureHeight, copyWidth, copyHeight;
 	GfxReadback* readback;
 	size_t readbackSize;
-	uint32_t paletteWords[1024];
-	bool paletteSent;
+	uint32_t paletteWords[1024], fogWords[128];
+	bool paletteSent, fogSent;
 	struct Texture textures[TEXTURES_MOST];
 	uint32_t textureCount;
 	struct Frame frames[FRAMES];
@@ -241,7 +240,7 @@ struct Gpu* gpuCreate(GfxDevice* device, int scale, char* error, size_t errorSiz
 	                                                              .constantBytes = sizeof(struct Constants), .name = "arqDC modifier volumes" });
 	G->fill = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(fill_vert), .fragment = GFX_CODE(fill_frag),
 	                                                           .name = "arqDC stencil" });
-	G->palette = makeTexture(G, 1024, 1, GFX_FORMAT_BGRA8, GFX_TEXTURE_SAMPLED);
+	G->palette = makeTexture(G, 1024, 3, GFX_FORMAT_BGRA8, GFX_TEXTURE_SAMPLED);
 	G->blank = makeTexture(G, 1, 1, GFX_FORMAT_BGRA8, GFX_TEXTURE_SAMPLED);
 	if (!programs || !G->volumes || !G->fill || !G->palette || !G->blank) {
 		snprintf(error, errorSize, "%s", gfxError(device));
@@ -721,9 +720,6 @@ static struct Frame* frameFor(struct Gpu* G, uint32_t address, int width, int he
 
 // The render's registers for pvr.frag
 static void registers(struct DC* dc, struct Registers* R) {
-	for (unsigned i = 0; i < 128; ++i) {
-		R->fog[i] = PVR(dc, PVR_FOG_TABLE + 4 * i) & 0xFFFF;
-	}
 	R->colours[0] = PVR(dc, PVR_FOG_COL_RAM);
 	R->colours[1] = PVR(dc, PVR_FOG_COL_VERT);
 	R->colours[2] = PVR(dc, PVR_FOG_CLAMP_MIN);
@@ -779,6 +775,22 @@ bool gpuRender(void* user, struct DC* dc) {
 		memcpy(G->paletteWords, palette, sizeof(palette));
 		gfxUploadTexture(D, G->palette, 0, 0, 1024, 1, palette, 0);
 		G->paletteSent = true;
+	}
+	// the fog table's coefficient for each of the 2048 places a Z's bits pick (pvr.frag's fogTable()):
+	// entry, the one after it and the sixteenth between, worked out here once instead of at each pixel
+	uint32_t fog[128];
+	for (unsigned i = 0; i < 128; ++i) {
+		fog[i] = PVR(dc, PVR_FOG_TABLE + 4 * i) & 0xFFFF;
+	}
+	if (!G->fogSent || memcmp(fog, G->fogWords, sizeof(fog))) {
+		memcpy(G->fogWords, fog, sizeof(fog));
+		uint32_t* coefficients = pixels(G, 2048);
+		for (unsigned key = 0; key < 2048; ++key) {
+			int here = (int) ((fog[key >> 4] >> 8) & 255), next = (int) (fog[key >> 4] & 255), d = (next - here) * (int) (key & 15);
+			coefficients[key] = (uint32_t) (here + d / 16) * 0x01010101u;
+		}
+		gfxUploadTexture(D, G->palette, 0, 1, 1024, 2, coefficients, 0);
+		G->fogSent = true;
 	}
 	GfxRef vertices = { 0 }, uniforms = { 0 };
 	if (G->vertexCount) {
@@ -863,7 +875,16 @@ bool gpuRender(void* user, struct DC* dc) {
 			sent = true;
 		}
 		if (B->kind == DRAW_POLYGONS) {
-			gfxBindTexture(D, 0, B->texture, (struct GfxSampler) { G->fastFiltering || G->fastShading ? GFX_LINEAR : GFX_NEAREST, GFX_CLAMP, GFX_CLAMP });
+			struct GfxSampler sampler = { G->fastFiltering || G->fastShading ? GFX_LINEAR : GFX_NEAREST, GFX_CLAMP, GFX_CLAMP };
+			if (G->fastShading && (B->state.specs[2] & 1)) {
+				// Fast shading's specialized programs sample a texture without mipmaps through the GPU's own
+				// wrapping (pvr.frag's fastFiltered()): its clamp and flip bits, and its filter
+				uint32_t tsp = B->state.specs[0];
+				sampler.filter = B->variant & 2 ? GFX_LINEAR : GFX_NEAREST;
+				sampler.wrapU = tsp & (1u << 16) ? GFX_CLAMP : tsp & (1u << 18) ? GFX_MIRROR : GFX_REPEAT;
+				sampler.wrapV = tsp & (1u << 15) ? GFX_CLAMP : tsp & (1u << 17) ? GFX_MIRROR : GFX_REPEAT;
+			}
+			gfxBindTexture(D, 0, B->texture, sampler);
 			gfxBindTexture(D, 1, G->palette, (struct GfxSampler) { 0 });
 			gfxBindBuffer(D, 2, uniforms, sizeof(struct Registers));
 		}
