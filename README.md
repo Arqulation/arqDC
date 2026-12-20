@@ -26,7 +26,8 @@ Version 1.0 is its first release; `docs/PLAN.md` says what comes next. What ther
   8-bit PCM and ADPCM, the envelopes, the LFO, the filter), the DSP, the mix and the drive's CD-DA, with
   the G2 DMA that games feed it through.
 - **Disc images** (`src/disc/`): `.gdi` and DiscJuggler's `.cdi` (in a `.zip` too), GD-ROM and CD
-  `.chd`, the CD images Arqulators' disc library reads (`.cue`, `.iso`, `.ccd`, `.mds`, `.ecm`), and
+  `.chd`, a GD-ROM's split `.bin`/`.cue` as Redump writes it (its high-density area from LBA 45000),
+  the CD images Arqulators' disc library reads (`.cue`, `.iso`, `.ccd`, `.mds`, `.ecm`), and
   `.m3u` for several discs, changed through the frontend's disk control.
 - **The Maple devices** (`src/maple/`), from Sega's specifications for each: the controller, the arcade
   stick, the twin stick, the racing controller (with or without its pedals), the fishing controller with

@@ -326,6 +326,164 @@ static struct GdImage* openGdi(const char* path, char* error, size_t errorSize) 
 	return g;
 }
 
+// ---- A GD-ROM's .cue, as Redump writes one: its single-density area's tracks from LBA 0 and its
+// high-density area's (after REM HIGH-DENSITY AREA) from 45000, a FILE for each track or several, a
+// track's INDEX 01 (and INDEX 00, its pregap in the file) as minutes, seconds and frames into its file,
+// and a PREGAP not in the file moving the rest on. A .cue without the high-density area is a CD, read by
+// Arqulators' disc library.
+
+struct CueTrack {
+	int number;
+	struct InPlaceFile* file;
+	uint32_t fileStart;  // the file's first frame's LBA
+	int64_t first, start;  // frames into the file: its first index's, INDEX 01's (-1 not given yet)
+	uint8_t layout, control;
+	uint16_t size;
+	bool high;
+};
+
+static int64_t cueFrames(const char* msf) {
+	int m = 0, sec = 0, f = 0;
+	return sscanf(msf, "%d:%d:%d", &m, &sec, &f) == 3 ? ((int64_t) m * 60 + sec) * 75 + f : -1;
+}
+
+static struct GdImage* openCueText(char* text, const char* folder, char* error, size_t errorSize) {
+	struct GdImage* g = calloc(1, sizeof(*g));
+	struct CueTrack tracks[99];
+	int count = 0;
+	struct InPlaceFile* file = NULL;
+	uint32_t cursor = 0, fileStart = 0, pregap = 0;
+	bool high = false, fileUsed = false;
+	for (char* line = strtok(text, "\r\n"); line; line = strtok(NULL, "\r\n")) {
+		while (*line == ' ' || *line == '\t') {
+			++line;
+		}
+		if (!strncasecmp(line, "REM HIGH-DENSITY AREA", 21)) {
+			high = true;
+			if (file) {
+				cursor = fileStart + (uint32_t) (inPlaceFileSize(file) / (count ? tracks[count - 1].size : 2352));
+			}
+			file = NULL;
+			cursor = cursor > 45000 ? cursor : 45000;
+		} else if (!strncasecmp(line, "FILE ", 5)) {
+			if (file && count) {
+				cursor = fileStart + (uint32_t) (inPlaceFileSize(file) / tracks[count - 1].size);
+			}
+			char name[1024];
+			const char* q = line + 5;
+			if (*q == '"') {
+				const char* end = strchr(q + 1, '"');
+				snprintf(name, sizeof(name), "%.*s", end ? (int) (end - q - 1) : (int) strlen(q + 1), q + 1);
+			} else {
+				snprintf(name, sizeof(name), "%.*s", (int) strcspn(q, " \t"), q);
+			}
+			char path[2048];
+			snprintf(path, sizeof(path), "%s%s", folder, name);
+			file = g->fileCount < 99 ? inPlaceFileOpen(path) : NULL;
+			if (!file) {
+				snprintf(error, errorSize, "The CUE's file is missing: %s", name);
+				return dropImage(g);
+			}
+			g->files[g->fileCount++] = file;
+			fileStart = cursor;
+			fileUsed = false;
+		} else if (!strncasecmp(line, "TRACK ", 6)) {
+			int number = atoi(line + 6);
+			const char* mode = strchr(line + 6, ' ');
+			mode = mode ? mode + 1 : "";
+			if (!file || count == 99 || number < 1 || number > 99) {
+				snprintf(error, errorSize, "The CUE's tracks can't be read");
+				return dropImage(g);
+			}
+			struct CueTrack* t = &tracks[count++];
+			memset(t, 0, sizeof(*t));
+			t->number = number;
+			t->file = file;
+			t->first = t->start = -1;
+			t->high = high;
+			bool audio = !strncasecmp(mode, "AUDIO", 5);
+			t->control = audio ? 0 : 4;
+			t->size = audio || strstr(mode, "/2352") ? 2352 : strstr(mode, "/2336") ? 2336 : 2048;
+			t->layout = t->size == 2352 ? LAYOUT_RAW : t->size == 2048 ? LAYOUT_MODE1 : LAYOUT_MODE2;
+			pregap = 0;
+		} else if (!strncasecmp(line, "PREGAP ", 7) && count) {
+			int64_t n = cueFrames(line + 7);
+			pregap = n > 0 ? (uint32_t) n : 0;
+		} else if (!strncasecmp(line, "INDEX ", 6) && count) {
+			struct CueTrack* t = &tracks[count - 1];
+			int index = atoi(line + 6);
+			const char* at = strchr(line + 6, ' ');
+			int64_t n = at ? cueFrames(at + 1) : -1;
+			if (n < 0) {
+				snprintf(error, errorSize, "The CUE's track %d index can't be read", t->number);
+				return dropImage(g);
+			}
+			if (!fileUsed) {
+				// (a pregap that isn't in the file comes before it)
+				fileStart += pregap;
+				fileUsed = true;
+			}
+			t->fileStart = fileStart;
+			if (t->first < 0) {
+				t->first = n;
+			}
+			if (index == 1) {
+				t->start = n;
+			}
+		}
+	}
+	if (!count) {
+		snprintf(error, errorSize, "The CUE lists no tracks");
+		return dropImage(g);
+	}
+	uint32_t lengths[100] = { 0 };
+	for (int i = 0; i < count; ++i) {
+		struct CueTrack* t = &tracks[i];
+		if (t->start < 0) {
+			t->start = t->first < 0 ? 0 : t->first;
+			t->first = t->first < 0 ? t->start : t->first;
+		}
+		// to the next track's first index in the same file, or the file's end
+		int64_t end = inPlaceFileSize(t->file) / t->size;
+		if (i + 1 < count && tracks[i + 1].file == t->file && tracks[i + 1].first >= 0) {
+			end = tracks[i + 1].first;
+		}
+		if (end <= t->first || t->fileStart + end > GDI_FRAMES_MAX) {
+			snprintf(error, errorSize, "The CUE's track %d doesn't fit its file", t->number);
+			return dropImage(g);
+		}
+		struct ImageTrack* m = &g->tracks[g->count++];
+		m->fad = t->fileStart + (uint32_t) t->first + GDROM_FAD_START;
+		m->frames = (uint32_t) (end - t->first);
+		m->layout = t->layout;
+		m->size = m->stride = t->size;
+		m->file = t->file;
+		m->offset = t->first * t->size;
+		struct GDROMTrack* q = &g->toc.track[t->number];
+		q->fad = t->fileStart + (uint32_t) t->start + GDROM_FAD_START;
+		q->control = t->control;
+		q->session = t->high ? 2 : 1;
+		lengths[t->number] = (uint32_t) (end - t->start);
+	}
+	g->toc.format = GDROM_FORMAT_GDROM;
+	finishToc(&g->toc, lengths, false);
+	return g;
+}
+
+static struct GdImage* openCue(const char* path, char* error, size_t errorSize) {
+	char* text = readText(path);
+	if (!text || !strcasestr(text, "HIGH-DENSITY AREA")) {
+		free(text);
+		return NULL;  // (a CD's: the disc library reads it)
+	}
+	char folder[1024];
+	const char* slash = strrchr(path, '/');
+	snprintf(folder, sizeof(folder), "%.*s", slash ? (int) (slash - path + 1) : 0, path);
+	struct GdImage* g = openCueText(text, folder, error, errorSize);
+	free(text);
+	return g;
+}
+
 // ---- .cdi
 
 // DiscJuggler's .cdi, which has no manual (docs/OPEN.md 20 says what it's read from): the disc's
@@ -629,6 +787,13 @@ struct GdImage* gdImageOpen(const char* path, char* error, size_t errorSize) {
 	}
 	if (hasExtension(path, ".cdi")) {
 		return openCdi(path, error, errorSize);
+	}
+	if (hasExtension(path, ".cue")) {
+		error[0] = 0;
+		struct GdImage* g = openCue(path, error, errorSize);
+		if (g || error[0]) {
+			return g;
+		}
 	}
 	if (hasExtension(path, ".zip")) {
 		struct GdImage* g = openZipped(path, error, errorSize);
