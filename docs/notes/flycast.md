@@ -135,3 +135,31 @@ its header, so that a vertical game or a 4-player one passes the BIOS's check wi
 A driving game's drive board is on the AICA's MIDI: 4-byte packets each way (a command, two 7-bit
 bytes, their XOR), the board answering every packet with the wheel's position; after a reset the game
 checks the wheel moves with the torque it asks for until it turns the motor off.
+
+## Where its speed comes from (commit `7adbf3caef251b153e348df3f469a0f35878339d`)
+
+Read on 2026-12-19 to explain why it runs the same games faster. Each is a shortcut against the
+hardware's timing or arithmetic; arqDC keeps its exact versions unless a measured, bounded rule says
+otherwise (the heuristics standard).
+
+- Cycles by the block (`hw/sh4/dyna/decoder.cpp`, `rec-ARM64/rec_arm64.cpp`): each block's issue
+  cycles are summed once when it is built, and the block subtracts them from the counter at its start,
+  with one compare. Events are checked only there, so an access inside a block happens at the block's
+  start time; the timeslice (`SH4_TIMESLICE`) is 448 cycles.
+- Memory (`GenReadMemoryFast`): a load is three instructions (keep the low 29 bits, add the context's
+  size, load from the base register), with no alignment test and no call. A fault on a non-RAM page
+  rewrites that access into a call.
+- Code written over (`hw/sh4/dyna/blockmanager.cpp`): RAM pages holding code are write-protected, so
+  stores carry no check. The first write to a page unprotects it for good and drops its blocks; blocks
+  built on such a page then compare their own code bytes on entry (`CheckBlock`).
+- The sound CPU (`hw/aica/aica.cpp`, `hw/mem/addrspace.cpp`): the ARM runs one sample's cycles every
+  4535 SH-4 cycles (44.1 kHz), as a scheduled event. Sound RAM is mapped into the SH-4's address space,
+  so the SH-4 reads it with a plain load and never brings the ARM up to date first: a game polling a
+  word the ARM writes sees it change at the next sample.
+- The FPU (`rec_arm64.cpp`): FADD, FMUL and the rest are the host's own instructions on host registers;
+  FMAC is one FMADD (fused, so not the SH-4's rounding); FIPR and FTRV are four-lane NEON multiplies and
+  adds. FPSCR's cause and flag bits are not worked out. Blocks are built for the FPSCR mode they start in.
+- Registers (`hw/sh4/dyna/ssa.cpp`, `ssa_regalloc.h`): each block goes through constant propagation,
+  dead code and dead register removal, expression simplification and shift combining, then guest
+  registers, floating-point ones too, are allocated to host registers across the block.
+- SPG_STATUS is a plain register that a per-scanline event updates (`hw/pvr/spg.cpp`).
