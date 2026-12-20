@@ -165,6 +165,9 @@ struct Gpu {
 	size_t readbackSize;
 	uint32_t paletteWords[1024], fogWords[128];
 	bool paletteSent, fogSent;
+	// every fog table entry 0: table fog (TSP fog mode 0) blends in none of the fog colour, so its polygons
+	// take the variants without fog
+	bool fogZero;
 	struct Texture textures[TEXTURES_MOST];
 	uint32_t textureCount;
 	// textures let go while the draws are made, which earlier draws of the render may still use: freed
@@ -595,6 +598,9 @@ static void polygon(struct Gpu* G, struct DC* dc, const struct HollyScene* S, co
 	}
 	GfxTexture* texture = isp & (1u << 25) ? textureFor(G, dc, P->tcw[vol], tsp) : G->blank;
 	uint8_t variant = variantOf(isp, tsp, P->tcw[vol]);
+	if (G->fogZero && ((tsp >> 22) & 3) == 0) {
+		variant &= (uint8_t) ~4u;
+	}
 	specialize(G, &state, variant, isp, tsp, P->tcw[vol], flags, pass);
 	int scissor[4];
 	if (insideTiles(P, S)) {
@@ -791,6 +797,10 @@ bool gpuRender(void* user, struct DC* dc) {
 	const struct HollyScene* S = &dc->scene;
 	G->render = dc->core.renders;
 	dropDone(G);  // (any a render that ended early left)
+	G->fogZero = true;
+	for (unsigned i = 0; i < 128 && G->fogZero; ++i) {
+		G->fogZero = !(PVR(dc, PVR_FOG_TABLE + 4 * i) & 0xFFFF);
+	}
 	uint32_t sof1 = PVR(dc, PVR_FB_W_SOF1), scaler = PVR(dc, PVR_SCALER_CTL);
 	bool toTexture = sof1 & 0x01000000;
 	int scale = toTexture ? 1 : G->scale, width = (int) S->width * scale, height = (int) S->height * scale;
