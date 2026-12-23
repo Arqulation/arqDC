@@ -406,10 +406,16 @@ static bool taEntry(struct Holly* H, struct HollyTaRun* M, unsigned t, uint32_t 
 	return true;
 }
 
-// The end of a list: an end in every tile's object list, and the list's interrupt.
-static void taEndList(struct Holly* H) {
+// The end of a list: an end in every tile's object list, and the list's interrupt. An end with no list
+// open ends an empty list: its own control word names the list, as a first polygon's would, and the
+// list's interrupt comes all the same, with nothing written (a movie player sends an empty opaque list
+// each frame and waits for its interrupt before it frees the frame's buffer).
+static void taEndList(struct Holly* H, uint32_t pcw) {
 	static const uint16_t listEnd[5] = { HOLLY_INT_OPAQUE, HOLLY_INT_OPAQUE_MODIFIER, HOLLY_INT_TRANSLUCENT, HOLLY_INT_TRANSLUCENT_MODIFIER, HOLLY_INT_PUNCH_THROUGH };
 	if (H->taList == TA_LIST_NONE) {
+		if (((pcw >> 24) & 7) <= TA_LIST_PUNCH_THROUGH) {
+			hollyRaise(H, listEnd[(pcw >> 24) & 7]);
+		}
 		return;
 	}
 	unsigned across, down;
@@ -846,7 +852,7 @@ static void hollyTaParameter(struct Holly* H, const uint32_t* block) {
 		hollyRaise(H, TA_ERROR_ILLEGAL);
 	}
 	switch (type) {
-	case 0: taEndList(H); return;
+	case 0: taEndList(H, pcw); return;
 	case 1:
 		// the user tile clip: the tiles, x and y least and most
 		H->taClip[0] = p[4] & 0x3F;
