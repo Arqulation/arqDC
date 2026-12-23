@@ -104,7 +104,7 @@ struct Constants {
 	uint32_t pass;
 	float background;
 	float tsp;  // how far the TSP samples from the ISP, across and down, in the GPU's pixels
-	uint32_t spare;
+	uint32_t floatDepth;  // the fragment program writes Z times 2^-64 into a float depth buffer
 };
 
 // pvr.frag's registers
@@ -158,7 +158,7 @@ struct Gpu {
 	// volumes' and the fill's
 	GfxProgram *polygons[GPU_VARIANTS], *fastPolygons[GPU_VARIANTS], *volumes, *fill;
 	// the depth from the corners, in 32-bit float depth (pvr.glsl's ARQ_DC_LINEAR_DEPTH)
-	bool linearDepth;
+	bool linearDepth, floatDepth;
 	GfxTexture *depth, *palette, *blank, *picture, *copy;
 	int depthWidth, depthHeight, pictureWidth, pictureHeight, copyWidth, copyHeight;
 	GfxReadback* readback;
@@ -221,6 +221,9 @@ struct Gpu* gpuCreate(GfxDevice* device, int scale, char* error, size_t errorSiz
 	// Linear depth needs a float depth buffer and clip space's depth from 0 to 1, as Vulkan's is: GL's goes
 	// from -1 to 1 and is halved and moved up by a half, which loses depths as small as these.
 	G->linearDepth = gfxCaps(device)->depth32fStencil && !gfxCaps(device)->gl;
+	// (GL's float depth buffer all the same, with the fragment program writing the depth: the logarithm's
+	// 24 bits can't tell a polygon from the background just behind it)
+	G->floatDepth = gfxCaps(device)->depth32fStencil && !G->linearDepth;
 	struct GfxCode vertex = G->linearDepth ? (struct GfxCode) GFX_CODE(linear_pvr_vert) : (struct GfxCode) GFX_CODE(pvr_vert);
 	static const struct GfxCode fragments[2][GPU_VARIANTS] = {
 		{ [0] = GFX_CODE(v0_pvr_frag), [1] = GFX_CODE(v1_pvr_frag), [3] = GFX_CODE(v3_pvr_frag), [4] = GFX_CODE(v4_pvr_frag), [5] = GFX_CODE(v5_pvr_frag), [7] = GFX_CODE(v7_pvr_frag), [9] = GFX_CODE(v9_pvr_frag), [11] = GFX_CODE(v11_pvr_frag), [13] = GFX_CODE(v13_pvr_frag), [15] = GFX_CODE(v15_pvr_frag), [17] = GFX_CODE(v17_pvr_frag), [19] = GFX_CODE(v19_pvr_frag), [21] = GFX_CODE(v21_pvr_frag), [23] = GFX_CODE(v23_pvr_frag) },
@@ -555,7 +558,7 @@ static void specialize(struct Gpu* G, struct GfxState* state, uint8_t variant, u
 	state->specs[0] = tsp & (textured ? 0x00FFE0C0u : 0x00F00000u);
 	state->specs[1] = textured ? tcw & 0xFE000000u : 0;
 	state->specs[2] = 1u | (textured && (isp & (1u << 24)) ? 2u : 0) | flags << 4 | (pass == 1 ? 0x100u : 0) | (textured && G->fastFiltering ? 0x200u : 0);
-	struct GfxLayout layout = { { GFX_FORMAT_RGBA8 }, G->linearDepth ? GFX_FORMAT_DEPTH32F_STENCIL : GFX_FORMAT_DEPTH_STENCIL, 1 };
+	struct GfxLayout layout = { { GFX_FORMAT_RGBA8 }, G->linearDepth || G->floatDepth ? GFX_FORMAT_DEPTH32F_STENCIL : GFX_FORMAT_DEPTH_STENCIL, 1 };
 	GfxProgram* program = G->fastShading ? G->fastPolygons[variant] : G->polygons[variant];
 	if (!gfxPrepared(G->device, program, state, &layout)) {
 		gfxPrepare(G->device, program, state, &layout);
@@ -872,7 +875,7 @@ bool gpuRender(void* user, struct DC* dc) {
 		}
 		G->depthWidth = width > G->depthWidth ? width : G->depthWidth;
 		G->depthHeight = height > G->depthHeight ? height : G->depthHeight;
-		G->depth = makeTexture(G, G->depthWidth, G->depthHeight, G->linearDepth ? GFX_FORMAT_DEPTH32F_STENCIL : GFX_FORMAT_DEPTH_STENCIL, GFX_TEXTURE_TARGET);
+		G->depth = makeTexture(G, G->depthWidth, G->depthHeight, G->linearDepth || G->floatDepth ? GFX_FORMAT_DEPTH32F_STENCIL : GFX_FORMAT_DEPTH_STENCIL, GFX_TEXTURE_TARGET);
 	}
 	if (!target || !G->depth) {
 		return false;
@@ -880,14 +883,14 @@ bool gpuRender(void* user, struct DC* dc) {
 	bool background = S->first[HOLLY_SCENE_OPAQUE] > S->first[HOLLY_SCENE_BACKGROUND];
 	gfxBeginPass(D, &(struct GfxPass) {
 		.colors = { { target, GFX_CLEAR, false, { 0, 0, 0, 0 } } },
-		.depth = { G->depth, GFX_CLEAR, true, { background ? (G->linearDepth ? linearDepthOf(S->backgroundDepth) : depthOf(S->backgroundDepth)) : 0, 0, 0, 0 } },
+		.depth = { G->depth, GFX_CLEAR, true, { background ? (G->linearDepth || G->floatDepth ? linearDepthOf(S->backgroundDepth) : depthOf(S->backgroundDepth)) : 0, 0, 0, 0 } },
 		.area = { 0, 0, width, height },
 	});
 	gfxViewport(D, 0, 0, (float) width, (float) height);
 	// the ISP samples a pixel at its corner or its centre (HALF_OFFSET bit 0), the TSP at its own (bit 1)
 	uint32_t half = PVR(dc, PVR_HALF_OFFSET);
 	float shift = half & 1 ? 0 : 0.5f, tsp = (float) ((int) ((half >> 1) & 1) - (int) (half & 1)) * 0.5f * (float) scale;
-	struct Constants k = { { 2.0f / (float) S->width, 2.0f / (float) S->height, shift, shift }, 0, S->backgroundDepth, tsp, 0 };
+	struct Constants k = { { 2.0f / (float) S->width, 2.0f / (float) S->height, shift, shift }, 0, S->backgroundDepth, tsp, G->floatDepth };
 	// (they change only with the pass, and are sent only then: the GL device streams them again for
 	// each draw they are sent for)
 	bool sent = false;
