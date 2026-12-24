@@ -215,9 +215,13 @@ static int memKind(const struct Inst* in) {
 }
 
 // Returns the shared routine for a kind of access. Code compiled for user mode has its own set, which
-// leave every access to the exact CPU's checks, and code compiled with MMUCR.AT set its own.
+// leave every access to the exact CPU's checks (but those through the MMU's pages, with MMUCR.AT set),
+// and code compiled with MMUCR.AT set its own.
 static uint8_t* memRoutine(const struct Compiler* c, int kind) {
-	return c->block->user ? c->jit->userMemRoutines[kind] : c->mmu ? c->jit->mmuMemRoutines[kind] : c->jit->memRoutines[kind];
+	if (c->block->user) {
+		return c->mmu && c->jit->mmuUserMemRoutines[kind] ? c->jit->mmuUserMemRoutines[kind] : c->jit->userMemRoutines[kind];
+	}
+	return c->mmu ? c->jit->mmuMemRoutines[kind] : c->jit->memRoutines[kind];
 }
 
 // The registers an instruction compiled inline reads and writes, as a mask of R0-R15 (bit 16: GBR).

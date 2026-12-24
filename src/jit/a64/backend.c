@@ -526,7 +526,7 @@ static uint8_t* emitMemRoutine(struct Jit* jit, struct Emitter* e, int kind, boo
 // translates through dc->jitMmuMap (jit.c), to RAM inline, counting the UTLB search the exact CPU makes;
 // any other through the plain routine, but a store queue's, which the UTLB checks. What the map doesn't
 // hold, or translates elsewhere than RAM, goes the slow way, which translates and counts itself.
-static uint8_t* emitMmuRoutine(struct Jit* jit, struct Emitter* e, int kind) {
+static uint8_t* emitMmuRoutine(struct Jit* jit, struct Emitter* e, int kind, bool user) {
 	uint8_t* start = e->p;
 	bool store = kind >= MEM_STORE32;
 	int size = accessSize(kind);
@@ -536,13 +536,22 @@ static uint8_t* emitMmuRoutine(struct Jit* jit, struct Emitter* e, int kind) {
 		aLogicImm(e, A_ANDS_IMM, ZR, 0, (uint32_t) (size - 1));
 		toSlow[slowCount++] = aBcond(e, C_NE, NULL);
 	}
+	uint8_t* toMap = NULL;
+	uint8_t* toMap2 = NULL;
+	if (user) {
+		// user mode: below H'7C000000 through the map, all else the exact CPU's
+		aLsrImm(e, 2, 0, 26);
+		aDpImm(e, A_SUBS_IMM, ZR, 2, 0x1F);
+		toSlow[slowCount++] = aBcond(e, C_HS, NULL);
+		goto map;
+	}
 	// translated: P3 (H'C0000000-H'DFFFFFFF), and below H'7C000000
 	aLsrImm(e, 2, 0, 29);
 	aDpImm(e, A_SUBS_IMM, ZR, 2, 6);
-	uint8_t* toMap = aBcond(e, C_EQ, NULL);
+	toMap = aBcond(e, C_EQ, NULL);
 	aLsrImm(e, 2, 0, 26);
 	aDpImm(e, A_SUBS_IMM, ZR, 2, 0x1F);
-	uint8_t* toMap2 = aBcond(e, C_LO, NULL);
+	toMap2 = aBcond(e, C_LO, NULL);
 	if (kind == MEM_STORE32) {
 		aDpImm(e, A_SUBS_IMM, ZR, 2, 0x38);
 		toSlow[slowCount++] = aBcond(e, C_EQ, NULL);
@@ -550,6 +559,7 @@ static uint8_t* emitMmuRoutine(struct Jit* jit, struct Emitter* e, int kind) {
 	aB(e, jit->memRoutines[kind]);
 	patchHere(e, toMap);
 	patchHere(e, toMap2);
+map:
 	loadField(e, 3, OFF(jitMmuMap), 8);
 	uint8_t* mapped = aCbnzX(e, 3, NULL);
 	toSlow[slowCount++] = aB(e, NULL);
@@ -557,7 +567,7 @@ static uint8_t* emitMmuRoutine(struct Jit* jit, struct Emitter* e, int kind) {
 	aLsrImm(e, 2, 0, 12);
 	aLslImm(e, 2, 2, 2);
 	aLdst(e, L_LDR, 3, 3, 2, L_UXTW);
-	aLogicImm(e, A_ANDS_IMM, ZR, 3, store ? 2u : 1u);
+	aLogicImm(e, A_ANDS_IMM, ZR, 3, (store ? 2u : 1u) << (user ? 2 : 0));
 	toSlow[slowCount++] = aBcond(e, C_EQ, NULL);
 	// the physical address, and RAM's offset in it
 	aLogicImm(e, A_AND_IMM, 3, 3, 0xFFFFF000u);
@@ -622,7 +632,10 @@ bool backendInit(struct Jit* jit) {
 	}
 	uint8_t* mmuStart = e.p;
 	for (int kind = 0; kind < 6; ++kind) {
-		jit->mmuMemRoutines[kind] = emitMmuRoutine(jit, &e, kind);
+		jit->mmuMemRoutines[kind] = emitMmuRoutine(jit, &e, kind, false);
+	}
+	for (int kind = 0; kind < 6; ++kind) {
+		jit->mmuUserMemRoutines[kind] = emitMmuRoutine(jit, &e, kind, true);
 	}
 	if (e.p > e.end) {
 		return false;
@@ -643,7 +656,9 @@ bool backendInit(struct Jit* jit) {
 		snprintf(name, sizeof(name), "userMem.%s", kinds[kind]);
 		jitNameCode(jit->userMemRoutines[kind], kind < 5 ? jit->userMemRoutines[kind + 1] : mmuStart, name);
 		snprintf(name, sizeof(name), "mmuMem.%s", kinds[kind]);
-		jitNameCode(jit->mmuMemRoutines[kind], kind < 5 ? jit->mmuMemRoutines[kind + 1] : e.p, name);
+		jitNameCode(jit->mmuMemRoutines[kind], kind < 5 ? jit->mmuMemRoutines[kind + 1] : jit->mmuUserMemRoutines[0], name);
+		snprintf(name, sizeof(name), "mmuUserMem.%s", kinds[kind]);
+		jitNameCode(jit->mmuUserMemRoutines[kind], kind < 5 ? jit->mmuUserMemRoutines[kind + 1] : e.p, name);
 	}
 	flushCode(jit->codeNext, e.p);
 	jit->codeNext = e.p;

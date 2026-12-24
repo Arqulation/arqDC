@@ -283,6 +283,13 @@ static void removeBlock(struct Jit* jit, struct Block* block) {
 		return;
 	}
 	block->valid = false;
+	if (block->mapped && (block->mappedPrev || jit->mappedBlocks == block)) {
+		*(block->mappedPrev ? &block->mappedPrev->mappedNext : &jit->mappedBlocks) = block->mappedNext;
+		if (block->mappedNext) {
+			block->mappedNext->mappedPrev = block->mappedPrev;
+		}
+		block->mappedNext = block->mappedPrev = NULL;
+	}
 	countLive(jit, block, false);
 	unlinkIncoming(block);
 	removeOutgoing(block);
@@ -340,6 +347,7 @@ static void freeAll(struct Jit* jit) {
 		block = next;
 	}
 	jit->allBlocks = NULL;
+	jit->mappedBlocks = NULL;
 	memset(jit->hash, 0, sizeof(jit->hash));
 	memset(jit->dormant, 0, sizeof(jit->dormant));
 }
@@ -471,6 +479,14 @@ bool jitPlainRead(struct DC* dc, uint32_t address, int size, int32_t* offset) {
 	if (address & (uint32_t) (size - 1)) {
 		return false;
 	}
+	// (in a block from a page the MMU translates, only its own page, which the block's mapping holds)
+	const struct Jit* jit = dc->jit;
+	if (jit->compileMapped) {
+		if ((address ^ jit->compilePc) & ~jit->compileOffset) {
+			return false;
+		}
+		address += jit->compileDelta;
+	}
 	switch (codeKindOf(dc, address)) {
 	case CODE_BIOS:
 		if (offset) {
@@ -489,18 +505,103 @@ bool jitPlainRead(struct DC* dc, uint32_t address, int size, int32_t* offset) {
 
 static void slotFailed(struct DC* dc, uint32_t branch);
 
-// The instruction running now: its branch's, for a delay slot.
+// The instruction running now: its branch's, for a delay slot. (Where its code is, in a page the MMU
+// translates.)
 static uint32_t currentInstruction(struct DC* dc) {
-	return dc->cpu.at;
+	uint32_t at = dc->cpu.at, code, offset, data;
+	return (dc->cpu.mmucr & 1) && dcJitCodeAddress(dc, at, &code, &offset, &data) ? code : at;
 }
 
 // The MMU's pages for compiled code (dc->jitMmuMap): for each 4 KB page of the guest's 4 GB that an
 // access translated through the UTLB lately, its physical page with bit 0 for a privileged read and
-// bit 1 for a privileged write that the UTLB lets through without an exception. The MMU routines
+// bit 1 for a privileged write that the UTLB lets through without an exception (bits 2 and 3: a user
+// mode read and write, where the entry holds in user mode too). The MMU routines
 // translate through it inline and count the UTLB search the exact CPU would make; anything the map
 // doesn't hold goes the slow way, which translates through the UTLB itself and fills the map. Any
 // change to the TLB, PTEH or MMUCR empties it.
-enum { MMU_READ = 1, MMU_WRITE = 2 };
+enum { MMU_READ = 1, MMU_WRITE = 2, MMU_USER_READ = 4, MMU_USER_WRITE = 8 };
+
+// Puts a block from a page the MMU translates on the list a TLB change looks through.
+static void listMapped(struct Jit* jit, struct Block* block) {
+	if (!block->mapped) {
+		return;
+	}
+	block->mappedPrev = NULL;
+	block->mappedNext = jit->mappedBlocks;
+	if (jit->mappedBlocks) {
+		jit->mappedBlocks->mappedPrev = block;
+	}
+	jit->mappedBlocks = block;
+}
+
+// The blocks from pages the MMU translates whose mapping a TLB change may have touched go (dormant, so
+// they come back where the page is mapped the same again): those in the pages of each entry that
+// changed, before or after, or the unshared ones when the ASID changed, or all of them when MMUCR.SV
+// or AT did. The TLB, ASID and MMUCR are kept to compare against next time. (An ITLB entry the CPU
+// copied from the UTLB, as it does on an ITLB miss, maps nothing the UTLB didn't.)
+static bool touches(const struct Block* block, uint32_t address, uint32_t data) {
+	static const uint32_t offsets[4] = { 0x3FF, 0xFFF, 0xFFFF, 0xFFFFF };
+	if (!(data & 0x100)) {
+		return false;
+	}
+	return !((block->pc ^ address) & block->pageMask & ~offsets[(data >> 6 & 2) | (data >> 4 & 1)] & 0xFFFFFC00u);
+}
+
+static bool inUtlb(const struct SH4* S, uint32_t address, uint32_t data) {
+	for (int i = 0; i < 64; ++i) {
+		if (S->utlb[i].address == address && S->utlb[i].data == data) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void dropMapped(struct DC* dc) {
+	struct Jit* jit = dc->jit;
+	const struct SH4* S = &dc->cpu;
+	uint32_t changed[136][2];
+	int count = 0;
+	bool all = ((S->mmucr ^ jit->seenMmucr) & 0x101) != 0;
+	bool asid = ((S->pteh ^ jit->seenAsid) & 0xFF) != 0;
+	for (int i = 0; i < 68; ++i) {
+		const struct SH4Tlb* e = i < 64 ? &S->utlb[i] : &S->itlb[i - 64];
+		uint32_t* seen = jit->seenTlb[i];
+		if (seen[0] == e->address && seen[1] == e->data) {
+			continue;
+		}
+		if (i < 64 || !inUtlb(S, seen[0], seen[1])) {
+			changed[count][0] = seen[0];
+			changed[count++][1] = seen[1];
+		}
+		if (i < 64 || !inUtlb(S, e->address, e->data)) {
+			changed[count][0] = e->address;
+			changed[count++][1] = e->data;
+		}
+		seen[0] = e->address;
+		seen[1] = e->data;
+	}
+	jit->seenMmucr = S->mmucr;
+	jit->seenAsid = S->pteh & 0xFF;
+	if (!count && !all && !asid) {
+		return;
+	}
+	struct Block* block = jit->mappedBlocks;
+	while (block) {
+		struct Block* next = block->mappedNext;
+		bool drop = all || (asid && !block->shared);
+		for (int i = 0; i < count && !drop; ++i) {
+			drop = touches(block, changed[i][0], changed[i][1]);
+		}
+		if (drop) {
+			// (its careful copy, the next on the list perhaps, goes with it)
+			while (next && next == block->twin) {
+				next = next->mappedNext;
+			}
+			removeBlock(jit, block);
+		}
+		block = next;
+	}
+}
 
 void jitTlbChanged(struct DC* dc) {
 	struct Jit* jit = dc->jit;
@@ -518,15 +619,18 @@ void jitTlbChanged(struct DC* dc) {
 	if ((bool) (dc->cpu.mmucr & 1) != jit->mmuCompiled) {
 		jit->flushRequested = true;
 	}
+	dropMapped(dc);
 }
 
 // A slow access with MMUCR.AT set, which dcJitDataOk() passed: translated as the exact CPU does, and
-// its page put in the map when the map can hold it (a page of 4 KB or more, to RAM, in privileged mode).
+// its page put in the map when the map can hold it (a page of 4 KB or more, to RAM). User mode's rights
+// go in too where user mode would match the entry: filled in user mode, or a shared page, or with
+// MMUCR.SV clear (privileged mode then matches ASIDs as user mode does).
 static void mmuAccess(struct DC* dc, uint32_t* address, int size, bool write) {
 	struct Jit* jit = dc->jit;
 	uint32_t va = *address;
 	uint32_t data = dcJitTranslate(dc, address, size, write);
-	if (!data || userMode(dc) || !jit->mmuMemRoutines[0] || !((data >> 7 & 1) | (data >> 4 & 1)) || ((*address >> 26) & 7) != 3) {
+	if (!data || !jit->mmuMemRoutines[0] || !((data >> 7 & 1) | (data >> 4 & 1)) || ((*address >> 26) & 7) != 3) {
 		return;
 	}
 	if (!dc->jitMmuMap) {
@@ -542,7 +646,15 @@ static void mmuAccess(struct DC* dc, uint32_t* address, int size, bool write) {
 		}
 		++jit->mmuFilledCount;
 	}
-	dc->jitMmuMap[page] = (*address & 0xFFFFF000u) | MMU_READ | ((pr & 1) && (data & 4) ? MMU_WRITE : 0);
+	uint32_t bits = MMU_READ | ((pr & 1) && (data & 4) ? MMU_WRITE : 0);
+	if (userMode(dc) || (data & 2) || !(dc->cpu.mmucr & 0x100)) {
+		bits |= ((pr & 2) ? MMU_USER_READ : 0) | (pr == 3 && (data & 4) ? MMU_USER_WRITE : 0);
+	}
+	uint32_t old = dc->jitMmuMap[page];
+	if (!((old ^ *address) & 0xFFFFF000u)) {
+		bits |= old & 0xFu;
+	}
+	dc->jitMmuMap[page] = (*address & 0xFFFFF000u) | bits;
 }
 
 // Handles a compiled load or store that left the inline path. An access the exact CPU would take an
@@ -1012,6 +1124,7 @@ static void registerBlock(struct Jit* jit, struct Block* block) {
 	entry->key = key;
 	entry->entry = block->entry;
 	addPages(jit, block);
+	listMapped(jit, block);
 }
 
 // Whether the game keeps changing a word into other instructions as it runs.
@@ -1028,19 +1141,19 @@ static bool alone(struct Jit* jit, int kind, uint32_t address) {
 }
 
 // A block whose code was copied away and back again doesn't need recompiling.
-static struct Block* revive(struct DC* dc, uint32_t key) {
+static struct Block* revive(struct DC* dc, uint32_t key, bool mapped, uint32_t delta) {
 	struct Jit* jit = dc->jit;
 	struct Block** prev = &jit->dormant[hashBlock(key)];
 	for (; *prev; prev = &(*prev)->dormantNext) {
 		struct Block* block = *prev;
-		if (blockKey(block->pc, block->user) != key) {
+		if (blockKey(block->pc, block->user) != key || block->mapped != mapped || block->delta != delta) {
 			continue;
 		}
 		// A head's check left in a block that is no longer one would leave at its start forever.
 		if (block->idleHead != jitIsIdleHead(jit, key)) {
 			continue;
 		}
-		const uint8_t* code = codePointer(dc, block->pc);
+		const uint8_t* code = codePointer(dc, block->pc + block->delta);
 		if (!code || memcmp(code, block->bytes, block->bodyStop - block->start)) {
 			continue;
 		}
@@ -1387,21 +1500,32 @@ static struct Block* compileBlock(struct DC* dc, uint32_t pc, bool user, const s
 	uint32_t limit = careful ? parent->end : 0;
 	struct Jit* jit = dc->jit;
 	struct Inst insts[MAX_BLOCK_INSTS];
-	int kind = codeKindOf(dc, pc);
+	// Where the code is: pc + delta, in a page that ends where the MMU's page does (offset), when it
+	// translates pc
+	uint32_t at, offset, data;
+	if (!dcJitCodeAddress(dc, pc, &at, &offset, &data)) {
+		return NULL;
+	}
+	bool mapped = (dc->cpu.mmucr & 1) && dcJitTranslated(pc);
+	uint32_t delta = at - pc;
+	if (careful && (parent->mapped != mapped || parent->delta != delta)) {
+		return NULL;
+	}
+	int kind = codeKindOf(dc, at);
 	uint32_t mask = mirrorMask(kind);
 	int count = 0;
 	uint32_t address = pc;
 	// A delayed branch's slot follows it in the block, so there is always room for one more.
 	while (count < MAX_BLOCK_INSTS - 1) {
 		struct Inst* in = &insts[count];
-		jitDecode(dc, in, address, dcJitFetch(dc, address), user, false);
+		jitDecode(dc, in, address, dcJitFetch(dc, address + delta), user, false);
 		++count;
 		address += 2;
 		if (in->kind == I_BRANCH && in->delayed) {
 			struct Inst* slot = &insts[count];
-			bool here = codeKindOf(dc, address) == kind && !((address ^ pc) & ~mask);
+			bool here = codeKindOf(dc, address + delta) == kind && !((address ^ pc) & ~mask) && !((address ^ pc) & ~offset);
 			if (here) {
-				jitDecode(dc, slot, address, dcJitFetch(dc, address), user, true);
+				jitDecode(dc, slot, address, dcJitFetch(dc, address + delta), user, true);
 			}
 			if (!here || !slotCompiled(slot)) {
 				in->kind = I_STEP;
@@ -1413,10 +1537,10 @@ static struct Block* compileBlock(struct DC* dc, uint32_t pc, bool user, const s
 		if (endsBlock(in)) {
 			break;
 		}
-		if (codeKindOf(dc, address) != kind || ((address ^ pc) & ~mask) || address == limit) {
+		if (codeKindOf(dc, address + delta) != kind || ((address ^ pc) & ~mask) || ((address ^ pc) & ~offset) || address == limit) {
 			break;
 		}
-		if (!careful && (address & 3) == 0 && (alone(jit, kind, address) || alone(jit, kind, address - 4))) {
+		if (!careful && (address & 3) == 0 && (alone(jit, kind, address + delta) || alone(jit, kind, address + delta - 4))) {
 			break;
 		}
 	}
@@ -1429,10 +1553,14 @@ static struct Block* compileBlock(struct DC* dc, uint32_t pc, bool user, const s
 	block->pc = pc;
 	block->end = end;
 	block->user = user;
+	block->mapped = mapped;
+	block->delta = delta;
+	block->shared = (data & 2) != 0;
+	block->pageMask = ~offset;
 	block->careful = careful;
 	block->count = count;
 	block->codeKind = kind;
-	block->start = canonical(kind, pc);
+	block->start = canonical(kind, at);
 	block->bodyStop = block->start + (uint32_t) count * 2;
 	block->stop = block->bodyStop;
 	noteWords(jit, block);
@@ -1444,7 +1572,12 @@ static struct Block* compileBlock(struct DC* dc, uint32_t pc, bool user, const s
 
 	// A full code memory reclaims a slot to make room, but not the one the block this copies is in.
 	jit->pinned = parent;
+	jit->compileMapped = mapped;
+	jit->compilePc = pc;
+	jit->compileDelta = delta;
+	jit->compileOffset = offset;
 	bool const compiled = backendCompile(jit, block, insts, count);
+	jit->compileMapped = false;
 	jit->pinned = NULL;
 	if (!compiled) {
 		free(block->sites);
@@ -1458,7 +1591,10 @@ static struct Block* compileBlock(struct DC* dc, uint32_t pc, bool user, const s
 	if (last > 0 && insts[last].slot) {
 		--last;
 	}
-	idleSpan(jit, block, &insts[last]);
+	// (no waiting loops looked for in a mapped page: they peek at memory by the addresses they read)
+	if (!mapped) {
+		idleSpan(jit, block, &insts[last]);
+	}
 	addRanges(jit, block);
 	countLive(jit, block, true);
 	block->allNext = jit->allBlocks;
@@ -1476,7 +1612,7 @@ static struct Block* compileBlock(struct DC* dc, uint32_t pc, bool user, const s
 		if (kind == CODE_RAM) {
 			block->bytes = malloc(block->bodyStop - block->start);
 			if (block->bytes) {
-				memcpy(block->bytes, codePointer(dc, pc), block->bodyStop - block->start);
+				memcpy(block->bytes, codePointer(dc, at), block->bodyStop - block->start);
 			}
 		}
 		registerBlock(jit, block);
@@ -1537,11 +1673,22 @@ static int compileAfter(void) {
 static struct Block* getBlock(struct DC* dc, uint32_t pc, bool user) {
 	struct Jit* jit = dc->jit;
 	uint32_t key = blockKey(pc, user);
+	// (a block from a page the MMU translates holds while its page is mapped where it was; else it goes,
+	// for one from where the page is now)
+	uint32_t at, offset, data;
+	if (!dcJitCodeAddress(dc, pc, &at, &offset, &data)) {
+		return NULL;
+	}
+	bool mapped = (dc->cpu.mmucr & 1) && dcJitTranslated(pc);
 	struct Block* block = findBlock(jit, key);
+	if (block && (block->mapped != mapped || block->delta != at - pc)) {
+		removeBlock(jit, block);
+		block = NULL;
+	}
 	if (block) {
 		return block;
 	}
-	block = revive(dc, key);
+	block = revive(dc, key, mapped, at - pc);
 	if (block) {
 		return block;
 	}
@@ -1617,10 +1764,14 @@ static bool compilable(struct DC* dc, uint32_t pc, bool user) {
 	if ((pc & 1) || (user && pc >= 0x80000000)) {
 		return false;
 	}
-	// With MMUCR.AT set, code at an address the MMU translates is the exact CPU's (and all of it where
-	// the backend has no MMU routines).
-	if ((dc->cpu.mmucr & 1) && (!dc->jit->mmuMemRoutines[0] || dcJitTranslated(pc))) {
-		return false;
+	// With MMUCR.AT set, all code is the exact CPU's where the backend has no MMU routines; code at an
+	// address the MMU translates is compiled from where its page is mapped now, if the fetch wouldn't
+	// take an exception.
+	if (dc->cpu.mmucr & 1) {
+		uint32_t offset, data;
+		if (!dc->jit->mmuMemRoutines[0] || !dcJitCodeAddress(dc, pc, &pc, &offset, &data)) {
+			return false;
+		}
 	}
 	return codeKindOf(dc, pc) != CODE_NONE;
 }
@@ -2581,6 +2732,12 @@ void jitRunLoop(struct DC* dc) {
 		}
 		if (!entry && mid && !findBlock(jit, key)) {
 			const struct Block* within = blockWithin(jit, pc, user);
+			if (within && within->mapped) {
+				uint32_t at, offset, data;
+				if (!dcJitCodeAddress(dc, pc, &at, &offset, &data) || within->delta != at - pc) {
+					within = NULL;
+				}
+			}
 			// The block's careful copy, if it has one, goes on from any of its instructions but a
 			// delay slot.
 			const struct Block* twin = within ? within->twin : NULL;

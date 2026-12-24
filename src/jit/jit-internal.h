@@ -163,6 +163,14 @@ struct Block {
 	uint32_t pc;
 	uint32_t end;
 	bool user;
+	// Compiled from a page the MMU translates (MMUCR.AT): its code is at pc + delta (an untranslated
+	// address), which holds only while the TLB still maps its page there. Such blocks are listed
+	// (mappedNext, mappedPrev) and go when a TLB change touches their page (pageMask: the bits that
+	// name it), or the ASID changes and the page isn't shared.
+	bool mapped, shared;
+	uint32_t delta, pageMask;
+	struct Block* mappedNext;
+	struct Block* mappedPrev;
 	// In the dispatcher's direct-mapped table
 	bool cached;
 	// Cleared once the code it was compiled from has changed; then nothing links or dispatches to
@@ -477,6 +485,11 @@ struct Jit {
 	struct Block* hash[BLOCK_HASH_SIZE];
 	struct Block* dormant[BLOCK_HASH_SIZE];
 	struct Block* allBlocks;
+	// The valid blocks from pages the MMU translates, and the TLB, ASID and MMUCR they were compiled
+	// under (a TLB change compares against these to find the blocks it touches)
+	struct Block* mappedBlocks;
+	uint32_t seenTlb[68][2];
+	uint32_t seenAsid, seenMmucr;
 	struct PageNode** pages[CODE_KINDS];
 	uint32_t pageCount[CODE_KINDS];
 	// The rewrite counts of the RAM code has been compiled from, by 64 KB (NULL where none has).
@@ -515,9 +528,15 @@ struct Jit {
 	// With MMUCR.AT set: privileged code's routines, through dc->jitMmuMap (NULL where the backend has
 	// none: the exact CPU runs everything then).
 	uint8_t* mmuMemRoutines[6];
+	// The same for code compiled for user mode with MMUCR.AT set
+	uint8_t* mmuUserMemRoutines[6];
 	// MMUCR.AT as the code in the code memory was compiled for, and the pages of dc->jitMmuMap filled
 	// (all of it when mmuFilledCount is past the list).
 	bool mmuCompiled;
+	// The block being compiled, when the MMU translates its page: its first address, where its code
+	// is (pc + delta) and its page's offset bits, for jitPlainRead()
+	bool compileMapped;
+	uint32_t compilePc, compileDelta, compileOffset;
 	uint32_t mmuFilled[1024];
 	uint32_t mmuFilledCount;
 
@@ -665,6 +684,7 @@ uint32_t jitHelperPref(struct DC* dc, uint32_t opcode, uint32_t address);
 // The key of the block an exception left the CPU at.
 uint32_t jitFaultKey(struct DC*);
 uint16_t dcJitFetch(struct DC*, uint32_t pc);
+bool dcJitCodeAddress(struct DC*, uint32_t pc, uint32_t* at, uint32_t* offset, uint32_t* data);
 // A data access's checks without the exception: false where the exact CPU would take one.
 bool dcJitDataOk(struct DC*, uint32_t address, int size, bool write);
 uint32_t dcJitTranslate(struct DC*, uint32_t* address, int size, bool write);

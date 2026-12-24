@@ -1747,7 +1747,44 @@ const void* dcJitFpuHelper(unsigned id) {
 	}
 }
 
+// Where the code at a PC is as the CPU would fetch it now: with MMUCR.AT set, where the MMU translates,
+// through the UTLB's entry (changing nothing), as an address in P1, with the page's offset bits and the
+// entry's data; elsewhere the PC itself (offset all ones, data 0). False where the fetch would take an
+// exception, or where the ITLB holds the page somewhere else than the UTLB does (left to the exact
+// CPU), so code compiled from here holds until the UTLB changes.
+bool dcJitCodeAddress(struct DC* dc, uint32_t pc, uint32_t* at, uint32_t* offset, uint32_t* data) {
+	struct SH4* S = &dc->cpu;
+	*data = 0;
+	if (!(S->mmucr & SH4_MMUCR_AT) || !sh4Translated(pc)) {
+		*at = pc;
+		*offset = 0xFFFFFFFFu;
+		return true;
+	}
+	int u = sh4UtlbPeek(S, pc);
+	if (u < 0) {
+		return false;
+	}
+	uint32_t d = S->utlb[u].data;
+	uint32_t o = sh4TlbOffset(d);
+	for (int i = 0; i < 4; ++i) {
+		if (sh4TlbMatches(S, &S->itlb[i], pc) && (((S->itlb[i].data ^ d) & 0x1FFFFC00u & ~o) || sh4TlbOffset(S->itlb[i].data) != o)) {
+			return false;
+		}
+	}
+	if (!(S->regs.sr & SH4_SR_MD) && !(d & 0x40)) {
+		return false;
+	}
+	*at = 0x80000000u | (d & 0x1FFFFC00u & ~o) | (pc & o);
+	*offset = o;
+	*data = d;
+	return true;
+}
+
 uint16_t dcJitFetch(struct DC* dc, uint32_t pc) {
+	uint32_t at, offset, data;
+	if ((dc->cpu.mmucr & SH4_MMUCR_AT) && dcJitCodeAddress(dc, pc, &at, &offset, &data)) {
+		pc = at;
+	}
 	return SH4_FETCH(&dc->cpu, sh4FetchAddr(&dc->cpu, pc));
 }
 
