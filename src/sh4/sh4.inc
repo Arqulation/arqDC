@@ -400,23 +400,44 @@ static unsigned sh4ItlbVictim(const struct SH4* S) {
 	return (lrui & 0x0B) == 0x00 ? 3 : 0;
 }
 
+// What of a UTLB entry's data the ITLB takes: PPN, V, SZ, PR's upper bit, C, SH
+enum { SH4_ITLB_DATA = 0x1FFFFDDA };
+
+// A UTLB entry replaced or changed: the ITLB's copy of what it was goes. (The hardware keeps the copy
+// until the ITLB needs the room, or software clears it. Compiled code makes no ITLB fetches, so what
+// the ITLB holds depends on how much of the program is compiled; this way that changes nothing.)
+static void sh4UtlbReplaced(struct SH4* S, const struct SH4Tlb* old, const struct SH4Tlb* now) {
+	if (!(old->data & SH4_TLB_V) || (old->address == now->address && !((old->data ^ now->data) & SH4_ITLB_DATA))) {
+		return;
+	}
+	for (int i = 0; i < 4; ++i) {
+		if (S->itlb[i].address == old->address && S->itlb[i].data == (old->data & SH4_ITLB_DATA)) {
+			S->itlb[i].data &= ~SH4_TLB_V;
+		}
+	}
+}
+
 // An instruction fetch through the ITLB (figure 3.11), filled from the UTLB on a miss (3.5.4): the
-// physical address, or false after the exception (spc: where it returns to).
+// physical address, or false after the exception (spc: where it returns to). Only a search that finds
+// nothing moves URC on, though the hardware's do each time: compiled code, which fetches nothing,
+// has then moved it as far as the exact CPU. (A miss must, or its page and the data's could replace
+// each other for ever.)
 static bool sh4ItlbAccess(struct SH4* S, uint32_t va, uint32_t spc, uint32_t* pa) {
 	int found = -1;
 	for (int i = 0; i < 4 && found < 0; ++i) {
 		found = sh4TlbMatches(S, &S->itlb[i], va) ? i : -1;
 	}
 	if (found < 0) {
-		int u = sh4UtlbFind(S, va);
+		int u = sh4UtlbPeek(S, va);
 		if (u < 0) {
+			sh4UtlbFind(S, va);
 			sh4MmuException(S, va, SH4_EXC_TLB_MISS_READ, spc, SH4_VECTOR_TLB_MISS);
 			return false;
 		}
 		found = (int) sh4ItlbVictim(S);
 		struct SH4Tlb* e = &S->itlb[found];
 		e->address = S->utlb[u].address;
-		e->data = S->utlb[u].data & 0x1FFFFDDA;  // PPN, V, SZ, PR's upper bit, C, SH
+		e->data = S->utlb[u].data & SH4_ITLB_DATA;
 		e->assist = S->utlb[u].assist;
 	}
 	sh4ItlbUsed(S, (unsigned) found);
@@ -453,7 +474,10 @@ static uint32_t sh4TlbArrayRead(const struct SH4* S, uint32_t a) {
 static void sh4TlbArrayWriteOf(struct SH4* S, uint32_t a, uint32_t v);
 
 static void sh4TlbArrayWrite(struct SH4* S, uint32_t a, uint32_t v) {
+	const struct SH4Tlb* e = &S->utlb[(a >> 8) & 63];
+	struct SH4Tlb old = *e;
 	sh4TlbArrayWriteOf(S, a, v);
+	sh4UtlbReplaced(S, &old, e);
 	SH4_TLB_CHANGED(S);
 }
 
@@ -1945,7 +1969,12 @@ static bool sh4ExecuteId(struct SH4* S, uint32_t pc, uint32_t op, unsigned id, b
 #ifndef SH4_FLAT
 		// PTEH, PTEL and PTEA into the UTLB entry MMUCR.URC names (3.6.1)
 		SH4_UTLB_CATCH_UP(S);
-		S->utlb[(S->mmucr >> 10) & 63] = (struct SH4Tlb) { S->pteh & 0xFFFFFCFF, S->ptel & 0x1FFFFDFF, S->ptea & 0xF };
+		{
+			struct SH4Tlb* e = &S->utlb[(S->mmucr >> 10) & 63];
+			struct SH4Tlb old = *e;
+			*e = (struct SH4Tlb) { S->pteh & 0xFFFFFCFF, S->ptel & 0x1FFFFDFF, S->ptea & 0xF };
+			sh4UtlbReplaced(S, &old, e);
+		}
 		SH4_TLB_CHANGED(S);
 #endif
 		break;

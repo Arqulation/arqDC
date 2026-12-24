@@ -224,6 +224,16 @@ static uint8_t* memRoutine(const struct Compiler* c, int kind) {
 	return c->mmu ? c->jit->mmuMemRoutines[kind] : c->jit->memRoutines[kind];
 }
 
+// Whether memory is reached through the fast map: privileged code's, and with MMUCR.AT set only that of
+// code which isn't itself in a page the MMU translates (its data mostly is too, and every access to it
+// would fault once to find that out).
+static bool usesFast(const struct Compiler* c) {
+	if (c->block->user) {
+		return false;
+	}
+	return c->mmu ? c->jit->fastMmu && !c->block->mapped : c->jit->fast != NULL;
+}
+
 // The registers an instruction compiled inline reads and writes, as a mask of R0-R15 (bit 16: GBR).
 // Returns false for one a waiting loop can't hold.
 static bool idleRegs(const struct Inst* in, uint32_t* reads, uint32_t* writes) {

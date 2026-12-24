@@ -766,13 +766,15 @@ struct Compiler {
 	int fpuSlowCount;
 };
 
+static bool usesFast(const struct Compiler* c);
+
 // A load or store through the fast map: RAM's accesses can't change when events are due, so its way
 // out of line checks for them after the access, and no check follows it inline. (Not in a careful
 // copy, which checks before every instruction, nor in a delay slot or before one, whose branch and it
-// are one step; not with MMUCR.AT set or in user mode, which take the memory routine every time.)
+// are one step; nor for code that takes the memory routine every time, usesFast().)
 // An FPU load or store counts when FPSCR.SZ is known to be clear there, so it is one access.
 static bool memStatic(const struct Compiler* c, const struct Inst* in) {
-	if (!c->jit->fast || c->block->user || c->mmu || c->careful || in->slot) {
+	if (!usesFast(c) || c->careful || in->slot) {
 		return false;
 	}
 	int index = (int) (in - c->insts);
@@ -1435,13 +1437,19 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 	// The instruction's clocks come first, so a register sees the time it is read or written at:
 	// added here when the memory routine is called inline, else by the way out of line, which only a
 	// register or an access the fast map doesn't hold takes (RAM's time is no one's to see).
-	bool fast = c->jit->fast && !c->block->user && !c->mmu;
+	bool fast = usesFast(c);
 	if (!fast) {
 		flushPending(c);
 	}
 	if (in->id == SH4_OP_MOVWPC || in->id == SH4_OP_MOVLPC) {
 		int32_t offset;
 		if (jitPlainRead(c->dc, in->target, in->size, &offset)) {
+			if (c->block->mapped) {
+				// (the UTLB search the exact CPU makes for it)
+				loadField(e, 16, OFF(utlbSearches), 4);
+				aDpImm(e, A_ADD_IMM, 16, 16, 1);
+				storeField(e, 16, OFF(utlbSearches), 4);
+			}
 			if (in->size == 4) {
 				loadField(e, rn, (uint32_t) offset, 4);
 			} else {
@@ -1741,7 +1749,7 @@ static void fpuAccess(struct Compiler* c, const struct Inst* in, uint32_t field,
 	if (!in->load) {
 		loadField(e, 1, field, 4);
 	}
-	if (c->jit->fast && !c->block->user && !c->mmu) {
+	if (usesFast(c)) {
 		emitFastAccess(c, in, in->load ? MEM_LOAD32 : MEM_STORE32, 0);
 		if (c->lastSlow) {
 			c->lastSlow->field = field;
@@ -2199,7 +2207,7 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 	uint8_t* send = NULL;
 	uint8_t* late[1] = { NULL };
 	int slowCount = 0, lateCount = 0, lateAdd = 0;
-	bool const fast = c->jit->fast && !c->block->user && !c->mmu;
+	bool const fast = usesFast(c);
 	clobberFlags(c);
 	if (!fast) {
 		flushPending(c);

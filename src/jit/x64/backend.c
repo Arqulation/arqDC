@@ -342,6 +342,72 @@ static uint8_t* emitMemRoutine(struct Jit* jit, struct Emitter* e, int kind, boo
 	return start;
 }
 
+// The routines for code compiled with MMUCR.AT set: an address the MMU translates goes through the
+// MMU's pages (dc->jitMmuMap, which holds only RAM's), counting the UTLB search the exact CPU would
+// make; privileged code's others go to the ordinary routine, and user mode's to the exact CPU.
+static uint8_t* emitMmuRoutine(struct Jit* jit, struct Emitter* e, int kind, bool user) {
+	uint8_t* start = e->p;
+	bool store = kind >= MEM_STORE32;
+	int size = accessSize(kind);
+	uint8_t* toSlow[6];
+	int slowCount = 0;
+	if (size > 1) {
+		xTestI(e, 1, R(RCX), (uint32_t) (size - 1));
+		toSlow[slowCount++] = xJcc(e, CC_NE, NULL);
+	}
+	xMovRR(e, 4, RAX, RCX);
+	xShiftI(e, X_SHR, 4, R(RAX), 26);
+	xAluI(e, X_CMP, 4, R(RAX), 0x1F);
+	if (user) {
+		toSlow[slowCount++] = xJcc(e, CC_AE, NULL);
+	} else {
+		// translated: below H'7C000000, and P3 (H'C0000000-H'DFFFFFFF)
+		uint8_t* toMap = xJcc(e, CC_B, NULL);
+		if (kind == MEM_STORE32) {
+			xAluI(e, X_CMP, 4, R(RAX), 0x38);
+			toSlow[slowCount++] = xJcc(e, CC_E, NULL);
+		}
+		xShiftI(e, X_SHR, 4, R(RAX), 3);
+		xAluI(e, X_CMP, 4, R(RAX), 6);
+		xJcc(e, CC_NE, jit->memRoutines[kind]);
+		patchHere(e, toMap);
+	}
+	xLoad(e, 8, RAX, M(R15, OFF(jitMmuMap)));
+	xTest(e, 8, R(RAX), RAX);
+	toSlow[slowCount++] = xJcc(e, CC_E, NULL);
+	xPush(e, RCX);
+	xShiftI(e, X_SHR, 4, R(RCX), 12);
+	xLoad(e, 4, RAX, MI(RAX, RCX, 4, 0));
+	xPop(e, RCX);
+	xTestI(e, 1, R(RAX), (store ? 2u : 1u) << (user ? 2 : 0));
+	toSlow[slowCount++] = xJcc(e, CC_E, NULL);
+	// the physical address, in ecx from here, and RAM's offset in it
+	xAluI(e, X_AND, 4, R(RAX), (int32_t) 0xFFFFF000);
+	xAluI(e, X_AND, 4, R(RCX), 0xFFF);
+	xAluRR(e, X_OR, 4, R(RCX), RAX);
+	xAluI(e, X_ADD, 4, M(R15, OFF(utlbSearches)), 1);
+	xMovRR(e, 4, RAX, RCX);
+	xAluI(e, X_AND, 4, R(RAX), jit->dc->ramMask);
+	if (store) {
+		xStore(e, size, MI(R15, RAX, 1, OFF(ram)), RDX);
+		xShiftI(e, X_SHR, 4, R(RAX), 2);
+		xAluI(e, X_CMP, 1, MI(R15, RAX, 1, OFF(ramCode)), 0);
+		uint8_t* clean = xJcc(e, CC_E, NULL);
+		xLoad(e, 8, RAX, M(RSP, 0));
+		xStore(e, 8, M(R15, OFF(siteReturn)), RAX);
+		emitPreserveCall(e, jitHelperCodeWrite, codeWriteArgs, false);
+		patchHere(e, clean);
+	} else {
+		emitLoadData(e, kind, OFF(ram));
+	}
+	xRet(e);
+	for (int i = 0; i < slowCount; ++i) {
+		patchHere(e, toSlow[i]);
+	}
+	emitSlowPath(jit, e, kind);
+	return start;
+}
+
 // Emits everything shared: the entry and exit, the dispatchers, and the memory routines. They are
 // emitted once and sit before the first block.
 bool backendInit(struct Jit* jit) {
@@ -369,6 +435,13 @@ bool backendInit(struct Jit* jit) {
 	for (int kind = 0; kind < 6; ++kind) {
 		jit->userMemRoutines[kind] = emitMemRoutine(jit, &e, kind, true);
 	}
+	uint8_t* mmuStart = e.p;
+	for (int kind = 0; kind < 6; ++kind) {
+		jit->mmuMemRoutines[kind] = emitMmuRoutine(jit, &e, kind, false);
+	}
+	for (int kind = 0; kind < 6; ++kind) {
+		jit->mmuUserMemRoutines[kind] = emitMmuRoutine(jit, &e, kind, true);
+	}
 	if (e.p > e.end) {
 		return false;
 	}
@@ -386,7 +459,11 @@ bool backendInit(struct Jit* jit) {
 		snprintf(name, sizeof(name), "mem.%s", kinds[kind]);
 		jitNameCode(jit->memRoutines[kind], kind < 5 ? jit->memRoutines[kind + 1] : jit->userMemRoutines[0], name);
 		snprintf(name, sizeof(name), "userMem.%s", kinds[kind]);
-		jitNameCode(jit->userMemRoutines[kind], kind < 5 ? jit->userMemRoutines[kind + 1] : e.p, name);
+		jitNameCode(jit->userMemRoutines[kind], kind < 5 ? jit->userMemRoutines[kind + 1] : mmuStart, name);
+		snprintf(name, sizeof(name), "mmuMem.%s", kinds[kind]);
+		jitNameCode(jit->mmuMemRoutines[kind], kind < 5 ? jit->mmuMemRoutines[kind + 1] : jit->mmuUserMemRoutines[0], name);
+		snprintf(name, sizeof(name), "mmuUserMem.%s", kinds[kind]);
+		jitNameCode(jit->mmuUserMemRoutines[kind], kind < 5 ? jit->mmuUserMemRoutines[kind + 1] : e.p, name);
 	}
 	jit->codeNext = e.p;
 	return true;
@@ -408,7 +485,7 @@ struct Compiler {
 	struct Jit* jit;
 	struct DC* dc;
 	struct Block* block;
-	// (with MMUCR.AT set nothing is compiled here: no MMU routines)
+	// MMUCR.AT is set: memory goes through the MMU routines
 	bool mmu;
 	struct Emitter e;
 	struct Inst* insts;
@@ -1130,13 +1207,17 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 	// The instruction's clocks come first, so a register sees the time it is read or written at:
 	// added here when the memory routine is called inline, else by the way out of line, which only a
 	// register or an access the fast map doesn't hold takes (RAM's time is no one's to see).
-	bool fast = c->jit->fast && !c->block->user;
+	bool fast = usesFast(c);
 	if (!fast) {
 		flushPending(c);
 	}
 	if (in->id == SH4_OP_MOVWPC || in->id == SH4_OP_MOVLPC) {
 		int32_t offset;
 		if (jitPlainRead(c->dc, in->target, in->size, &offset)) {
+			if (c->block->mapped) {
+				// (the UTLB search the exact CPU makes for it)
+				xAluI(e, X_ADD, 4, M(R15, OFF(utlbSearches)), 1);
+			}
 			if (in->size == 4) {
 				xLoad(e, 4, RAX, M(R15, offset));
 			} else {
@@ -1247,7 +1328,7 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 	}
 	if (fast) {
 		emitFastAccess(c, in, kind);
-	} else if (base == 15 && in->size == 4 && !c->block->user) {
+	} else if (base == 15 && in->size == 4 && !c->block->user && !c->mmu) {
 		// Through the stack pointer, which points into RAM: inline when it lands there aligned and,
 		// for a store, misses compiled code; otherwise through the memory routine out of line.
 		struct SlowAccess* slow = &c->slow[c->slowCount++];
@@ -1378,7 +1459,7 @@ static void fpuAccess(struct Compiler* c, const struct Inst* in, int32_t field, 
 	if (!in->load) {
 		xLoad(e, 4, RDX, M(R15, field));
 	}
-	if (c->jit->fast && !c->block->user) {
+	if (usesFast(c)) {
 		emitFastAccess(c, in, in->load ? MEM_LOAD32 : MEM_STORE32);
 	} else {
 		xCall(e, memRoutine(c, in->load ? MEM_LOAD32 : MEM_STORE32));
@@ -1618,7 +1699,7 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 	uint8_t* send = NULL;
 	uint8_t* late[1] = { NULL };
 	int slowCount = 0, lateCount = 0, lateAdd = 0;
-	bool const fast = c->jit->fast && !c->block->user;
+	bool const fast = usesFast(c);
 	clobberFlags(c);
 	if (!fast) {
 		flushPending(c);
@@ -1706,6 +1787,11 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 		if (in->id == SH4_OP_FMOV) {
 			xLoad(e, 8, RAX, M(R15, pairField(m)));
 			xStore(e, 8, M(R15, pairField(n)), RAX);
+		} else if (c->mmu) {
+			// (with MMUCR.AT set, the exact CPU's: it makes one UTLB search for the pair, which two
+			// accesses here would count twice)
+			lateAdd = post - (int) in->clocks;
+			late[lateCount++] = xJmp(e, NULL);
 		} else {
 			// a pair is two longwords, the even register's first; an address that isn't a multiple
 			// of 8 is the exact CPU's address error
@@ -2125,6 +2211,7 @@ static bool compileInStretch(struct Jit* jit, struct Block* block, struct Inst* 
 		c.e = (struct Emitter) { .start = jit->codeNext, .p = jit->codeNext, .end = jit->hotEnd };
 	}
 	c.careful = block->careful;
+	c.mmu = (jit->dc->cpu.mmucr & 1) != 0;
 	c.lastUnit = count > 1 && insts[count - 1].slot ? count - 2 : count - 1;
 	resetPending(&c);
 	analyze(&c);

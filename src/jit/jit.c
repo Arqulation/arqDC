@@ -706,6 +706,7 @@ void jitFlush(struct DC* dc) {
 	struct Jit* jit = dc->jit;
 	freeAll(jit);
 	jit->mmuCompiled = dc->cpu.mmucr & 1;
+	dc->jitFast = jit->mmuCompiled ? jit->fastMmu : jit->fast;
 	for (int i = 0; i < jit->slotCount; ++i) {
 		jit->slots[i].hotCount = 0;
 		jit->slots[i].coldCount = 0;
@@ -3028,8 +3029,8 @@ static size_t codeSizeFor(void) {
 // The fast map: the guest's 4 GB at jit->fast, inaccessible but for RAM (area 3, each of its four
 // mirrors) and the boot ROM (area 0's first 2 MB, read only) at P0's four images and at P1, P2 and P3,
 // mapped from the machine's shared memory (dcCreate()). Privileged code compiled with the MMU off
-// (as all compiled code is) reaches memory there directly; an access it can't make faults, and the
-// handler makes it go through the memory routine from then on.
+// reaches memory there directly; an access it can't make faults, and the handler makes it go through
+// the memory routine from then on. With the MMU on it has a map of P1 and P2 alone (jit->fastMmu).
 static struct Jit* faultJit;
 static struct sigaction faultOld[2];
 static bool faultInstalled;
@@ -3094,22 +3095,23 @@ static void fastFree(struct Jit* jit) {
 		munmap(jit->fast, (size_t) 1 << 32);
 		jit->fast = NULL;
 	}
+	if (jit->fastMmu) {
+		munmap(jit->fastMmu, (size_t) 1 << 32);
+		jit->fastMmu = NULL;
+	}
 	jit->dc->jitFast = NULL;
 }
 
-static void fastCreate(struct DC* dc, struct Jit* jit) {
-	if (dc->memFd < 0 || faultJit) {
-		return;
-	}
+// A fast map with RAM and the boot ROM in the segments (512 MB each) from first to last, or NULL.
+static uint8_t* fastMap(struct DC* dc, uint32_t first, uint32_t last) {
 	uint8_t* map = mmap(NULL, (size_t) 1 << 32, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
 	if (map == MAP_FAILED) {
-		return;
+		return NULL;
 	}
-	jit->fast = map;
 	off_t const ram = (off_t) (dc->memOffset + offsetof(struct DC, ram));
 	off_t const bios = (off_t) (dc->memOffset + offsetof(struct DC, bios));
 	bool ok = true;
-	for (uint32_t segment = 0; segment < 7 && ok; ++segment) {
+	for (uint32_t segment = first; segment <= last && ok; ++segment) {
 		uint8_t* const at = map + ((size_t) segment << 29);
 		uint32_t size = dc->ramMask + 1;
 		for (uint32_t mirror = 0; mirror < (64u << 20) / size && ok; ++mirror) {
@@ -3117,6 +3119,19 @@ static void fastCreate(struct DC* dc, struct Jit* jit) {
 		}
 		ok = ok && mmap(at, DC_BIOS_SIZE, PROT_READ, MAP_SHARED | MAP_FIXED, dc->memFd, bios) != MAP_FAILED;
 	}
+	if (!ok) {
+		munmap(map, (size_t) 1 << 32);
+		return NULL;
+	}
+	return map;
+}
+
+static void fastCreate(struct DC* dc, struct Jit* jit) {
+	if (dc->memFd < 0 || faultJit) {
+		return;
+	}
+	jit->fast = fastMap(dc, 0, 6);
+	bool ok = jit->fast != NULL;
 	if (ok) {
 		struct sigaction sa;
 		memset(&sa, 0, sizeof(sa));
@@ -3136,7 +3151,8 @@ static void fastCreate(struct DC* dc, struct Jit* jit) {
 		return;
 	}
 	faultJit = jit;
-	dc->jitFast = map;
+	jit->fastMmu = fastMap(dc, 4, 5);
+	dc->jitFast = jit->fast;
 }
 #endif
 

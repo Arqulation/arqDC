@@ -585,6 +585,8 @@ struct Jit {
 	uint64_t faults;
 	// The fast map's 4 GB (dc->jitFast), and its accesses made slow by a fault
 	uint8_t* fast;
+	// The same with only P1 and P2 in it, which the MMU never translates: dc->jitFast with MMUCR.AT set
+	uint8_t* fastMmu;
 	uint64_t fastFaults;
 };
 
