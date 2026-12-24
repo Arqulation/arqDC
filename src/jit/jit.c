@@ -2660,6 +2660,17 @@ static bool idleCheck(struct DC* dc) {
 	return true;
 }
 
+// A state was loaded: what the run loop was in the middle of was before it. (The time it was stepping to
+// would be a frame ahead with run-ahead, and the exact CPU would run all of it.)
+void jitStateLoaded(struct DC* dc) {
+	struct Jit* jit = dc->jit;
+	jit->stepping = false;
+	jit->steps = 0;
+	jit->coldLeft = 0;
+	jit->midResume = true;
+	jit->irqReturn = ~0u;
+}
+
 // Runs compiled code where nothing can happen inside its instructions, and the exact CPU around
 // events, interrupts and anything else compiled code leaves to it.
 void jitRunLoop(struct DC* dc) {

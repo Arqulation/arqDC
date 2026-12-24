@@ -1209,16 +1209,18 @@ static void dcTakeRam(struct DC* dc, const uint8_t* from) {
 	}
 }
 
-// Holly from a state: a texture a renderer on the GPU made from a video RAM page that changes goes.
+// Holly from a state: the video RAM's pages that change are copied, and a texture a renderer on the GPU
+// made from one goes.
 static void dcTakeHolly(struct DC* dc, const uint8_t* from) {
 	const uint8_t* vram = from + offsetof(struct Holly, vram);
 	for (uint32_t page = 0; page < (dc->holly.vramMask + 1) >> 12; ++page) {
 		if (memcmp(dc->holly.vram + (page << 12), vram + (page << 12), 1u << 12)) {
 			dc->core.written[page] = dc->core.renders;
+			memcpy(dc->holly.vram + (page << 12), vram + (page << 12), 1u << 12);
 		}
 	}
 	uint8_t* vramB = dc->holly.vramB;
-	memcpy(&dc->holly, from, dcHollyStateSize(dc));
+	memcpy(&dc->holly, from, offsetof(struct Holly, vram));
 	dc->holly.vramB = vramB;
 	hollyTaRunsDrop(&dc->taRuns);
 }
@@ -1243,6 +1245,7 @@ bool dcStateLoad(struct DC* dc, const void* data, size_t size) {
 	dc->utlbSearches = 0;
 	if (dc->jit) {
 		jitTlbChanged(dc);
+		jitStateLoaded(dc);
 	}
 	p += sizeof(clocks);
 	dc->frames = clocks.frames;

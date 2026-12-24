@@ -24,6 +24,7 @@ bool jitCovers(struct DC*, uint32_t address);
 void jitSyncPc(struct DC*);
 // The TLB, PTEH or MMUCR written: what compiled code keeps of the MMU's translations goes.
 void jitTlbChanged(struct DC* dc);
+void jitStateLoaded(struct DC*);  // after a state is loaded
 void jitFlush(struct DC*);
 // The code memory compiled code takes so far, and (size) all there is.
 size_t jitCodeUsed(struct DC*, size_t* size);
