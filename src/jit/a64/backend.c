@@ -28,9 +28,69 @@ enum {
 	R_CYC = 20,
 	R_T = 21,
 	LR = 30,
+	// The fast map's base (dc->jitFast), loaded again after every call to C
+	R_FAST = 6,
 };
 
 static const int8_t hostReg[16] = { 22, 23, 24, 25, 26, 27, 28, 29, 9, 10, 11, 12, 13, 14, 15, 8 };
+
+// FR0-FR15 are in s8-s23, one each; a C function keeps the first eight (V8-V15's low halves), and the
+// calls out of compiled code the rest. The other bank, XF0-XF15, stays in the CPU state.
+#define HOST_FR(n) (8 + (n))
+#define FR(n) (OFF(cpu.regs.fr) + 4 * (n))
+#define XF(n) (OFF(cpu.regs.xf) + 4 * (n))
+_Static_assert(FR(0) % 4 == 0 && FR(14) <= 252, "one LDP or STP reaches each pair of FR0-FR15");
+_Static_assert(XF(0) % 4 == 0 && XF(16) < 16384, "aLdrS and aStrS reach XF0-XF15");
+
+// stp and ldp of s registers at [xn, #offset], and of d registers at [sp, #offset]
+static void aStpS(struct Emitter* e, int rt, int rt2, int rn, uint32_t offset) {
+	emit32(e, 0x2D000000 | ((offset / 4) & 0x7F) << 15 | rt2 << 10 | rn << 5 | rt);
+}
+
+static void aLdpS(struct Emitter* e, int rt, int rt2, int rn, uint32_t offset) {
+	emit32(e, 0x2D400000 | ((offset / 4) & 0x7F) << 15 | rt2 << 10 | rn << 5 | rt);
+}
+
+static void aStpD(struct Emitter* e, int rt, int rt2, int offset) {
+	emit32(e, 0x6D000000 | ((offset / 8) & 0x7F) << 15 | rt2 << 10 | SP << 5 | rt);
+}
+
+static void aLdpD(struct Emitter* e, int rt, int rt2, int offset) {
+	emit32(e, 0x6D400000 | ((offset / 8) & 0x7F) << 15 | rt2 << 10 | SP << 5 | rt);
+}
+
+// FMOV sd, sn; FMOV sd, #1.0; MOV sd, vn.s[index]; ZIP1 vd.2s, vn.2s, vm.2s
+static void aFmovSS(struct Emitter* e, int rd, int rn) {
+	emit32(e, 0x1E204000 | rn << 5 | rd);
+}
+
+static void aFmovOne(struct Emitter* e, int rd) {
+	emit32(e, 0x1E2E1000 | rd);
+}
+
+static void aDupS(struct Emitter* e, int rd, int rn, unsigned index) {
+	emit32(e, 0x5E040400 | index << 19 | rn << 5 | rd);
+}
+
+static void aZip1S(struct Emitter* e, int rd, int rn, int rm) {
+	emit32(e, 0x0E803800 | rm << 16 | rn << 5 | rd);
+}
+
+// LDR and STR of s and d registers at [xn, wm, uxtw]
+enum { L_LDRS = 0xBC600800, L_STRS = 0xBC200800, L_LDRD = 0xFC600800, L_STRD = 0xFC200800 };
+
+// FR8-FR15 to and from the CPU state, for a call to C that neither reads nor changes the FPU's registers.
+static void keepFr(struct Emitter* e) {
+	for (int r = 8; r < 16; r += 2) {
+		aStpS(e, HOST_FR(r), HOST_FR(r + 1), R_DC, FR(r));
+	}
+}
+
+static void takeFr(struct Emitter* e) {
+	for (int r = 8; r < 16; r += 2) {
+		aLdpS(e, HOST_FR(r), HOST_FR(r + 1), R_DC, FR(r));
+	}
+}
 
 // Tells the host about code that was written or changed; otherwise it may run what was there
 // before.
@@ -133,6 +193,7 @@ static void loadCycles(struct Emitter* e) {
 static void emitSpill(struct Emitter* e) {
 	for (int r = 0; r < 16; r += 2) {
 		aStpW(e, hostReg[r], hostReg[r + 1], R_DC, REG(r));
+		aStpS(e, HOST_FR(r), HOST_FR(r + 1), R_DC, FR(r));
 	}
 	storeCycles(e);
 	loadField(e, 16, OFF(cpu.regs.sr), 4);
@@ -141,11 +202,13 @@ static void emitSpill(struct Emitter* e) {
 	aRet(e);
 }
 
-// Preserves x0-x7.
+// Preserves x0-x5 and x7.
 static void emitReload(struct Emitter* e) {
 	for (int r = 0; r < 16; r += 2) {
 		aLdpW(e, hostReg[r], hostReg[r + 1], R_DC, REG(r));
+		aLdpS(e, HOST_FR(r), HOST_FR(r + 1), R_DC, FR(r));
 	}
+	loadField(e, R_FAST, OFF(jitFast), 8);
 	loadCycles(e);
 	loadField(e, R_T, OFF(cpu.regs.sr), 4);
 	aAndBits(e, R_T, R_T, 0, 1);
@@ -155,12 +218,15 @@ static void emitReload(struct Emitter* e) {
 // The routine C calls to run compiled code: saves the host's registers, loads the guest's, and
 // jumps to the given block.
 static void emitEnter(struct Jit* jit, struct Emitter* e) {
-	aPush(e, 19, 20, 96);
+	aPush(e, 19, 20, 160);
 	aStp(e, 21, 22, 16);
 	aStp(e, 23, 24, 32);
 	aStp(e, 25, 26, 48);
 	aStp(e, 27, 28, 64);
 	aStp(e, 29, LR, 80);
+	for (int r = 0; r < 8; r += 2) {
+		aStpD(e, 8 + r, 9 + r, 96 + 8 * r);
+	}
 	aMovX(e, R_DC, 0);
 	aMovX(e, 2, SP);
 	storeField(e, 2, OFF(hostStack), 8);
@@ -180,7 +246,10 @@ static void emitExit(struct Jit* jit, struct Emitter* e) {
 	aLdp(e, 25, 26, 48);
 	aLdp(e, 27, 28, 64);
 	aLdp(e, 29, LR, 80);
-	aPop(e, 19, 20, 96);
+	for (int r = 0; r < 8; r += 2) {
+		aLdpD(e, 8 + r, 9 + r, 96 + 8 * r);
+	}
+	aPop(e, 19, 20, 160);
 	aRet(e);
 }
 
@@ -245,10 +314,12 @@ static void emitPreserveCall(struct Emitter* e, const void* fn) {
 	aStp(e, 12, 13, 96);
 	aStp(e, 14, 15, 112);
 	aStp(e, 17, LR, 128);
+	keepFr(e);
 	storeCycles(e);
 	aMovX(e, 0, R_DC);
 	callAbs(e, fn);
 	loadCycles(e);
+	takeFr(e);
 	aLdp(e, 2, 3, 16);
 	aLdp(e, 4, 5, 32);
 	aLdp(e, 6, 7, 48);
@@ -276,6 +347,7 @@ static void emitSlowPath(struct Jit* jit, struct Emitter* e, int kind) {
 	aStp(e, 12, 13, 32);
 	aStp(e, 14, 15, 48);
 	aStrX(e, LR, SP, 64);
+	keepFr(e);
 	aMov(e, 3, 1);
 	aMov(e, 2, 0);
 	aMovImm(e, 1, (uint32_t) kind);
@@ -291,6 +363,8 @@ static void emitSlowPath(struct Jit* jit, struct Emitter* e, int kind) {
 	aLdp(e, 14, 15, 48);
 	aLdrX(e, LR, SP, 64);
 	aPop(e, 8, 9, 80);
+	takeFr(e);
+	loadField(e, R_FAST, OFF(jitFast), 8);
 	loadCycles(e);
 	loadField(e, 16, OFF(jitFault), 1);
 	uint8_t* fine = aCbz(e, 16, NULL);
@@ -714,6 +788,9 @@ struct Compiler {
 	// time, flipped by each FSCHG; not after an FPSCR load) and set; and whether the code since the last
 	// way it could change has checked it
 	bool szKnown[MAX_BLOCK_INSTS + 1], szSet[MAX_BLOCK_INSTS + 1], szChecked;
+	// FPSCR.PR seen clear by compiled code since the last way it could change, so that arithmetic that
+	// asks nothing else of FPSCR leaves its check out: one that finds it set leaves the block after it
+	bool prChecked;
 	// What each of R0-R15 is known to be a multiple of (as a power of 2, 0-3) since the block was
 	// entered: an access through the fast map that went on (a misaligned one never does) shows its
 	// base aligned, until an instruction changes the register otherwise. An access whose address is
@@ -725,11 +802,12 @@ struct Compiler {
 	int pending;
 	// Instructions before this one were compiled with an earlier one (a division's steps, divRun()).
 	int skipUntil;
-	struct Stub stubs[MAX_BLOCK_INSTS + 2];
+	// (a check before each instruction, and one on its ways out of line, twice for a delay slot)
+	struct Stub stubs[3 * MAX_BLOCK_INSTS + 2];
 	int stubCount;
 	// A conditional branch needs two.
-	struct Link links[2 * MAX_BLOCK_INSTS + 8];
-	uint8_t* linkSites[2 * MAX_BLOCK_INSTS + 8];
+	struct Link links[4 * MAX_BLOCK_INSTS + 8];
+	uint8_t* linkSites[4 * MAX_BLOCK_INSTS + 8];
 	int linkCount;
 	// Accesses whose inline path missed (through the fast map, or without one through R15): they go
 	// through the memory routine in the cold code. access: the fast map's instruction, or NULL. An FMOV
@@ -746,7 +824,8 @@ struct Compiler {
 		int dest;  // the host register a load's result goes to (w0 or a guest register's)
 		bool check;  // checks for events after the instruction (memStatic())
 		uint8_t* after;  // with check: compiled code after the instruction's writing back
-		uint32_t field;  // an FPU load or store's register field
+		bool pair;  // an FMOV pair's one access of 8 bytes
+		int reg;  // an FPU load or store's register (fpLoad())
 	} slow[6 * MAX_BLOCK_INSTS];
 	struct SlowAccess* lastSlow;  // the last fast access's way out of line, NULL without room for one
 	int slowCount;
@@ -772,7 +851,7 @@ static bool usesFast(const struct Compiler* c);
 // out of line checks for them after the access, and no check follows it inline. (Not in a careful
 // copy, which checks before every instruction, nor in a delay slot or before one, whose branch and it
 // are one step; nor for code that takes the memory routine every time, usesFast().)
-// An FPU load or store counts when FPSCR.SZ is known to be clear there, so it is one access.
+// An FPU load or store counts when FPSCR.SZ is known there, so it is one access.
 static bool memStatic(const struct Compiler* c, const struct Inst* in) {
 	if (!usesFast(c) || c->careful || in->slot) {
 		return false;
@@ -788,7 +867,7 @@ static bool memStatic(const struct Compiler* c, const struct Inst* in) {
 	case SH4_OP_FMOVST:
 	case SH4_OP_FMOVSTM:
 	case SH4_OP_FMOVST0:
-		if (!c->szKnown[index] || c->szSet[index]) {
+		if (!c->szKnown[index]) {
 			return false;
 		}
 		break;
@@ -801,6 +880,9 @@ static bool memStatic(const struct Compiler* c, const struct Inst* in) {
 	return index + 1 < c->count && !c->insts[index + 1].slot;
 }
 #define JIT_MEM_STATIC(c, in) memStatic(c, in)
+
+static bool fpuStatic(const struct Compiler* c, const struct Inst* in);
+#define JIT_FPU_STATIC(c, in) fpuStatic(c, in)
 
 #include "../jit-compile.h"
 #include "../jit-layout.h"
@@ -1411,10 +1493,9 @@ static int emitFastAccess(struct Compiler* c, const struct Inst* in, int kind, i
 		aLdst(e, L_LDRB, 2, 3, 2, L_UXTW);
 		slow->sites[slow->siteCount++] = aCbnz(e, 2, NULL);
 	}
-	loadField(e, 3, OFF(jitFast), 8);
 	slow->access = e->p;
 	static const uint32_t ops[] = { [MEM_LOAD32] = L_LDR, [MEM_LOADS16] = L_LDRSH, [MEM_LOADS8] = L_LDRSB, [MEM_STORE32] = L_STR, [MEM_STORE16] = L_STRH, [MEM_STORE8] = L_STRB };
-	aLdst(e, ops[kind], store ? 1 : slow->dest, 3, 0, L_UXTW);
+	aLdst(e, ops[kind], store ? 1 : slow->dest, R_FAST, 0, L_UXTW);
 	slow->resume = e->p;
 	return slow->dest;
 }
@@ -1706,14 +1787,46 @@ static void emitExecute(struct Compiler* c, const struct Inst* in) {
 	patchHere(e, on);
 }
 
-// The FPU's register fields in the CPU state.
-#define FR(n) (OFF(cpu.regs.fr) + 4 * (n))
-#define XF(n) (OFF(cpu.regs.xf) + 4 * (n))
-_Static_assert(OFF(cpu.regs.fr) % 4 == 0 && OFF(cpu.regs.fr) + 64 < 16384, "aLdrS and aStrS reach FR0-FR15");
+// The FPU's registers by number: FR0-FR15 are 0-15, in host registers, XF0-XF15 16-31, in the CPU state.
+static void fpLoad(struct Emitter* e, int rt, int reg) {
+	if (reg < 16) {
+		aFmovWS(e, rt, HOST_FR(reg));
+	} else {
+		loadField(e, rt, XF(reg - 16), 4);
+	}
+}
+
+static void fpStore(struct Emitter* e, int rt, int reg) {
+	if (reg < 16) {
+		aFmovSW(e, HOST_FR(reg), rt);
+	} else {
+		storeField(e, rt, XF(reg - 16), 4);
+	}
+}
 
 // Where FMOV's register n is with FPSCR.SZ set: DRn's first half for an even n, XDn's for an odd one.
-static uint32_t pairField(int n) {
-	return n & 1 ? XF(n & 14) : FR(n & 14);
+static int pairReg(int n) {
+	return n & 1 ? 16 + (n & 14) : n & 14;
+}
+
+// A pair to and from the low half of a v register: the even register in the lower word.
+static void fpLoadPair(struct Emitter* e, int vt, int reg) {
+	if (reg < 16) {
+		aZip1S(e, vt, HOST_FR(reg), HOST_FR(reg + 1));
+	} else {
+		loadField(e, 1, XF(reg - 16), 8);
+		aFmovDX(e, vt, 1);
+	}
+}
+
+static void fpStorePair(struct Emitter* e, int vt, int reg) {
+	if (reg < 16) {
+		aFmovSS(e, HOST_FR(reg), vt);
+		aDupS(e, HOST_FR(reg + 1), vt, 1);
+	} else {
+		aFmovXD(e, 1, vt);
+		storeField(e, 1, XF(reg - 16), 8);
+	}
 }
 
 // An FPU access's address into w0: FMOV's @Rm, @Rm+, @(R0,Rm), @Rn, @-Rn (less size) or @(R0,Rn).
@@ -1739,28 +1852,53 @@ static void fpuAddress(struct Compiler* c, const struct Inst* in, int size) {
 	}
 }
 
-// One 32-bit FPU load or store through the memory routine: to or from the field (the address in w0,
+// One 32-bit FPU load or store through the memory routine: to or from the register (the address in w0,
 // plus 4 for a pair's second half).
-static void fpuAccess(struct Compiler* c, const struct Inst* in, uint32_t field, int plus) {
+static void fpuAccess(struct Compiler* c, const struct Inst* in, int reg, int plus) {
 	struct Emitter* e = &c->e;
 	if (plus) {
 		aAddImm(e, 0, 0, plus, 16);
 	}
 	if (!in->load) {
-		loadField(e, 1, field, 4);
+		fpLoad(e, 1, reg);
 	}
-	if (usesFast(c)) {
-		emitFastAccess(c, in, in->load ? MEM_LOAD32 : MEM_STORE32, 0);
-		if (c->lastSlow) {
-			c->lastSlow->field = field;
-		}
-	} else {
-		aBl(e, memRoutine(c, in->load ? MEM_LOAD32 : MEM_STORE32));
-		jitRecordSite(c->block, (uint32_t) (e->p - c->block->entry), in->address, in->slot ? in->address - 2 : in->address);
-	}
+	aBl(e, memRoutine(c, in->load ? MEM_LOAD32 : MEM_STORE32));
+	jitRecordSite(c->block, (uint32_t) (e->p - c->block->entry), in->address, in->slot ? in->address - 2 : in->address);
 	if (in->load) {
-		storeField(e, 0, field, 4);
+		fpStore(e, 0, reg);
 	}
+}
+
+static void fpuWriteBack(struct Compiler* c, const struct Inst* in, int size);
+
+// An FPU load or store through the fast map, at the address in w0: one register, or a pair in one
+// access of 8 bytes (whose address has been checked). A misaligned address, one the map doesn't hold,
+// or a store to words compiled code came from goes out of line (emitSlowFpu()), one longword after the
+// other. There is always room: an instruction has two such accesses at most, a delay slot four.
+static void emitFastFpu(struct Compiler* c, const struct Inst* in, int reg, bool pair) {
+	struct Emitter* e = &c->e;
+	struct SlowAccess* slow = &c->slow[c->slowCount++];
+	*slow = (struct SlowAccess) { .in = in, .kind = in->load ? MEM_LOAD32 : MEM_STORE32, .pending = c->pending, .check = memStatic(c, in), .pair = pair, .reg = reg };
+	if (!pair) {
+		aLogicImm(e, A_ANDS_IMM, ZR, 0, 3);
+		slow->sites[slow->siteCount++] = aBcond(e, C_NE, NULL);
+	}
+	if (!in->load) {
+		aUbfx(e, 2, 0, 2, 22);
+		loadField(e, 3, OFF(jitCodeMap), 8);
+		aLdst(e, pair ? L_LDRH : L_LDRB, 2, 3, 2, L_UXTW);
+		slow->sites[slow->siteCount++] = aCbnz(e, 2, NULL);
+		if (pair) {
+			fpLoadPair(e, 0, reg);
+		}
+	}
+	slow->access = e->p;
+	aLdst(e, pair ? (in->load ? L_LDRD : L_STRD) : in->load ? L_LDRS : L_STRS, pair ? 0 : HOST_FR(reg), R_FAST, 0, L_UXTW);
+	if (in->load && pair) {
+		fpStorePair(e, 0, reg);
+	}
+	fpuWriteBack(c, in, pair ? 8 : 4);
+	slow->after = e->p;
 }
 
 // What an FPU load or store does to its address register afterwards.
@@ -1823,7 +1961,7 @@ static void fpuRoundExact(struct Compiler* c, int n, uint8_t** fail, int* failCo
 		aUbfx(e, 4, 0, 23, 8);
 		fail[(*failCount)++] = aCbz(e, 4, NULL);
 	}
-	storeField(e, 0, FR(n), 4);
+	fpStore(e, 0, n);
 	aDp(e, A_ORR, 4, ZR, 3, S_LSL, SH4_FPSCR_CAUSE_SHIFT);
 	aDp(e, A_ORR, 4, 4, 3, S_LSL, SH4_FPSCR_FLAG_SHIFT);
 	loadField(e, 0, OFF(cpu.regs.fpscr), 4);
@@ -1832,94 +1970,94 @@ static void fpuRoundExact(struct Compiler* c, int n, uint8_t** fail, int* failCo
 	storeField(e, 0, OFF(cpu.regs.fpscr), 4);
 }
 
-// The FPU arithmetic compiled code does itself, as the x64 backend's fpuNative() says.
-static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail, int* failCount) {
-	struct Emitter* e = &c->e;
-	int n = in->n, m = in->m;
-	uint32_t fpscr = c->dc->cpu.regs.fpscr, mask;
+// The bits of FPSCR that have to be as they were at compile time for compiled code to do an FPU
+// instruction's arithmetic itself, or ~0 when it leaves it to its helper.
+static uint32_t fpuMask(const struct Compiler* c, const struct Inst* in) {
+	uint32_t const fpscr = c->dc->cpu.regs.fpscr;
+	uint32_t mask;
 	switch (in->id) {
 	case SH4_OP_FNEG:
 	case SH4_OP_FABS:
-		loadField(e, 0, FR(n), 4);
-		if (in->id == SH4_OP_FNEG) {
-			logicConst(e, A_EOR_IMM, A_EOR, 0, 0, 0x80000000);
-		} else {
-			logicConst(e, A_AND_IMM, A_AND, 0, 0, 0x7FFFFFFF);
-		}
-		storeField(e, 0, FR(n), 4);
-		return true;
+		return 0;
 	case SH4_OP_FCMPEQ:
 	case SH4_OP_FCMPGT:
+	case SH4_OP_FTRC:
 		mask = SH4_FPSCR_PR;
 		break;
 	case SH4_OP_FIPR:
 	case SH4_OP_FTRV:
+	case SH4_OP_FSQRT:
+	case SH4_OP_FSRRA:
 		if (!c->dc->leanFloat) {
-			return false;
+			return ~0u;
 		}
-		mask = SH4_FPSCR_PR;
-		break;
-	case SH4_OP_FTRC:
 		mask = SH4_FPSCR_PR;
 		break;
 	case SH4_OP_FADD:
 	case SH4_OP_FSUB:
 	case SH4_OP_FMUL:
-		if (c->dc->leanFloat) {
-			mask = SH4_FPSCR_PR;
-			break;
-		}
-		mask = SH4_FPSCR_PR | SH4_FPSCR_RM | 0x1Fu << SH4_FPSCR_ENABLE_SHIFT;
-		if ((fpscr & SH4_FPSCR_RM) > 1) {
-			return false;
-		}
-		break;
 	case SH4_OP_FDIV:
-		if (c->dc->leanFloat) {
-			mask = SH4_FPSCR_PR;
-			break;
-		}
-		mask = SH4_FPSCR_PR | SH4_FPSCR_RM | 0x1Fu << SH4_FPSCR_ENABLE_SHIFT;
-		if ((fpscr & SH4_FPSCR_RM) > 1) {
-			return false;
-		}
-		break;
-	case SH4_OP_FLOAT:
-		// (exact with Balanced float too, as sh4FpuOp() has it)
-		mask = SH4_FPSCR_PR | SH4_FPSCR_RM | 0x1Fu << SH4_FPSCR_ENABLE_SHIFT;
-		if ((fpscr & SH4_FPSCR_RM) > 1) {
-			return false;
-		}
-		break;
 	case SH4_OP_FMAC:
-		if (c->dc->leanFloat) {
+	case SH4_OP_FLOAT:
+		// (FLOAT is exact with Balanced float too, as sh4FpuOp() has it)
+		if (c->dc->leanFloat && in->id != SH4_OP_FLOAT) {
 			mask = SH4_FPSCR_PR;
 			break;
 		}
 		mask = SH4_FPSCR_PR | SH4_FPSCR_RM | 0x1Fu << SH4_FPSCR_ENABLE_SHIFT;
 		if ((fpscr & SH4_FPSCR_RM) > 1) {
-			return false;
+			return ~0u;
 		}
-		break;
-	case SH4_OP_FSQRT:
-	case SH4_OP_FSRRA:
-		if (!c->dc->leanFloat) {
-			return false;
-		}
-		mask = SH4_FPSCR_PR;
 		break;
 	default:
+		return ~0u;
+	}
+	return fpscr & mask & ~(uint32_t) SH4_FPSCR_RM ? ~0u : mask;
+}
+
+// FPU arithmetic compiled code does itself, and PREF: what can change when events are due (a helper's
+// extra clocks, a store queue sent) is out of line, which checks for them before it comes back, so no
+// check follows it inline. (Not in a careful copy, a delay slot or before one, as memStatic().)
+static bool fpuStatic(const struct Compiler* c, const struct Inst* in) {
+	int const index = (int) (in - c->insts);
+	return !c->careful && !in->slot && index + 1 < c->count && !c->insts[index + 1].slot && (in->id == SH4_OP_PREF || fpuMask(c, in) != ~0u);
+}
+
+static void fpuSlowWay(struct Compiler* c, const struct Inst* in, const void* helper, uint8_t* const* sites, int siteCount, int add);
+
+// The FPU arithmetic compiled code does itself, as the x64 backend's fpuNative() says.
+static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail, int* failCount) {
+	struct Emitter* e = &c->e;
+	int n = in->n, m = in->m;
+	uint32_t fpscr = c->dc->cpu.regs.fpscr, mask = fpuMask(c, in);
+	if (mask == ~0u) {
 		return false;
 	}
-	if (fpscr & mask & ~(uint32_t) SH4_FPSCR_RM) {
-		return false;
+	if (!mask) {
+		// FNEG or FABS
+		// (FNEG and FABS of the host's, which only touch the sign)
+		emit32(e, (in->id == SH4_OP_FNEG ? 0x1E214000u : 0x1E20C000u) | HOST_FR(n) << 5 | HOST_FR(n));
+		return true;
 	}
-	loadField(e, 0, OFF(cpu.regs.fpscr), 4);
 	if (mask == SH4_FPSCR_PR) {
 		// (a test and b.ne rather than TBNZ, whose reach the cold code may be beyond)
-		aLogicImm(e, A_ANDS_IMM, ZR, 0, SH4_FPSCR_PR);
-		fail[(*failCount)++] = aBcond(e, C_NE, NULL);
+		bool const once = !in->slot && !c->careful;
+		if (!once || !c->prChecked) {
+			loadField(e, 0, OFF(cpu.regs.fpscr), 4);
+			aLogicImm(e, A_ANDS_IMM, ZR, 0, SH4_FPSCR_PR);
+			uint8_t* set = aBcond(e, C_NE, NULL);
+			if (once) {
+				// Checked once from the last way it could change on: when it is set, the helper does the
+				// instruction and the block is left after it
+				fpuSlowWay(c, in, dcJitFpuHelper(in->id), &set, 1, c->pending);
+				c->fpuSlow[c->fpuSlowCount - 1].leave = true;
+				c->prChecked = true;
+			} else {
+				fail[(*failCount)++] = set;
+			}
+		}
 	} else {
+		loadField(e, 0, OFF(cpu.regs.fpscr), 4);
 		logicConst(e, A_AND_IMM, A_AND, 0, 0, mask);
 		compareConst(e, 0, fpscr & mask);
 		fail[(*failCount)++] = aBcond(e, C_NE, NULL);
@@ -1927,7 +2065,7 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 	if (in->id == SH4_OP_FTRC) {
 		// FRm toward zero into FPUL, the cause cleared. Out of range (from -2^31 to just under 2^31) or a
 		// NaN is invalid: the helper's. A zero or a denormalized number gives 0, as FCVTZS does.
-		loadField(e, 0, FR(n), 4);
+		fpLoad(e, 0, n);
 		logicConst(e, A_AND_IMM, A_AND, 1, 0, 0x7FFFFFFF);
 		aLsrImm(e, 2, 0, 31);
 		aMovImm(e, 3, 0x4EFFFFFF);
@@ -1951,7 +2089,7 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 		fpuRoundExact(c, n, fail, failCount);
 		uint8_t* done = aB(e, NULL);
 		patchHere(e, zero);
-		storeFieldImm(e, FR(n), 0, 4);
+		fpStore(e, ZR, n);
 		loadField(e, 0, OFF(cpu.regs.fpscr), 4);
 		logicConst(e, A_AND_IMM, A_AND, 0, 0, ~(0x3Fu << SH4_FPSCR_CAUSE_SHIFT));
 		storeField(e, 0, OFF(cpu.regs.fpscr), 4);
@@ -1960,62 +2098,56 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 	}
 	if (c->dc->leanFloat && in->id != SH4_OP_FIPR && in->id != SH4_OP_FTRV && in->id != SH4_OP_FCMPEQ && in->id != SH4_OP_FCMPGT) {
 		// Balanced float, as sh4FpuOp() does it: the host's single precision, nothing else
-		aLdrS(e, 0, R_DC, FR(n));
+		int const vn = HOST_FR(n), vm = HOST_FR(m);
 		if (in->id == SH4_OP_FSQRT) {
-			aFsqrtS(e, 0, 0);
+			aFsqrtS(e, vn, vn);
 		} else if (in->id == SH4_OP_FSRRA) {
-			aFsqrtS(e, 0, 0);
-			aMovImm(e, 1, 0x3F800000);  // 1 over the square root
-			aFmovSW(e, 1, 1);
-			aFpD(e, A_FDIV_S, 0, 1, 0);
+			aFsqrtS(e, 0, vn);
+			aFmovOne(e, 1);  // 1 over the square root
+			aFpD(e, A_FDIV_S, vn, 1, 0);
+		} else if (in->id == SH4_OP_FMAC) {
+			aFpD(e, A_FMUL_S, 1, HOST_FR(0), vm);  // FR0 * FRm, then + FRn
+			aFpD(e, A_FADD_S, vn, 1, vn);
 		} else {
-			aLdrS(e, 1, R_DC, FR(m));
-			if (in->id == SH4_OP_FMAC) {
-				aLdrS(e, 2, R_DC, FR(0));
-				aFpD(e, A_FMUL_S, 1, 2, 1);  // FR0 * FRm, then + FRn
-				aFpD(e, A_FADD_S, 0, 1, 0);
-			} else {
-				uint32_t op = in->id == SH4_OP_FADD ? A_FADD_S : in->id == SH4_OP_FSUB ? A_FSUB_S :
-					in->id == SH4_OP_FMUL ? A_FMUL_S : A_FDIV_S;
-				aFpD(e, op, 0, 0, 1);
-			}
+			uint32_t op = in->id == SH4_OP_FADD ? A_FADD_S : in->id == SH4_OP_FSUB ? A_FSUB_S :
+				in->id == SH4_OP_FMUL ? A_FMUL_S : A_FDIV_S;
+			aFpD(e, op, vn, vn, vm);
 		}
-		aStrS(e, 0, R_DC, FR(n));
 		return true;
 	}
 	if (in->id == SH4_OP_FIPR) {
 		// Balanced float, as sh4LeanFipr(): the four products, added in pairs and then the pairs
-		unsigned fn = (in->opcode >> 8) & 12, fm = (in->opcode >> 6) & 12;
-		aAddImmX(e, 0, R_DC, FR(fm));
-		aAddImmX(e, 1, R_DC, FR(fn));
-		aLdrQ(e, 0, 0);
-		aLdrQ(e, 1, 1);
-		aFp4S(e, A_FMUL_4S, 0, 0, 1);
-		aFp4S(e, A_FADDP_4S, 0, 0, 0);
-		aFaddpS(e, 0, 0);
-		aFmovWS(e, 0, 0);
-		storeField(e, 0, FR(fn + 3), 4);
+		int const vn = HOST_FR((in->opcode >> 8) & 12), vm = HOST_FR((in->opcode >> 6) & 12);
+		for (int i = 0; i < 4; ++i) {
+			aFpD(e, A_FMUL_S, i, vm + i, vn + i);
+		}
+		aFpD(e, A_FADD_S, 0, 0, 1);
+		aFpD(e, A_FADD_S, 2, 2, 3);
+		aFpD(e, A_FADD_S, vn + 3, 0, 2);
 		return true;
 	}
 	if (in->id == SH4_OP_FTRV) {
 		// as sh4LeanFtrv(): XMTRX's columns scaled by FVn's elements, added in turn
-		unsigned fn = (in->opcode >> 8) & 12;
+		int const vn = HOST_FR((in->opcode >> 8) & 12);
 		aAddImmX(e, 0, R_DC, XF(0));
-		aAddImmX(e, 1, R_DC, FR(fn));
 		aLd1x4S(e, 0, 0);
-		aLdrQ(e, 4, 1);
-		aFmulElem4S(e, 5, 0, 4, 0);
-		for (unsigned j = 1; j < 4; ++j) {
-			aFmulElem4S(e, 6, j, 4, j);
-			aFp4S(e, A_FADD_4S, 5, 5, 6);
+		for (int j = 0; j < 4; ++j) {
+			// FMUL v5 or v4.4s, vj.4s, v(n + j).s[0]
+			emit32(e, 0x4F809000u | (uint32_t) (vn + j) << 16 | (uint32_t) j << 5 | (j ? 4 : 5));
+			if (j) {
+				aFp4S(e, A_FADD_4S, 5, 5, 4);
+			}
 		}
-		aStrQ(e, 5, 1);
+		aFmovSS(e, vn, 5);
+		for (unsigned j = 1; j < 4; ++j) {
+			aDupS(e, vn + (int) j, 5, j);
+		}
 		return true;
 	}
 	if (in->id == SH4_OP_FCMPEQ || in->id == SH4_OP_FCMPGT) {
 		for (int i = 0; i < 2; ++i) {
 			int key = 2 + i;
-			loadField(e, 0, FR(i ? m : n), 4);
+			fpLoad(e, 0, i ? m : n);
 			logicConst(e, A_AND_IMM, A_AND, key, 0, 0x7FFFFFFF);
 			compareConst(e, key, 0x7F800000);
 			fail[(*failCount)++] = aBcond(e, C_HI, NULL);  // a NaN
@@ -2039,8 +2171,8 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 		// times the divisor (exact in double) is the dividend; toward zero, one less in its last
 		// place if that product's magnitude is the larger. A result that isn't a normal number, a
 		// zero divisor and the rest to the helper; a zero dividend as sh4ArithS() works it.
-		loadField(e, 0, FR(n), 4);
-		loadField(e, 1, FR(m), 4);
+		fpLoad(e, 0, n);
+		fpLoad(e, 1, m);
 		aFmovSW(e, 0, 0);
 		aFmovSW(e, 1, 1);
 		aUbfx(e, 2, 0, 23, 8);
@@ -2074,7 +2206,7 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 			aUbfx(e, 4, 0, 23, 8);
 			fail[(*failCount)++] = aCbz(e, 4, NULL);
 		}
-		storeField(e, 0, FR(n), 4);
+		fpStore(e, 0, n);
 		aDp(e, A_ORR, 4, ZR, 3, S_LSL, SH4_FPSCR_CAUSE_SHIFT);
 		aDp(e, A_ORR, 4, 4, 3, S_LSL, SH4_FPSCR_FLAG_SHIFT);
 		loadField(e, 0, OFF(cpu.regs.fpscr), 4);
@@ -2087,7 +2219,7 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 		fail[(*failCount)++] = aCbnz(e, 4, NULL);
 		aFpD(e, A_FDIV_S, 0, 0, 1);
 		aFmovWS(e, 0, 0);
-		storeField(e, 0, FR(n), 4);
+		fpStore(e, 0, n);
 		loadField(e, 0, OFF(cpu.regs.fpscr), 4);
 		logicConst(e, A_AND_IMM, A_AND, 0, 0, ~(0x3Fu << SH4_FPSCR_CAUSE_SHIFT));
 		storeField(e, 0, OFF(cpu.regs.fpscr), 4);
@@ -2099,9 +2231,9 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 		// one or a zero: the product is exact in double, and when the error of the sum (by Knuth's
 		// two-sum) is zero the double sum is exact, so fpuRoundExact() rounds it once. Anything else
 		// (an inexact double sum included) to the helper.
-		loadField(e, 0, FR(0), 4);
-		loadField(e, 1, FR(m), 4);
-		loadField(e, 2, FR(n), 4);
+		fpLoad(e, 0, 0);
+		fpLoad(e, 1, m);
+		fpLoad(e, 2, n);
 		for (int i = 0; i < 2; ++i) {
 			aUbfx(e, 3, i, 23, 8);
 			aDpImm(e, A_SUB_IMM, 3, 3, 1);
@@ -2132,8 +2264,8 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 		fpuRoundExact(c, n, fail, failCount);
 		return true;
 	}
-	loadField(e, 0, FR(n), 4);
-	loadField(e, 1, FR(m), 4);
+	fpLoad(e, 0, n);
+	fpLoad(e, 1, m);
 	if (in->id == SH4_OP_FSUB) {
 		logicConst(e, A_EOR_IMM, A_EOR, 1, 1, 0x80000000);
 	}
@@ -2172,7 +2304,7 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 	}
 	aFpD(e, in->id == SH4_OP_FMUL ? A_FMUL_S : A_FADD_S, 0, 0, 1);  // (FSUB's FRm negated above)
 	aFmovWS(e, 0, 0);
-	storeField(e, 0, FR(n), 4);
+	fpStore(e, 0, n);
 	loadField(e, 0, OFF(cpu.regs.fpscr), 4);
 	logicConst(e, A_AND_IMM, A_AND, 0, 0, ~(0x3Fu << SH4_FPSCR_CAUSE_SHIFT));
 	storeField(e, 0, OFF(cpu.regs.fpscr), 4);
@@ -2241,15 +2373,17 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 		break;
 	case SH4_OP_FLDI0:
 	case SH4_OP_FLDI1:
-		storeFieldImm(e, FR(n), in->id == SH4_OP_FLDI1 ? 0x3F800000 : 0, 4);
+		if (in->id == SH4_OP_FLDI1) {
+			aFmovOne(e, HOST_FR(n));
+		} else {
+			aFmovSW(e, HOST_FR(n), ZR);
+		}
 		break;
 	case SH4_OP_FLDS:
-		loadField(e, 16, FR(n), 4);
-		storeField(e, 16, OFF(cpu.regs.fpul), 4);
+		aStrS(e, HOST_FR(n), R_DC, OFF(cpu.regs.fpul));
 		break;
 	case SH4_OP_FSTS:
-		loadField(e, 16, OFF(cpu.regs.fpul), 4);
-		storeField(e, 16, FR(n), 4);
+		aLdrS(e, HOST_FR(n), R_DC, OFF(cpu.regs.fpul));
 		break;
 	case SH4_OP_LDSFPUL:
 		storeField(e, hostReg[n], OFF(cpu.regs.fpul), 4);
@@ -2260,10 +2394,12 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 	case SH4_OP_FRCHG:
 		// the banks swapped, FR flipped
 		for (int i = 0; i < 16; i += 2) {
-			loadField(e, 0, FR(i), 8);
-			loadField(e, 1, XF(i), 8);
-			storeField(e, 1, FR(i), 8);
-			storeField(e, 0, XF(i), 8);
+			loadField(e, 0, XF(i), 8);
+			fpLoadPair(e, 0, i);
+			aFmovXD(e, 1, 0);
+			storeField(e, 1, XF(i), 8);
+			aFmovDX(e, 1, 0);
+			fpStorePair(e, 1, i);
 		}
 		loadField(e, 16, OFF(cpu.regs.fpscr), 4);
 		aLogicImm(e, A_EOR_IMM, 16, 16, SH4_FPSCR_FR);
@@ -2307,19 +2443,14 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 			pair = aTbnz(e, 16, 20, NULL);
 		}
 		if (in->id == SH4_OP_FMOV) {
-			loadField(e, 16, FR(m), 4);
-			storeField(e, 16, FR(n), 4);
+			aFmovSS(e, HOST_FR(n), HOST_FR(m));
 		} else {
 			fpuAddress(c, in, 4);
-			fpuAccess(c, in, in->load ? FR(n) : FR(m), 0);
-			fpuWriteBack(c, in, 4);
-			if (memStatic(c, in)) {
-				if (c->lastSlow) {
-					c->lastSlow->after = e->p;
-				} else {
-					clobberFlags(c);
-					emitCheckAfter(c, in, c->pending);
-				}
+			if (fast) {
+				emitFastFpu(c, in, in->load ? n : m, false);
+			} else {
+				fpuAccess(c, in, in->load ? n : m, 0);
+				fpuWriteBack(c, in, 4);
 			}
 		}
 		if (known) {
@@ -2329,8 +2460,8 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 		patchHere(e, pair);
 	pairs:
 		if (in->id == SH4_OP_FMOV) {
-			loadField(e, 16, pairField(m), 8);
-			storeField(e, 16, pairField(n), 8);
+			fpLoadPair(e, 0, pairReg(m));
+			fpStorePair(e, 0, pairReg(n));
 		} else if (c->mmu) {
 			// (with MMUCR.AT set, the exact CPU's: it makes one UTLB search for the pair, which two
 			// accesses here would count twice)
@@ -2343,11 +2474,15 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 			aLogicImm(e, A_ANDS_IMM, ZR, 0, 7);
 			lateAdd = post - (int) in->clocks;
 			late[lateCount++] = aBcond(e, C_NE, NULL);
-			uint32_t field = in->load ? pairField(n) : pairField(m);
-			fpuAccess(c, in, field, 0);
-			fpuAddress(c, in, 8);
-			fpuAccess(c, in, field + 4, 4);
-			fpuWriteBack(c, in, 8);
+			int const reg = pairReg(in->load ? n : m);
+			if (fast) {
+				emitFastFpu(c, in, reg, true);
+			} else {
+				fpuAccess(c, in, reg, 0);
+				fpuAddress(c, in, 8);
+				fpuAccess(c, in, reg + 1, 4);
+				fpuWriteBack(c, in, 8);
+			}
 		}
 		break;
 	}
@@ -2434,6 +2569,9 @@ static void emitFpuSlow(struct Compiler* c, const struct FpuSlow* s) {
 		aMovImm(e, 0, blockKey(in->address + 2, c->block->user));
 		aB(e, c->jit->dispatchKey);
 		return;
+	}
+	if (fpuStatic(c, in)) {
+		emitCheckAfter(c, in, 0);
 	}
 	if (s->take) {
 		aAddImm(e, R_CYC, R_CYC, -s->take, 17);
@@ -2695,6 +2833,7 @@ static void emitInst(struct Compiler* c, int index) {
 	if (index == 0 || c->careful) {
 		c->fdClear = false;
 		c->szChecked = false;
+		c->prChecked = false;
 		memset(c->align, 0, sizeof(c->align));
 	}
 
@@ -2713,6 +2852,7 @@ static void emitInst(struct Compiler* c, int index) {
 	if (in->kind == I_SYSTEM || in->kind == I_EXEC || in->kind == I_STEP) {
 		c->fdClear = false;
 		c->szChecked = false;
+		c->prChecked = false;
 	}
 
 	if (c->careful) {
@@ -2824,6 +2964,28 @@ static void emitIndirect(struct Compiler* c, bool user) {
 	aB(e, c->jit->lookupMiss);
 }
 
+// An FPU load or store's way out of line (the pending cycles added): through the memory routine, a pair
+// as two longwords, the even register's first.
+static void emitSlowFpu(struct Compiler* c, const struct SlowAccess* slow) {
+	struct Emitter* e = &c->e;
+	const struct Inst* in = slow->in;
+	int const size = slow->pair ? 8 : 4;
+	for (int half = 0; half < size; half += 4) {
+		if (half) {
+			fpuAddress(c, in, size);
+		}
+		fpuAccess(c, in, slow->reg + half / 4, half);
+	}
+	if (slow->pending) {
+		aAddImm(e, R_CYC, R_CYC, -slow->pending, 17);
+	}
+	fpuWriteBack(c, in, size);
+	if (slow->check) {
+		emitCheckAfter(c, in, slow->pending);
+	}
+	aB(e, slow->after);
+}
+
 // Compiles a block into the stretch being filled: the analysis, then each instruction, then the cold
 // code the instructions left for the end (slow paths, exits and stubs). A careful copy goes whole
 // with the cold code. Fails if the block doesn't fit, writing nothing past either part.
@@ -2901,6 +3063,10 @@ static bool compileInStretch(struct Jit* jit, struct Block* block, struct Inst* 
 		if (slow->pending) {
 			aAddImm(e, R_CYC, R_CYC, slow->pending, 17);
 		}
+		if (in->kind == I_FPU) {
+			emitSlowFpu(&c, slow);
+			continue;
+		}
 		aBl(e, memRoutine(&c, slow->kind));
 		jitRecordSite(block, (uint32_t) (e->p - block->entry), in->address, in->slot ? in->address - 2 : in->address);
 		if (slow->pending) {
@@ -2911,14 +3077,7 @@ static bool compileInStretch(struct Jit* jit, struct Block* block, struct Inst* 
 		}
 		if (slow->check) {
 			// the rest of the instruction, then the check before the next
-			if (in->kind == I_FPU) {
-				if (in->load) {
-					storeField(e, 0, slow->field, 4);
-				}
-				fpuWriteBack(&c, in, 4);
-			} else {
-				emitMemTail(&c, in, slow->dest);
-			}
+			emitMemTail(&c, in, slow->dest);
 			emitCheckAfter(&c, in, slow->pending);
 			aB(e, slow->after);
 		} else {

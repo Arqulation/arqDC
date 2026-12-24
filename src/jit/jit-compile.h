@@ -35,6 +35,10 @@ static bool isTerminator(const struct Inst* in) {
 #define JIT_MEM_STATIC(c, in) false
 #endif
 
+#ifndef JIT_FPU_STATIC
+#define JIT_FPU_STATIC(c, in) false
+#endif
+
 // Instructions whose effects the compiler can't see: compiled code checks for events after them.
 static bool isDynamic(struct Compiler* c, const struct Inst* in) {
 	switch (in->kind) {
@@ -48,7 +52,11 @@ static bool isDynamic(struct Compiler* c, const struct Inst* in) {
 		}
 		return !JIT_MEM_STATIC(c, in);
 	case I_FPU:
-		// an access, a store queue sent, or the arithmetic (which can take extra clocks or trap)
+		// an access, a store queue sent, or the arithmetic (which can take extra clocks or trap), unless
+		// the backend's own ways out of line check after them
+		if (JIT_FPU_STATIC(c, in)) {
+			return false;
+		}
 		return (in->size && !JIT_MEM_STATIC(c, in)) || in->id == SH4_OP_PREF || dcJitFpuHelper(in->id);
 	default:
 		return true;
