@@ -349,7 +349,7 @@ static void gpuStart(GfxDevice* made, const char* error) {
 static void glReset(void) {
 	char error[256] = "";
 	gpuStop();
-	const struct GfxGlOptions options = { .getProcAddress = glProc, .log = gfxSaid, .cacheDirectory = cacheDir[0] ? cacheDir : NULL };
+	const struct GfxGlOptions options = { .getProcAddress = glProc, .log = gfxSaid, .cacheDirectory = cacheDir[0] ? cacheDir : NULL, .zeroToOne = true };
 	gpuStart(gfxGlCreate(&options, error, sizeof(error)), error);
 }
 

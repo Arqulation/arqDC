@@ -236,11 +236,13 @@ struct Gpu* gpuCreate(GfxDevice* device, int scale, char* error, size_t errorSiz
 	}
 	G->device = device;
 	G->scale = scale < 1 ? 1 : scale > 8 ? 8 : scale;
-	// Linear depth needs a float depth buffer and clip space's depth from 0 to 1, as Vulkan's is: GL's goes
-	// from -1 to 1 and is halved and moved up by a half, which loses depths as small as these.
-	G->linearDepth = gfxCaps(device)->depth32fStencil && !gfxCaps(device)->gl;
-	// (GL's float depth buffer all the same, with the fragment program writing the depth: the logarithm's
-	// 24 bits can't tell a polygon from the background just behind it)
+	// Linear depth needs a float depth buffer and clip space's depth from 0 to 1, as Vulkan's is and GL's
+	// with clip control: GL's own goes from -1 to 1 and is halved and moved up by a half, which loses
+	// depths as small as these.
+	G->linearDepth = gfxCaps(device)->depth32fStencil && gfxCaps(device)->depthZeroToOne;
+	// (the float depth buffer all the same without it, with the fragment program writing the depth: the
+	// logarithm's 24 bits can't tell a polygon from the background just behind it. The GPU then shades the
+	// hidden pixels too.)
 	G->floatDepth = gfxCaps(device)->depth32fStencil && !G->linearDepth;
 	struct GfxCode vertex = G->linearDepth ? (struct GfxCode) GFX_CODE(linear_pvr_vert) : (struct GfxCode) GFX_CODE(pvr_vert);
 	static const struct GfxCode fragments[2][GPU_VARIANTS] = {

@@ -637,7 +637,7 @@ int main(int argc, char** argv) {
 			device = gfxVkCreate(&(struct GfxVkOptions) { .application = "dcrun", .log = gfxSaid }, error, sizeof(error));
 		} else if (!strcmp(gpuName, "gl")) {
 			egl = gfxEglCreate(false, error, sizeof(error));
-			device = egl ? gfxEglDevice(egl, &(struct GfxGlOptions) { .log = gfxSaid }, error, sizeof(error)) : NULL;
+			device = egl ? gfxEglDevice(egl, &(struct GfxGlOptions) { .log = gfxSaid, .zeroToOne = true }, error, sizeof(error)) : NULL;
 		} else {
 			snprintf(error, sizeof(error), "--gpu takes vulkan or gl");
 		}
