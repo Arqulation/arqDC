@@ -19,6 +19,8 @@ static unsigned irl;
 #define HOLLY_SCHEDULE(H) ((void) 0)
 #define HOLLY_SYSTEM_RESET(H) ((void) 0)
 #define HOLLY_CH2_DMA(H) ((void) 0)
+#define HOLLY_PVR_DMA(H) true
+#define HOLLY_SORT_DMA(H) 0u
 #define HOLLY_MAPLE_DMA(H) 0u
 static struct HollyCore core;
 #define HOLLY_RENDER(H) hollyRender(H, &core)

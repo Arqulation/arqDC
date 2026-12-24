@@ -113,9 +113,9 @@ static void testDecode(void) {
 	for (unsigned i = 0; i < 65536; ++i) {
 		defined += sh4OpOf[i] != 0;
 	}
-	// section 8's list, FSCA and FSRRA: the same 59001 encodings as the SingleStepTests set with
-	// MAC.L, MAC.W and PREF, which it leaves out
-	CHECK("defined encodings", defined, 59001);
+	// section 8's list, FSCA and FSRRA: the same 59002 encodings as the SingleStepTests set with
+	// LDTLB, MAC.L, MAC.W and PREF, which it leaves out
+	CHECK("defined encodings", defined, 59002);
 	CHECK("H'FFFD is undefined", sh4OpOf[0xFFFD], 0);
 	CHECK("H'0009 is NOP", sh4OpOf[0x0009], SH4_OP_NOP);
 }
@@ -581,6 +581,33 @@ static void testMmu(void) {
 	one(0x0183);  // PREF @R1
 	CHECK("store queue through the UTLB", rd(0x6000, 4), 0x01010101);
 	CHECK("store queue's last through the UTLB", rd(0x601C, 4), 0x08080808);
+
+	// a fetch filling the ITLB leaves URC alone, and one that finds nothing moves it on
+	memset(cpu.utlb, 0, sizeof(cpu.utlb));
+	memset(cpu.itlb, 0, sizeof(cpu.itlb));
+	sh4SetSR(&cpu, SH4_SR_MD);
+	cpu.pteh = 0;
+	cpu.mmucr = 1 | 7u << 10;
+	cpu.utlb[7] = (struct SH4Tlb) { 0x00A00000, 0x0C001000 | V | SZ4K | PR3 | C | D, 0 };
+	uint32_t pa = 0;
+	CHECK("fetch through the UTLB", sh4ItlbAccess(&cpu, 0x00A00004, 0, &pa), 1);
+	CHECK("fetch's address", pa, 0x0C001004);
+	CHECK("URC after a fetch found", cpu.mmucr >> 10 & 63, 7);
+	int copy = -1;
+	for (int i = 0; i < 4; ++i) {
+		copy = cpu.itlb[i].data & V ? i : copy;
+	}
+	CHECK("ITLB has a copy", copy >= 0, 1);
+	// the UTLB's entry replaced (LDTLB, at URC): the ITLB's copy goes with it
+	cpu.pteh = 0x00B00000;
+	cpu.ptel = 0x0C002000 | V | SZ4K | PR3 | C | D;
+	cpu.regs.pc = 0x8C000000 | (CODE & 0x1FFFFFFF);
+	code(CODE, (uint16_t[]) { 0x0038, 0x0009 }, 2);
+	sh4Step(&cpu);
+	CHECK("LDTLB's entry", cpu.utlb[7].address, 0x00B00000);
+	CHECK("ITLB's copy gone", cpu.itlb[copy < 0 ? 0 : copy].data & V, 0);
+	CHECK("fetch of the page replaced", sh4ItlbAccess(&cpu, 0x00A00004, 0, &pa), 0);
+	CHECK("URC after a fetch missed", cpu.mmucr >> 10 & 63, 8);
 }
 
 // The operand cache's RAM (the hardware manual's 4.3.6): with CCR.ORA set, H'7C000000-H'7FFFFFFF is

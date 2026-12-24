@@ -19,6 +19,8 @@ static unsigned irl, resets, ch2;
 #define HOLLY_SCHEDULE(H) ((void) 0)
 #define HOLLY_SYSTEM_RESET(H) (++resets)
 #define HOLLY_CH2_DMA(H) (++ch2)
+#define HOLLY_PVR_DMA(H) true
+#define HOLLY_SORT_DMA(H) 0u
 static unsigned mapleDmas;
 #define HOLLY_MAPLE_DMA(H) (++mapleDmas, 5000u)
 static struct HollyCore core;
