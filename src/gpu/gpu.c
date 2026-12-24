@@ -86,9 +86,13 @@ enum {
 	FRAMES = 4,
 	// pvr.frag's flags
 	F_PUNCH_THROUGH = 1, F_SHADOW = 2, F_VOLUMES = 4, F_BACKGROUND = 8,
-	// the stencil's bits: a modifier volume's inside so far, area 1, the shown polygon has the shadow bit
-	S_INSIDE = 1, S_AREA = 2, S_SHADOW = 0x80,
+	// the stencil's bits: area 1, the shown polygon has the shadow bit, and the rest (planeBits) a modifier
+	// volume's inside so far
+	S_AREA = 2, S_SHADOW = 0x80, PLANES = 6,
+	// the modifier volumes drawn together at most
+	GROUP_MOST = 96,
 };
+static const uint8_t planeBits[PLANES] = { 0x01, 0x04, 0x08, 0x10, 0x20, 0x40 };
 
 // A corner, as pvr.vert takes it
 struct Vertex {
@@ -149,9 +153,20 @@ struct Batch {
 	uint32_t first, count;
 };
 
+// A polygon's draw state, kept for the ones after it with the same words (a strip's triangles)
+struct Shade {
+	bool valid;
+	uint8_t list, shadow, volumes, pass, reference, variant;
+	uint32_t isp, tsp, tcw;
+	GfxTexture* texture;
+	struct GfxState state;
+};
+
 struct Gpu {
 	GfxDevice* device;
 	int scale;
+	// The last polygon's (polygon()), while the scene's draws are made
+	struct Shade shade;
 	// The render's whole area, the scissor of a polygon inside its tiles (draws())
 	int whole[4];
 	// the polygons' programs by variant() (the unused ones NULL), exact and with Fast shading, the modifier
@@ -566,12 +581,10 @@ static void specialize(struct Gpu* G, struct GfxState* state, uint8_t variant, u
 	}
 }
 
-static void polygon(struct Gpu* G, struct DC* dc, const struct HollyScene* S, const struct HollyScenePoly* P, unsigned pass, bool stencil, bool preSort,
-                    int scale) {
+// The draw state of a polygon's words into G->shade
+static void shadeFor(struct Gpu* G, struct DC* dc, const struct HollyScenePoly* P, unsigned pass, bool stencil, bool preSort, uint32_t flags) {
 	unsigned list = P->list, vol = pass && P->volumes;
 	uint32_t isp = P->isp, tsp = P->tsp[vol];
-	uint32_t flags = (list == HOLLY_SCENE_PUNCH_THROUGH ? F_PUNCH_THROUGH : 0) | (P->shadow ? F_SHADOW : 0) | (P->volumes ? F_VOLUMES : 0) |
-	                 (list == HOLLY_SCENE_BACKGROUND ? F_BACKGROUND : 0);
 	struct GfxState state = G->base;
 	bool translucent = list == HOLLY_SCENE_TRANSLUCENT;
 	state.depthCompare = list == HOLLY_SCENE_BACKGROUND ? GFX_ALWAYS : list == HOLLY_SCENE_PUNCH_THROUGH ? GFX_GREATER_EQUAL
@@ -605,6 +618,20 @@ static void polygon(struct Gpu* G, struct DC* dc, const struct HollyScene* S, co
 		variant &= (uint8_t) ~4u;
 	}
 	specialize(G, &state, variant, isp, tsp, P->tcw[vol], flags, pass);
+	G->shade = (struct Shade) { true, P->list, P->shadow, P->volumes, (uint8_t) pass, reference, variant, isp, tsp, P->tcw[vol], texture, state };
+}
+
+static void polygon(struct Gpu* G, struct DC* dc, const struct HollyScene* S, const struct HollyScenePoly* P, unsigned pass, bool stencil, bool preSort,
+                    int scale) {
+	unsigned list = P->list, vol = pass && P->volumes;
+	uint32_t flags = (list == HOLLY_SCENE_PUNCH_THROUGH ? F_PUNCH_THROUGH : 0) | (P->shadow ? F_SHADOW : 0) | (P->volumes ? F_VOLUMES : 0) |
+	                 (list == HOLLY_SCENE_BACKGROUND ? F_BACKGROUND : 0);
+	const struct Shade* H = &G->shade;
+	bool same = H->valid && H->isp == P->isp && H->tsp == P->tsp[vol] && H->tcw == P->tcw[vol] && H->list == list && H->shadow == P->shadow &&
+	            H->volumes == P->volumes && H->pass == pass;
+	if (!same) {
+		shadeFor(G, dc, P, pass, stencil, preSort, flags);
+	}
 	int scissor[4];
 	if (insideTiles(P, S)) {
 		memcpy(scissor, G->whole, sizeof(scissor));
@@ -613,55 +640,143 @@ static void polygon(struct Gpu* G, struct DC* dc, const struct HollyScene* S, co
 	}
 	uint32_t first = corners(G, P, flags);
 	if (first != UINT32_MAX) {
-		batch(G, DRAW_POLYGONS, (uint8_t) pass, reference, variant, texture, scissor, &state, first, G->vertexCount - first);
+		// (the last draw is the last polygon's, so with the same words only the scissor can part them)
+		struct Batch* B = same && G->batchCount ? &G->batches[G->batchCount - 1] : NULL;
+		if (B && B->first + B->count == first && !memcmp(B->scissor, scissor, sizeof(scissor))) {
+			B->count += G->vertexCount - first;
+			return;
+		}
+		batch(G, DRAW_POLYGONS, (uint8_t) pass, H->reference, H->variant, H->texture, scissor, &H->state, first, G->vertexCount - first);
+	} else {
+		G->shade.valid = false;
 	}
 }
 
-// The opaque modifier volumes: each one's triangles count the insides against the depth in the stencil,
-// and at its last (ISP/TSP bits 29-31: 1 inclusion, 2 exclusion) area 1 is set where it's inside (or
-// cleared, for exclusion) and the count cleared, over the volume's tiles
-static void volumes(struct Gpu* G, const struct HollyScene* S, int scale) {
+// An opaque modifier volume: its triangles in the scene, its tiles and its corners' box
+struct Volume {
+	uint32_t first, end;
+	uint8_t tiles[4], plane;
+	float left, top, right, bottom;
+};
+
+// Volumes of one instruction (1 inclusion, 2 exclusion) one after another, drawn together
+struct VolumeGroup {
+	struct Volume volumes[GROUP_MOST];
+	unsigned count, planes, instruction;
+	uint8_t tiles[4];
+};
+
+// A group's draws: each plane's volumes count the insides against the depth in a stencil bit of their
+// own, then area 1 is set (or cleared, for exclusion) where any of the bits is, and the bits cleared
+static void volumeGroup(struct Gpu* G, const struct HollyScene* S, struct VolumeGroup* V, const int* scissor, int scale) {
 	struct GfxState inside = G->base, fill = { 0 };
 	inside.depthCompare = GFX_GREATER_EQUAL;
 	inside.noWrite = GFX_NO_RED | GFX_NO_GREEN | GFX_NO_BLUE | GFX_NO_ALPHA;
 	inside.stencil = true;
 	inside.stencilCompare = GFX_ALWAYS;
 	inside.stencilPass = GFX_INVERT;
-	inside.stencilWrite = S_INSIDE;
-	fill.noWrite = inside.noWrite;
-	fill.stencil = true;
-	uint8_t box[4] = { 255, 255, 0, 0 };
-	uint32_t start = G->vertexCount;  // the volume's first triangle's
-	for (uint32_t i = S->first[HOLLY_SCENE_OPAQUE_MODIFIER]; i < S->first[HOLLY_SCENE_TRANSLUCENT]; ++i) {
-		const struct HollyScenePoly* P = &S->polys[i];
-		for (unsigned k = 0; k < 2; ++k) {
-			box[k] = P->tiles[k] < box[k] ? P->tiles[k] : box[k];
-			box[k + 2] = P->tiles[k + 2] > box[k + 2] ? P->tiles[k + 2] : box[k + 2];
+	uint8_t bits = 0;
+	for (unsigned plane = 0; plane < V->planes; ++plane) {
+		inside.stencilWrite = planeBits[plane];
+		bits |= planeBits[plane];
+		uint32_t start = G->vertexCount;
+		for (unsigned i = 0; i < V->count; ++i) {
+			for (uint32_t p = V->volumes[i].first; V->volumes[i].plane == plane && p < V->volumes[i].end; ++p) {
+				if (corners(G, &S->polys[p], 0) == UINT32_MAX) {
+					return;
+				}
+			}
 		}
-		uint32_t first = corners(G, P, 0);
-		if (first == UINT32_MAX) {
-			return;
+		batch(G, DRAW_VOLUMES, 0, 0, 0, NULL, scissor ? scissor : G->whole, &inside, start, G->vertexCount - start);
+	}
+	if (V->planes) {
+		int area[4];
+		tilesOf(V->tiles, scale, area);
+		fill.noWrite = inside.noWrite;
+		fill.stencil = true;
+		// (the reference has none of the bits read: not equal is any of them set)
+		fill.stencilCompare = GFX_NOT_EQUAL;
+		fill.stencilRead = bits;
+		fill.stencilWrite = S_AREA | bits;
+		fill.stencilPass = GFX_REPLACE;
+		batch(G, DRAW_FILL, 0, V->instruction == 1 ? S_AREA : 0, 0, NULL, area, &fill, 0, 3);
+	}
+	V->count = V->planes = 0;
+	V->tiles[0] = V->tiles[1] = 255;
+	V->tiles[2] = V->tiles[3] = 0;
+}
+
+static void joinTiles(uint8_t* to, const uint8_t* tiles) {
+	for (unsigned k = 0; k < 2; ++k) {
+		to[k] = tiles[k] < to[k] ? tiles[k] : to[k];
+		to[k + 2] = tiles[k + 2] > to[k + 2] ? tiles[k + 2] : to[k + 2];
+	}
+}
+
+// The first of the group's planes with no volume that V may share a pixel with, or a new one; PLANES
+// without either
+static unsigned planeFor(const struct VolumeGroup* group, const struct Volume* V) {
+	uint8_t taken = 0;
+	for (unsigned i = 0; i < group->count; ++i) {
+		const struct Volume* W = &group->volumes[i];
+		// (a pixel to spare on each side, for the corners' shift)
+		if (V->left < W->right + 2 && W->left < V->right + 2 && V->top < W->bottom + 2 && W->top < V->bottom + 2) {
+			taken |= (uint8_t) (1u << W->plane);
+		}
+	}
+	unsigned plane = 0;
+	while (plane < PLANES && (taken >> plane & 1)) {
+		++plane;
+	}
+	return plane;
+}
+
+// The opaque modifier volumes, each ended by a triangle with an instruction (ISP/TSP bits 29-31: 1
+// inclusion, 2 exclusion): the pixels inside one an odd number of times get area 1, or lose it. One after
+// another with the same instruction it's the same whichever is first, so they are drawn in groups.
+static void volumes(struct Gpu* G, const struct HollyScene* S, int scale) {
+	struct VolumeGroup group = { .tiles = { 255, 255, 0, 0 } };
+	uint32_t end = S->first[HOLLY_SCENE_TRANSLUCENT];
+	struct Volume V = { .first = S->first[HOLLY_SCENE_OPAQUE_MODIFIER], .tiles = { 255, 255, 0, 0 }, .left = INFINITY, .top = INFINITY, .right = -INFINITY, .bottom = -INFINITY };
+	bool number = true;  // every corner of it is one
+	for (uint32_t i = V.first; i < end; ++i) {
+		const struct HollyScenePoly* P = &S->polys[i];
+		joinTiles(V.tiles, P->tiles);
+		for (unsigned c = 0; c < P->corners; ++c) {
+			V.left = P->x[c] >= V.left ? V.left : P->x[c];
+			V.top = P->y[c] >= V.top ? V.top : P->y[c];
+			V.right = P->x[c] <= V.right ? V.right : P->x[c];
+			V.bottom = P->y[c] <= V.bottom ? V.bottom : P->y[c];
+			number &= P->x[c] == P->x[c] && P->y[c] == P->y[c];
 		}
 		unsigned instruction = P->isp >> 29;
 		if (instruction != 1 && instruction != 2) {
 			continue;
 		}
-		int scissor[4];
-		tilesOf(box, scale, scissor);
-		batch(G, DRAW_VOLUMES, 0, 0, 0, NULL, scissor, &inside, start, G->vertexCount - start);
-		fill.stencilCompare = GFX_EQUAL;
-		fill.stencilRead = S_INSIDE;
-		fill.stencilWrite = S_AREA;
-		fill.stencilPass = GFX_REPLACE;
-		batch(G, DRAW_FILL, 0, instruction == 1 ? S_AREA | S_INSIDE : S_INSIDE, 0, NULL, scissor, &fill, 0, 3);
-		fill.stencilCompare = GFX_ALWAYS;
-		fill.stencilRead = 0;
-		fill.stencilWrite = S_INSIDE;
-		batch(G, DRAW_FILL, 0, 0, 0, NULL, scissor, &fill, 0, 3);
-		start = G->vertexCount;
-		box[0] = box[1] = 255;
-		box[2] = box[3] = 0;
+		V.end = i + 1;
+		// its corners' box as a polygon: does its tiles' scissor leave any of it out?
+		struct HollyScenePoly box = { .corners = 2, .x = { V.left, V.right }, .y = { V.top, V.bottom } };
+		memcpy(box.tiles, V.tiles, sizeof(box.tiles));
+		bool whole = number && insideTiles(&box, S);
+		number = true;
+		unsigned plane = whole && group.count < GROUP_MOST && group.instruction == instruction ? planeFor(&group, &V) : PLANES;
+		if (plane == PLANES) {
+			volumeGroup(G, S, &group, NULL, scale);
+			plane = 0;
+		}
+		V.plane = (uint8_t) plane;
+		group.instruction = instruction;
+		group.planes = plane >= group.planes ? plane + 1 : group.planes;
+		joinTiles(group.tiles, V.tiles);
+		group.volumes[group.count++] = V;
+		if (!whole) {
+			int scissor[4];
+			tilesOf(V.tiles, scale, scissor);
+			volumeGroup(G, S, &group, scissor, scale);
+		}
+		V = (struct Volume) { .first = i + 1, .tiles = { 255, 255, 0, 0 }, .left = INFINITY, .top = INFINITY, .right = -INFINITY, .bottom = -INFINITY };
 	}
+	volumeGroup(G, S, &group, NULL, scale);
 }
 
 // The translucent polygons' order when the hardware sorts them: from the back (the least Z at their
@@ -678,6 +793,7 @@ static void draws(struct Gpu* G, struct DC* dc, const struct HollyScene* S, int 
 	const uint32_t* first = S->first;
 	bool stencil = first[HOLLY_SCENE_OPAQUE_MODIFIER] < first[HOLLY_SCENE_TRANSLUCENT];
 	G->vertexCount = G->batchCount = 0;
+	G->shade.valid = false;
 	G->whole[0] = G->whole[1] = 0;
 	G->whole[2] = (int) S->width * scale;
 	G->whole[3] = (int) S->height * scale;
