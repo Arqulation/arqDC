@@ -147,6 +147,7 @@ enum { GPU_VARIANTS = 24 };
 // A draw: what program, with what state, texture, scissor and stencil reference, which vertices
 struct Batch {
 	uint8_t kind, pass, reference, variant;
+	uint32_t sampling;  // specialize()'s
 	GfxTexture* texture;
 	int scissor[4];
 	struct GfxState state;
@@ -157,7 +158,7 @@ struct Batch {
 struct Shade {
 	bool valid;
 	uint8_t list, shadow, volumes, pass, reference, variant;
-	uint32_t isp, tsp, tcw;
+	uint32_t isp, tsp, tcw, sampling;
 	GfxTexture* texture;
 	struct GfxState state;
 };
@@ -183,6 +184,8 @@ struct Gpu {
 	// every fog table entry 0: table fog (TSP fog mode 0) blends in none of the fog colour, so its polygons
 	// take the variants without fog
 	bool fogZero;
+	// the render's colour clamp is to the whole range: a polygon's Colour Clamp bit changes nothing
+	bool clampNone;
 	struct Texture textures[TEXTURES_MOST];
 	uint32_t textureCount;
 	// textures let go while the draws are made, which earlier draws of the render may still use: freed
@@ -467,11 +470,11 @@ static struct Vertex* moreVertices(struct Gpu* G, uint32_t n) {
 }
 
 // A draw of n vertices from first, joined to the last one where it can be
-static void batch(struct Gpu* G, uint8_t kind, uint8_t pass, uint8_t reference, uint8_t variant, GfxTexture* texture, const int scissor[4],
-                  const struct GfxState* state, uint32_t first, uint32_t n) {
+static void batch(struct Gpu* G, uint8_t kind, uint8_t pass, uint8_t reference, uint8_t variant, uint32_t sampling, GfxTexture* texture,
+                  const int scissor[4], const struct GfxState* state, uint32_t first, uint32_t n) {
 	if (G->batchCount) {
 		struct Batch* B = &G->batches[G->batchCount - 1];
-		if (B->kind == kind && kind != DRAW_FILL && B->pass == pass && B->reference == reference && B->variant == variant && B->texture == texture &&
+		if (B->kind == kind && kind != DRAW_FILL && B->pass == pass && B->reference == reference && B->variant == variant && B->sampling == sampling && B->texture == texture &&
 		    B->first + B->count == first && !memcmp(B->scissor, scissor, sizeof(B->scissor)) && !memcmp(&B->state, state, sizeof(*state))) {
 			B->count += n;
 			return;
@@ -492,6 +495,7 @@ static void batch(struct Gpu* G, uint8_t kind, uint8_t pass, uint8_t reference, 
 	B->pass = pass;
 	B->reference = reference;
 	B->variant = variant;
+	B->sampling = sampling;
 	B->texture = texture;
 	memcpy(B->scissor, scissor, sizeof(B->scissor));
 	B->state = *state;
@@ -566,18 +570,42 @@ static uint8_t variantOf(uint32_t isp, uint32_t tsp, uint32_t tcw) {
 // The draw's specialization (pvr.frag's SPEC_TSP, SPEC_TCW and SPEC_MORE) for a polygon's words, flags
 // and pass, kept for its program once that is built for it: until then the draw takes the general
 // program, which shades the same, while the driver builds the special one beside the emulation.
+// sampling: 0, or 1 and the TSP's clamp and flip bits for the GPU's sampler to go by.
 static void specialize(struct Gpu* G, struct GfxState* state, uint8_t variant, uint32_t isp, uint32_t tsp, uint32_t tcw, uint32_t flags,
-                       unsigned pass) {
+                       unsigned pass, uint32_t* sampling) {
 	bool textured = isp & (1u << 25);
 	// (an untextured polygon's: Use Alpha, colour clamp and fog)
-	state->specs[0] = tsp & (textured ? 0x00FFE0C0u : 0x00F00000u);
-	state->specs[1] = textured ? tcw & 0xFE000000u : 0;
+	uint32_t words = tsp & (textured ? 0x00FFE0C0u : 0x00F00000u);
+	// Words that shade the same get the same program: a change of program costs the driver more than any
+	// other between two draws. So the bits that pvr.frag wouldn't look at, or that change nothing, are left
+	// out: the fog mode of a variant without fog, a colour clamp to the whole range,
+	words &= variant & 4 ? ~0u : ~0x00C00000u;
+	words &= G->clampNone ? ~0x00200000u : ~0u;
+	// a flip where the texture is clamped, and the filter but for tri-linear between mipmaps (the variant
+	// has the rest of it),
+	words &= tsp & (1u << 16) ? ~(1u << 18) : ~0u;
+	words &= tsp & (1u << 15) ? ~(1u << 17) : ~0u;
+	unsigned format = (tcw >> 27) & 7;
+	bool mip = textured && (tcw & 0x80000000u) && (format >= 5 || !(tcw & 0x04000000u));
+	words &= mip && (tsp & (1u << 14)) ? ~0u : ~0x00006000u;
+	*sampling = 0;
+	if (G->fastShading && textured && !mip && !(variant >> 3)) {
+		// the wrapping, where the GPU's sampler does it (gpuRender()),
+		*sampling = 1u | (words & 0x00078000u);
+		words &= ~0x00078000u;
+	}
+	// all of the texture control word but whether there are mipmaps, and the flags that count only in area
+	// 1 (F_SHADOW and F_VOLUMES) or only for a depth the fragment program writes (F_BACKGROUND)
+	flags &= (pass == 1 ? F_SHADOW | F_VOLUMES : 0u) | F_PUNCH_THROUGH | (G->linearDepth ? 0u : F_BACKGROUND);
+	state->specs[0] = words;
+	state->specs[1] = mip ? 0x80000000u : 0;
 	state->specs[2] = 1u | (textured && (isp & (1u << 24)) ? 2u : 0) | flags << 4 | (pass == 1 ? 0x100u : 0) | (textured && G->fastFiltering ? 0x200u : 0);
 	struct GfxLayout layout = { { GFX_FORMAT_RGBA8 }, G->linearDepth || G->floatDepth ? GFX_FORMAT_DEPTH32F_STENCIL : GFX_FORMAT_DEPTH_STENCIL, 1 };
 	GfxProgram* program = G->fastShading ? G->fastPolygons[variant] : G->polygons[variant];
 	if (!gfxPrepared(G->device, program, state, &layout)) {
 		gfxPrepare(G->device, program, state, &layout);
 		state->specs[0] = state->specs[1] = state->specs[2] = 0;
+		*sampling = 0;
 	}
 }
 
@@ -617,8 +645,9 @@ static void shadeFor(struct Gpu* G, struct DC* dc, const struct HollyScenePoly* 
 	if (G->fogZero && ((tsp >> 22) & 3) == 0) {
 		variant &= (uint8_t) ~4u;
 	}
-	specialize(G, &state, variant, isp, tsp, P->tcw[vol], flags, pass);
-	G->shade = (struct Shade) { true, P->list, P->shadow, P->volumes, (uint8_t) pass, reference, variant, isp, tsp, P->tcw[vol], texture, state };
+	uint32_t sampling;
+	specialize(G, &state, variant, isp, tsp, P->tcw[vol], flags, pass, &sampling);
+	G->shade = (struct Shade) { true, P->list, P->shadow, P->volumes, (uint8_t) pass, reference, variant, isp, tsp, P->tcw[vol], sampling, texture, state };
 }
 
 static void polygon(struct Gpu* G, struct DC* dc, const struct HollyScene* S, const struct HollyScenePoly* P, unsigned pass, bool stencil, bool preSort,
@@ -646,7 +675,7 @@ static void polygon(struct Gpu* G, struct DC* dc, const struct HollyScene* S, co
 			B->count += G->vertexCount - first;
 			return;
 		}
-		batch(G, DRAW_POLYGONS, (uint8_t) pass, H->reference, H->variant, H->texture, scissor, &H->state, first, G->vertexCount - first);
+		batch(G, DRAW_POLYGONS, (uint8_t) pass, H->reference, H->variant, H->sampling, H->texture, scissor, &H->state, first, G->vertexCount - first);
 	} else {
 		G->shade.valid = false;
 	}
@@ -687,7 +716,7 @@ static void volumeGroup(struct Gpu* G, const struct HollyScene* S, struct Volume
 				}
 			}
 		}
-		batch(G, DRAW_VOLUMES, 0, 0, 0, NULL, scissor ? scissor : G->whole, &inside, start, G->vertexCount - start);
+		batch(G, DRAW_VOLUMES, 0, 0, 0, 0, NULL, scissor ? scissor : G->whole, &inside, start, G->vertexCount - start);
 	}
 	if (V->planes) {
 		int area[4];
@@ -699,7 +728,7 @@ static void volumeGroup(struct Gpu* G, const struct HollyScene* S, struct Volume
 		fill.stencilRead = bits;
 		fill.stencilWrite = S_AREA | bits;
 		fill.stencilPass = GFX_REPLACE;
-		batch(G, DRAW_FILL, 0, V->instruction == 1 ? S_AREA : 0, 0, NULL, area, &fill, 0, 3);
+		batch(G, DRAW_FILL, 0, V->instruction == 1 ? S_AREA : 0, 0, 0, NULL, area, &fill, 0, 3);
 	}
 	V->count = V->planes = 0;
 	V->tiles[0] = V->tiles[1] = 255;
@@ -794,6 +823,7 @@ static void draws(struct Gpu* G, struct DC* dc, const struct HollyScene* S, int 
 	bool stencil = first[HOLLY_SCENE_OPAQUE_MODIFIER] < first[HOLLY_SCENE_TRANSLUCENT];
 	G->vertexCount = G->batchCount = 0;
 	G->shade.valid = false;
+	G->clampNone = PVR(dc, PVR_FOG_CLAMP_MIN) == 0 && PVR(dc, PVR_FOG_CLAMP_MAX) == 0xFFFFFFFFu;
 	G->whole[0] = G->whole[1] = 0;
 	G->whole[2] = (int) S->width * scale;
 	G->whole[3] = (int) S->height * scale;
@@ -1036,10 +1066,10 @@ bool gpuRender(void* user, struct DC* dc) {
 		}
 		if (B->kind == DRAW_POLYGONS) {
 			struct GfxSampler sampler = { G->fastFiltering || G->fastShading ? GFX_LINEAR : GFX_NEAREST, GFX_CLAMP, GFX_CLAMP };
-			if (G->fastShading && (B->state.specs[2] & 1)) {
+			if (B->sampling) {
 				// Fast shading's specialized programs sample a texture without mipmaps through the GPU's own
 				// wrapping (pvr.frag's fastFiltered()): its clamp and flip bits, and its filter
-				uint32_t tsp = B->state.specs[0];
+				uint32_t tsp = B->sampling;
 				sampler.filter = B->variant & 2 ? GFX_LINEAR : GFX_NEAREST;
 				sampler.wrapU = tsp & (1u << 16) ? GFX_CLAMP : tsp & (1u << 18) ? GFX_MIRROR : GFX_REPEAT;
 				sampler.wrapV = tsp & (1u << 15) ? GFX_CLAMP : tsp & (1u << 17) ? GFX_MIRROR : GFX_REPEAT;
