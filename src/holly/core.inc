@@ -1249,16 +1249,27 @@ static bool coreSceneAdd(struct HollyScene* S, const struct HollyCorePoly* P, co
 	return true;
 }
 
+// Word i of a polygon at p (a 32-bit path offset): from its words 8 bytes apart, or looked up
+static inline uint32_t coreWord(const struct Holly* H, const uint8_t* words, uint32_t p, unsigned i) {
+	if (!words) {
+		return taRead(H, p + 4 * i);
+	}
+	uint32_t v;
+	memcpy(&v, words + 8 * (size_t) i, 4);
+	return v;
+}
+
 // A triangle into the scene, as coreSetup() and coreSceneAdd() make it, but with each corner's Z, U, V
 // and colours its vertex's own (which is what the planes through them give back there, but for
 // rounding), so without the planes. False when it is culled, or there was no memory.
-static bool coreSceneTriangle(struct Holly* H, struct HollyScene* S, uint32_t p, unsigned header, unsigned vertexWords, const unsigned* index, bool reverse, bool shadow, bool volumes, unsigned list, uint32_t key) {
-	uint32_t isp = taRead(H, p), at[3];
+// words: where the polygon's words are, 8 bytes from each to the next, or NULL to look each one up.
+static inline __attribute__((always_inline)) bool coreSceneTriangleAt(struct Holly* H, struct HollyScene* S, const uint8_t* words, uint32_t p, unsigned header, unsigned vertexWords, const unsigned* index, bool reverse, bool shadow, bool volumes, unsigned list, uint32_t key) {
+	uint32_t isp = coreWord(H, words, p, 0), at[3];
 	double x[3], y[3];
 	for (unsigned i = 0; i < 3; ++i) {
-		at[i] = p + 4 * (header + vertexWords * index[i]);
-		x[i] = taFloat(taRead(H, at[i]));
-		y[i] = taFloat(taRead(H, at[i] + 4));
+		at[i] = header + vertexWords * index[i];
+		x[i] = taFloat(coreWord(H, words, p, at[i]));
+		y[i] = taFloat(coreWord(H, words, p, at[i] + 1));
 	}
 	double det = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
 	if (coreCulled(H, isp, det, reverse, false)) {
@@ -1269,10 +1280,10 @@ static bool coreSceneTriangle(struct Holly* H, struct HollyScene* S, uint32_t p,
 		return false;
 	}
 	Q->isp = isp;
-	Q->tsp[0] = taRead(H, p + 4);
-	Q->tcw[0] = taRead(H, p + 8);
-	Q->tsp[1] = volumes ? taRead(H, p + 12) : Q->tsp[0];
-	Q->tcw[1] = volumes ? taRead(H, p + 16) : Q->tcw[0];
+	Q->tsp[0] = coreWord(H, words, p, 1);
+	Q->tcw[0] = coreWord(H, words, p, 2);
+	Q->tsp[1] = volumes ? coreWord(H, words, p, 3) : Q->tsp[0];
+	Q->tcw[1] = volumes ? coreWord(H, words, p, 4) : Q->tcw[0];
 	Q->list = (uint8_t) list;
 	Q->shadow = shadow;
 	Q->volumes = volumes;
@@ -1281,7 +1292,7 @@ static bool coreSceneTriangle(struct Holly* H, struct HollyScene* S, uint32_t p,
 	for (unsigned i = 0; i < 3; ++i) {
 		Q->x[i] = (float) x[i];
 		Q->y[i] = (float) y[i];
-		Q->z[i] = taFloat(taRead(H, at[i] + 8));
+		Q->z[i] = taFloat(coreWord(H, words, p, at[i] + 2));
 	}
 	if (list == HOLLY_SCENE_OPAQUE_MODIFIER || list == HOLLY_SCENE_TRANSLUCENT_MODIFIER) {
 		return true;
@@ -1290,21 +1301,21 @@ static bool coreSceneTriangle(struct Holly* H, struct HollyScene* S, uint32_t p,
 	unsigned skip = (vertexWords - 3) / (volumes ? 2 : 1);
 	for (unsigned vol = 0; vol <= (unsigned) volumes; ++vol) {
 		for (unsigned i = 0; i < 3; ++i) {
-			uint32_t v = at[i] + 4 * (3 + skip * vol);
+			uint32_t v = at[i] + 3 + skip * vol;
 			if (textured) {
-				uint32_t w = taRead(H, v);
+				uint32_t w = coreWord(H, words, p, v);
 				if (uv16) {
 					Q->u[vol][i] = taFloat(w & 0xFFFF0000);
 					Q->v[vol][i] = taFloat(w << 16);
-					v += 4;
+					v += 1;
 				} else {
 					Q->u[vol][i] = taFloat(w);
-					Q->v[vol][i] = taFloat(taRead(H, v + 4));
-					v += 8;
+					Q->v[vol][i] = taFloat(coreWord(H, words, p, v + 1));
+					v += 2;
 				}
 			}
-			Q->base[vol][i] = taRead(H, v);
-			Q->offset[vol][i] = offset ? taRead(H, v + 4) : 0;
+			Q->base[vol][i] = coreWord(H, words, p, v);
+			Q->offset[vol][i] = offset ? coreWord(H, words, p, v + 1) : 0;
 		}
 		if (!gouraud) {
 			// flat: vertex C's colours over it all
@@ -1320,6 +1331,16 @@ static bool coreSceneTriangle(struct Holly* H, struct HollyScene* S, uint32_t p,
 		memcpy(Q->offset[1], Q->offset[0], sizeof(Q->offset[0]));
 	}
 	return true;
+}
+
+static bool coreSceneTriangle(struct Holly* H, struct HollyScene* S, uint32_t p, unsigned header, unsigned vertexWords, const unsigned* index, bool reverse, bool shadow, bool volumes, unsigned list, uint32_t key) {
+	// The 32-bit path's words are every other one of a 4 MB bank's: the polygon's place is worked out once
+	// when it is in one bank
+	uint32_t from = p & (H->vramMask & ~3u), to = from + 4 * (header + vertexWords * (index[2] + 1)) - 4;
+	if (!((from ^ to) & ~0x3FFFFFu)) {
+		return coreSceneTriangleAt(H, S, H->vram + hollyVram32(from), p, header, vertexWords, index, reverse, shadow, volumes, list, key);
+	}
+	return coreSceneTriangleAt(H, S, NULL, p, header, vertexWords, index, reverse, shadow, volumes, list, key);
 }
 
 // The table of the polygons a list has given so far: a polygon's key (plus 1; 0 is a free place) and its
