@@ -58,7 +58,7 @@ struct DCUnmapped {
 // to the thread (DC_TA_PUBLISH together) and taken by it. plain: what the CPU's side has to do with a
 // vertex's block but queue it is nothing (1), or to flip half, its parameter being of two blocks (2); 0 when
 // there may be more, or the thread hasn't the state.
-enum { DC_TA_QUEUE = 1 << 13, DC_TA_PUBLISH = 1 << 10 };
+enum { DC_TA_QUEUE = 1 << 13, DC_TA_PUBLISH = 1 << 6 };
 struct DcTaQueue {
 	uint32_t (*blocks)[8];
 	uint8_t* kinds;

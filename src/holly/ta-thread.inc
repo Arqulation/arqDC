@@ -35,7 +35,7 @@
 #include <sched.h>
 
 // The queue's blocks, and how many are given together: each time may wake the thread, which costs the
-// CPU's side a system call
+// CPU's side a system call, but games read the registers at a list's end and then wait for what is left
 enum { TA_QUEUE = DC_TA_QUEUE, TA_PUBLISH = DC_TA_PUBLISH };
 
 enum { TA_ASKED = 4 };  // (the renderer lets fewer renders than that wait)
