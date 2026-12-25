@@ -196,8 +196,9 @@ struct HollyScenePoly {
 	uint32_t out;    // HOLLY_SCENE_OUT_*: where a corner is past its tiles
 	uint32_t at[4];  // its corners in the scene's vertices
 };
-// (left of them or above; right of half a pixel inside their right edge; below the same of their bottom)
-enum { HOLLY_SCENE_OUT_BEFORE = 1, HOLLY_SCENE_OUT_RIGHT = 2, HOLLY_SCENE_OUT_BELOW = 4 };
+// (left of them or above; right of half a pixel inside their right edge, or of a sixteenth of one inside
+// it; below the same of their bottom)
+enum { HOLLY_SCENE_OUT_BEFORE = 1, HOLLY_SCENE_OUT_RIGHT = 2, HOLLY_SCENE_OUT_BELOW = 4, HOLLY_SCENE_OUT_RIGHT_FAR = 8, HOLLY_SCENE_OUT_BELOW_FAR = 16 };
 // A corner, laid out as gpu.c's vertices: triangles of a strip have the ones they share once. words: its
 // polygon's ISP/TSP, volume 0's TSP and TCW, volume 1's, and HOLLY_SCENE_F_* for its list and volumes.
 struct HollySceneVertex {

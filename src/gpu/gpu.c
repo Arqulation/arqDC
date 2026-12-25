@@ -523,9 +523,6 @@ static void* drawing(void* user) {
 			break;
 		}
 		struct Job* J = &G->jobs[G->done % JOBS];
-		while (J->late && !J->ready) {
-			pthread_cond_wait(&G->changed, &G->lock);
-		}
 		pthread_mutex_unlock(&G->lock);
 		run(G, J);
 		pthread_mutex_lock(&G->lock);
@@ -966,23 +963,27 @@ static void batch(struct Gpu* G, uint8_t kind, uint8_t pass, uint8_t reference, 
 // area does as well, and the polygons on either side with the same state make one draw with it. Its
 // corners move right and down by half a pixel at most (pvr.glsl's screen.zw), so a corner on its tiles'
 // left or top edge, or half a pixel inside their right or bottom edge, covers no pixel centre past
-// them; and a side of the tiles on the render's own edge leaves nothing out.
+// them; and a side of the tiles on the render's own edge leaves nothing out. At 1x the next pixel's
+// centre is half a pixel past the edge itself, so there a sixteenth inside it does, for the GPU's
+// rounding of the corners.
 struct Inside {
 	float left, top, right, bottom;
 };
-static inline struct Inside insideOf(const uint8_t* tiles, const struct HollyScene* S) {
+static inline struct Inside insideOf(const uint8_t* tiles, const struct HollyScene* S, int scale) {
+	float margin = scale == 1 ? 0.0625f : 0.5f;
 	struct Inside I = { tiles[0] ? (float) (tiles[0] * 32) : -INFINITY, tiles[1] ? (float) (tiles[1] * 32) : -INFINITY,
 	                    (float) ((tiles[2] + 1) * 32), (float) ((tiles[3] + 1) * 32) };
-	I.right = I.right >= (float) S->width ? INFINITY : I.right - 0.5f;
-	I.bottom = I.bottom >= (float) S->height ? INFINITY : I.bottom - 0.5f;
+	I.right = I.right >= (float) S->width ? INFINITY : I.right - margin;
+	I.bottom = I.bottom >= (float) S->height ? INFINITY : I.bottom - margin;
 	return I;
 }
 static inline bool insideAt(const struct Inside* I, float x, float y) {
 	return x >= I->left && x <= I->right && y >= I->top && y <= I->bottom;
 }
-static bool insideTiles(const struct HollyScenePoly* P, const struct HollyScene* S) {
-	return !(P->out & HOLLY_SCENE_OUT_BEFORE) && (!(P->out & HOLLY_SCENE_OUT_RIGHT) || (P->tiles[2] + 1u) * 32 >= S->width) &&
-	       (!(P->out & HOLLY_SCENE_OUT_BELOW) || (P->tiles[3] + 1u) * 32 >= S->height);
+static bool insideTiles(const struct HollyScenePoly* P, const struct HollyScene* S, int scale) {
+	uint32_t right = scale == 1 ? HOLLY_SCENE_OUT_RIGHT_FAR : HOLLY_SCENE_OUT_RIGHT, below = scale == 1 ? HOLLY_SCENE_OUT_BELOW_FAR : HOLLY_SCENE_OUT_BELOW;
+	return !(P->out & HOLLY_SCENE_OUT_BEFORE) && (!(P->out & right) || (P->tiles[2] + 1u) * 32 >= S->width) &&
+	       (!(P->out & below) || (P->tiles[3] + 1u) * 32 >= S->height);
 }
 
 // A polygon's tiles as a scissor, in the target's pixels
@@ -1139,7 +1140,7 @@ static void polygon(struct Gpu* G, const struct HollyScene* S, const struct Holl
 		shadeFor(G, P, pass, stencil, preSort, flags);
 	}
 	int scissor[4];
-	if (insideTiles(P, S)) {
+	if (insideTiles(P, S, scale)) {
 		memcpy(scissor, G->whole, sizeof(scissor));
 	} else {
 		tilesOf(P->tiles, scale, scissor);
@@ -1262,7 +1263,7 @@ static void volumes(struct Gpu* G, const struct HollyScene* S, int scale) {
 		}
 		V.end = i + 1;
 		// its corners' box as a polygon: does its tiles' scissor leave any of it out?
-		struct Inside box = insideOf(V.tiles, S);
+		struct Inside box = insideOf(V.tiles, S, scale);
 		bool whole = number && insideAt(&box, V.left, V.top) && insideAt(&box, V.right, V.bottom);
 		number = true;
 		unsigned plane = whole && group.count < GROUP_MOST && group.instruction == instruction ? planeFor(&group, &V) : PLANES;
@@ -1488,7 +1489,6 @@ static void drawPass(struct Gpu* G, const struct Job* J, int width, int height, 
 static void run(struct Gpu* G, struct Job* J) {
 	GfxDevice* D = G->device;
 	const struct HollyScene* S = &J->scene;
-	int scale = J->scale, width = (int) S->width * scale, height = (int) S->height * scale;
 	G->job = J;
 	G->fogZero = J->fogZero;
 	G->clampNone = J->clampNone;
@@ -1508,6 +1508,15 @@ static void run(struct Gpu* G, struct Job* J) {
 			gfxUploadTexture(D, o->tex->gfx, o->x, o->y, o->width, o->height, J->data + o->offset, 0);
 		}
 	}
+	if (J->late) {
+		// (its textures needn't wait for it)
+		pthread_mutex_lock(&G->lock);
+		while (!J->ready) {
+			pthread_cond_wait(&G->changed, &G->lock);
+		}
+		pthread_mutex_unlock(&G->lock);
+	}
+	int scale = J->scale, width = (int) S->width * scale, height = (int) S->height * scale;
 	// what the draws read, made and sent before the pass: the vertices and the registers
 	draws(G, S, scale);
 	GfxRef vertices = { 0 }, indices = { 0 }, uniforms = { 0 };

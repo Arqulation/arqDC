@@ -1373,7 +1373,8 @@ static inline void coreSceneOut(const struct HollyScene* S, struct HollyScenePol
 	uint32_t out = 0;
 	for (unsigned c = 0; c < Q->corners; ++c) {
 		const struct HollySceneVertex* V = &S->vertices[Q->at[c]];
-		out |= (V->x >= left && V->y >= top ? 0u : HOLLY_SCENE_OUT_BEFORE) | (V->x <= right ? 0u : HOLLY_SCENE_OUT_RIGHT) | (V->y <= bottom ? 0u : HOLLY_SCENE_OUT_BELOW);
+		out |= (V->x >= left && V->y >= top ? 0u : HOLLY_SCENE_OUT_BEFORE) | (V->x <= right ? 0u : HOLLY_SCENE_OUT_RIGHT) | (V->y <= bottom ? 0u : HOLLY_SCENE_OUT_BELOW) |
+		       (V->x <= right + 0.4375f ? 0u : HOLLY_SCENE_OUT_RIGHT_FAR) | (V->y <= bottom + 0.4375f ? 0u : HOLLY_SCENE_OUT_BELOW_FAR);
 	}
 	Q->out = out;
 }
