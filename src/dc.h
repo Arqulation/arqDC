@@ -57,12 +57,13 @@ struct DCUnmapped {
 // blocks of 32 bytes, DC_TA_QUEUE of them, and what each is (0 for the FIFO's); how many were queued, given
 // to the thread (DC_TA_PUBLISH together) and taken by it. plain: what the CPU's side has to do with a
 // vertex's block but queue it is nothing (1), or to flip half, its parameter being of two blocks (2); 0 when
-// there may be more, or the thread hasn't the state.
+// there may be more, or the thread hasn't the state. stop: the count of queued blocks at which one more has
+// to be given, or there may be no room; until then the CPU's side needn't look at what the thread writes.
 enum { DC_TA_QUEUE = 1 << 13, DC_TA_PUBLISH = 1 << 6 };
 struct DcTaQueue {
 	uint32_t (*blocks)[8];
 	uint8_t* kinds;
-	uint64_t queued;
+	uint64_t queued, stop;
 	uint8_t plain, half;
 	uint8_t apart0[64];
 	uint64_t published;

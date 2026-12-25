@@ -781,6 +781,15 @@ static void dcSqBurst(struct DC* dc, uint32_t a, const uint32_t* data) {
 		hollyTaInput(&dc->holly, a, data);
 		return;
 	}
+	if ((a >> 26) == 3) {
+		// RAM no code was compiled from: all at once
+		uint64_t code;
+		memcpy(&code, dc->ramCode + ((a & dc->ramMask) >> 2), 8);
+		if (!code) {
+			memcpy(dc->ram + (a & dc->ramMask), data, 32);
+			return;
+		}
+	}
 	for (unsigned i = 0; i < 8; ++i) {
 		dcWrite(dc, a + 4 * i, 4, data[i]);
 	}

@@ -145,6 +145,9 @@ static void* taWork(void* user) {
 	struct DcTaThread* T = dc->taThread;
 	uint64_t done = 0, since = 0;  // (since: a count of blocks no later than the run's being taken)
 	unsigned ahead = 0;
+	// (the queue's own line is the CPU's side's, which writes it for every block)
+	uint32_t (*const blocks)[8] = T->q.blocks;
+	const uint8_t* const kinds = T->q.kinds;
 	for (;;) {
 		uint64_t given = __atomic_load_n(&T->q.published, __ATOMIC_ACQUIRE);
 		if (given == done && taAhead(dc, T, &ahead)) {
@@ -169,8 +172,8 @@ static void* taWork(void* user) {
 			continue;
 		}
 		while (done != given) {
-			const uint32_t* b = T->q.blocks[done & (TA_QUEUE - 1)];
-			switch (T->q.kinds[done & (TA_QUEUE - 1)]) {
+			const uint32_t* b = blocks[done & (TA_QUEUE - 1)];
+			switch (kinds[done & (TA_QUEUE - 1)]) {
 			case TA_BLOCK:
 				hollyTaParameter(&dc->holly, b);
 				if (dc->taRuns.ended) {
@@ -200,11 +203,17 @@ static void* taWork(void* user) {
 	}
 }
 
+static void taStop(struct DcTaThread* T) {
+	uint64_t give = T->q.published + TA_PUBLISH - 1, room = __atomic_load_n(&T->q.done, __ATOMIC_ACQUIRE) + TA_QUEUE;
+	T->q.stop = give < room ? give : room;
+}
+
 static void taPublish(struct DcTaThread* T) {
 	if (T->q.published == T->q.queued) {
 		return;
 	}
 	__atomic_store_n(&T->q.published, T->q.queued, __ATOMIC_SEQ_CST);
+	taStop(T);
 	if (__atomic_load_n(&T->sleeping, __ATOMIC_SEQ_CST)) {
 		pthread_mutex_lock(&T->lock);
 		pthread_cond_signal(&T->given);
@@ -334,6 +343,8 @@ static void taQueue(struct DcTaThread* T, unsigned kind, const void* block, size
 	++T->q.queued;
 	if (T->q.queued - T->q.published >= TA_PUBLISH) {
 		taPublish(T);
+	} else if (T->q.queued >= T->q.stop) {
+		taStop(T);
 	}
 }
 
