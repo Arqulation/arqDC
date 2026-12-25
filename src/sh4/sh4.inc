@@ -1461,8 +1461,8 @@ static inline __attribute__((always_inline)) bool sh4FpuOp(struct SH4* S, uint32
 			return sh4FpuTrap(S);
 		}
 		unsigned n = N & 14;
-		S->regs.fr[n] = sh4FscaSin(S->regs.fpul, FPU_RZ);
-		S->regs.fr[n + 1] = sh4FscaSin(S->regs.fpul + 0x4000, FPU_RZ);
+		S->regs.fr[n] = sh4FscaLook(S->regs.fpul, FPU_RZ);
+		S->regs.fr[n + 1] = sh4FscaLook(S->regs.fpul + 0x4000, FPU_RZ);
 		break;
 	}
 	case SH4_OP_FSRRA: {

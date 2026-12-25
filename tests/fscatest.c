@@ -41,9 +41,11 @@ int main(int argc, char** argv) {
 	}
 	// FNV-1a over every result
 	uint64_t hash = 0xCBF29CE484222325ull;
+	int table = 0;  // (the interpreter's table against the sums it is made of)
 	for (int rz = 0; rz < 2; ++rz) {
 		for (uint32_t a = 0; a < 65536; ++a) {
 			uint32_t v[2] = { sh4FscaSin(a, rz), sh4FscaSin(a + 0x4000, rz) };
+			table += sh4FscaLook(a, rz) != v[0];
 			for (int i = 0; i < 2; ++i) {
 				for (int b = 0; b < 32; b += 8) {
 					hash = (hash ^ ((v[i] >> b) & 0xFF)) * 0x100000001B3ull;
@@ -51,6 +53,6 @@ int main(int argc, char** argv) {
 			}
 		}
 	}
-	printf("%d of 32768 differ; hash %016llX\n", bad, (unsigned long long) hash);
-	return bad != 0;
+	printf("%d of 32768 differ, %d of the table's; hash %016llX\n", bad, table, (unsigned long long) hash);
+	return bad != 0 || table != 0;
 }

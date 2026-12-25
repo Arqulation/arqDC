@@ -588,21 +588,18 @@ static inline int64_t sh4FscaValue(uint32_t angle) {
 	return quadrant & 2 ? -v : v;
 }
 
-// FSCA's result: the sine of angle as a single, rounded to nearest (ties to even) or toward zero. Zero is
-// +0, at both zero crossings. The cosine is the sine of angle + H'4000.
-static inline uint32_t sh4FscaSin(uint32_t angle, bool towardZero) {
-	int64_t v = sh4FscaValue(angle);
-	if (v == 0) {
+// A sum on that grid as a single, rounded to nearest (ties to even) or toward zero. Zero is +0.
+static inline uint32_t sh4FscaRound(uint32_t magnitude, uint32_t sign, bool towardZero) {
+	if (!magnitude) {
 		return 0;
 	}
-	uint32_t sign = v < 0 ? 0x80000000u : 0;
-	uint64_t magnitude = (uint64_t) (v < 0 ? -v : v), mantissa;
 	int top = sh4FiprTop(magnitude);
+	uint32_t mantissa;
 	if (top <= 23) {
 		mantissa = magnitude << (23 - top);
 	} else {
 		int shift = top - 23;
-		uint64_t rest = magnitude & ((1ull << shift) - 1), half = 1ull << (shift - 1);
+		uint32_t rest = magnitude & ((1u << shift) - 1), half = 1u << (shift - 1);
 		mantissa = magnitude >> shift;
 		if (!towardZero && (rest > half || (rest == half && (mantissa & 1)))) {
 			if (++mantissa >> 24) {
@@ -611,7 +608,31 @@ static inline uint32_t sh4FscaSin(uint32_t angle, bool towardZero) {
 			}
 		}
 	}
-	return sign | (uint32_t) (127 - 26 + top) << 23 | ((uint32_t) mantissa & 0x7FFFFF);
+	return sign | (uint32_t) (127 - 26 + top) << 23 | (mantissa & 0x7FFFFF);
+}
+
+// FSCA's result: the sine of angle as a single. Zero is +0 at both zero crossings. The cosine is the sine
+// of angle + H'4000.
+static inline uint32_t sh4FscaSin(uint32_t angle, bool towardZero) {
+	int64_t v = sh4FscaValue(angle);
+	return sh4FscaRound((uint32_t) (v < 0 ? -v : v), v < 0 ? 0x80000000u : 0, towardZero);
+}
+
+// The same from a table of the first quarter's sums, filled the first time: the falling quarter is the first
+// one backwards but for a few steps of the sum's grid, kept in the entries' lower 5 bits, and the second
+// half is the first's negative.
+static uint32_t sh4FscaQuarter[0x4001];
+
+static inline uint32_t sh4FscaLook(uint32_t angle, bool towardZero) {
+	if (!sh4FscaQuarter[0x4000]) {
+		for (uint32_t i = 0; i <= 0x4000; ++i) {
+			int32_t up = (int32_t) sh4FscaValue(i), down = (int32_t) sh4FscaValue(0x8000 - i);
+			sh4FscaQuarter[i] = (uint32_t) up << 5 | (uint32_t) (down - up + 16);
+		}
+	}
+	uint32_t at = angle & 0x7FFF, entry = sh4FscaQuarter[at <= 0x4000 ? at : 0x8000 - at];
+	uint32_t sum = (entry >> 5) + (at > 0x4000 ? (entry & 31) - 16 : 0);
+	return sh4FscaRound(sum, (angle & 0x8000) << 16, towardZero);
 }
 
 // ---- FSRRA
