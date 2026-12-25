@@ -53,6 +53,24 @@ struct DCUnmapped {
 	uint32_t count;
 };
 
+// The queue of the tile accelerator's thread (src/holly/ta-thread.inc), as compiled code knows it: the
+// blocks of 32 bytes, DC_TA_QUEUE of them, and what each is (0 for the FIFO's); how many were queued, given
+// to the thread (DC_TA_PUBLISH together) and taken by it. plain: what the CPU's side has to do with a
+// vertex's block but queue it is nothing (1), or to flip half, its parameter being of two blocks (2); 0 when
+// there may be more, or the thread hasn't the state.
+enum { DC_TA_QUEUE = 1 << 13, DC_TA_PUBLISH = 1 << 10 };
+struct DcTaQueue {
+	uint32_t (*blocks)[8];
+	uint8_t* kinds;
+	uint64_t queued;
+	uint8_t plain, half;
+	uint8_t apart0[64];
+	uint64_t published;
+	uint8_t apart1[64];
+	uint64_t done;
+	uint8_t apart2[64];
+};
+
 // The machine's state: one flat struct, the CPU first (the bus finds the machine from it).
 struct DC {
 	struct SH4 cpu;
@@ -85,6 +103,8 @@ struct DC {
 	bool jitFault;
 	// Balanced float (dcSetLeanFloat()): single precision in the host's. Not machine state.
 	bool leanFloat;
+	// The tile accelerator's thread (dcSetTaThread(); NULL for none), a struct DcTaQueue first
+	struct DcTaThread* taThread;
 	// While the recompiler goes round a loop on the exact CPU to see whether it waits (jit.c)
 	bool idleProbing;
 	// Counts the times events ran; and for idle loops, its value when the run loop last looked at an
@@ -143,7 +163,6 @@ struct DC {
 	struct HollyCore core;
 	struct HollyScene scene;
 	struct HollyTaRuns taRuns;
-	struct DcTaThread* taThread;  // (dcSetTaThread(); NULL for none)
 	uint32_t* taRegs;             // the PowerVR2's registers as the tile accelerator has them
 	// A render given to the renderer before its scene is made (dcSetRendererLate()): whether it is, its
 	// extent in pixels, and the textures its polygons may have (TSP and texture control words)

@@ -627,9 +627,13 @@ static void dcCh2Dma(struct DC* dc) {
 	struct SH4* S = &dc->cpu;
 	uint32_t source = S->sar[2], destination = HOLLY_SB(&dc->holly, SB_C2DSTAT), length = HOLLY_SB(&dc->holly, SB_C2DLEN);
 	for (uint32_t i = 0; i < length; i += 32) {
-		uint32_t block[8];
-		for (unsigned k = 0; k < 8; ++k) {
-			block[k] = dcRead(dc, (source + i + 4 * k) & 0x1FFFFFFF, 4);
+		uint32_t block[8], from = (source + i) & 0x1FFFFFFF;
+		if (from >> 26 == 3 && !(from & 3) && (from & dc->ramMask) + 32 <= dc->ramMask + 1) {
+			memcpy(block, dc->ram + (from & dc->ramMask), 32);
+		} else {
+			for (unsigned k = 0; k < 8; ++k) {
+				block[k] = dcRead(dc, (from + 4 * k) & 0x1FFFFFFF, 4);
+			}
 		}
 		hollyTaInput(&dc->holly, (destination & 0x01000000) ? destination + i : destination, block);
 	}

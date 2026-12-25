@@ -677,6 +677,73 @@ map:
 	return start;
 }
 
+// A store queue sent (w0 = PREF's address, in P4's H'E0000000-H'E3FFFFFF) to the tile accelerator's FIFO
+// while its thread takes vertices: queued as dcTaFeed() does it, when that is all there is to do (struct
+// DcTaQueue's plain). w0 = 1 then, else 0 with nothing done. For privileged code without the MMU. Uses
+// w1-w5, x16, x17, v0 and v1.
+static void emitSend(struct Emitter* e) {
+#define TAQ(field) ((unsigned) offsetof(struct DcTaQueue, field))
+	uint8_t* no[8];
+	int count = 0;
+	loadField(e, 16, OFF(taThread), 8);
+	uint8_t* some = aCbnzX(e, 16, NULL);
+	no[count++] = aB(e, NULL);
+	patchHere(e, some);
+	aLdrb(e, 1, 16, TAQ(plain));
+	no[count++] = aCbz(e, 1, NULL);
+	// the FIFO: area 4 by QACR, below H'10800000
+	aLogicImm(e, A_AND_IMM, 2, 0, 0x20);
+	fieldAddress(e, 3, OFF(cpu.qacr));
+	aLsrImm(e, 4, 2, 3);
+	aLdst(e, L_LDR, 4, 3, 4, L_UXTW);
+	aLogicImm(e, A_AND_IMM, 4, 4, 0x1C);
+	aLogicImm(e, A_AND_IMM, 5, 0, 0x01800000);
+	aDp(e, A_ORR, 4, 4, 5, S_LSL, 0);
+	aDpImm(e, A_SUBS_IMM, ZR, 4, 0x10);
+	no[count++] = aBcond(e, C_NE, NULL);
+	fieldAddress(e, 3, OFF(cpu.sq));
+	aDp(e, A_ADD | W64, 3, 3, 2, S_LSL, 0);
+	// a vertex, or the second half of one; w5 = half after it
+	aLdrb(e, 2, 16, TAQ(half));
+	aMovImm(e, 5, 0);
+	uint8_t* second = aCbnz(e, 2, NULL);
+	aLdr(e, 4, 3, 0);
+	aLsrImm(e, 4, 4, 29);
+	aDpImm(e, A_SUBS_IMM, ZR, 4, 7);
+	no[count++] = aBcond(e, C_NE, NULL);
+	aDpImm(e, A_SUB_IMM, 5, 1, 1);
+	patchHere(e, second);
+	// room, and not the block that has them given
+	aLdrX(e, 4, 16, TAQ(queued));
+	aLdrX(e, 17, 16, TAQ(done));
+	aDp(e, A_SUB | W64, 17, 4, 17, S_LSL, 0);
+	aLsrImm(e, 17, 17, 13);
+	no[count++] = aCbnz(e, 17, NULL);
+	aLdrX(e, 17, 16, TAQ(published));
+	aDp(e, A_SUB | W64, 17, 4, 17, S_LSL, 0);
+	aDpImm(e, A_SUBS_IMM, ZR, 17, DC_TA_PUBLISH - 1);
+	no[count++] = aBcond(e, C_HS, NULL);
+	_Static_assert(DC_TA_QUEUE == 1 << 13, "the room's shift and the place's mask");
+	emit32(e, 0xAD400000 | 1 << 10 | 3 << 5 | 0);  // LDP q0, q1, [x3]
+	aLogicImm(e, A_AND_IMM, 2, 4, DC_TA_QUEUE - 1);
+	aLdrX(e, 3, 16, TAQ(blocks));
+	aDp(e, A_ADD | W64, 3, 3, 2, S_LSL, 5);
+	emit32(e, 0xAD000000 | 1 << 10 | 3 << 5 | 0);  // STP q0, q1, [x3]
+	aLdrX(e, 3, 16, TAQ(kinds));
+	aLdst(e, L_STRB, ZR, 3, 2, L_UXTW);
+	aStrb(e, 5, 16, TAQ(half));
+	aDpImm(e, A_ADD_IMM | W64, 4, 4, 1);
+	aStrX(e, 4, 16, TAQ(queued));
+	aMovImm(e, 0, 1);
+	aRet(e);
+	for (int i = 0; i < count; ++i) {
+		patchHere(e, no[i]);
+	}
+	aMovImm(e, 0, 0);
+	aRet(e);
+#undef TAQ
+}
+
 // Emits everything shared: the entry and exit, the dispatchers, and the memory routines. They are
 // emitted once and sit before the first block.
 bool backendInit(struct Jit* jit) {
@@ -691,6 +758,8 @@ bool backendInit(struct Jit* jit) {
 	emitExit(jit, &e);
 	jit->exitLinkRoutine = e.p;
 	emitExitLink(jit, &e);
+	jit->sendRoutine = e.p;
+	emitSend(&e);
 	jit->dispatchKey = e.p;
 	emitDispatchKey(jit, &e);
 	uint8_t* exact = emitExactPc(jit, &e);
@@ -720,7 +789,8 @@ bool backendInit(struct Jit* jit) {
 	jitNameCode(jit->reloadRoutine, (void*) jit->enter, "reload");
 	jitNameCode((void*) jit->enter, jit->exitRoutine, "enter");
 	jitNameCode(jit->exitRoutine, jit->exitLinkRoutine, "exit");
-	jitNameCode(jit->exitLinkRoutine, jit->dispatchKey, "exitLink");
+	jitNameCode(jit->exitLinkRoutine, jit->sendRoutine, "exitLink");
+	jitNameCode(jit->sendRoutine, jit->dispatchKey, "send");
 	jitNameCode(jit->dispatchKey, jit->dispatchPrivileged, "dispatch");
 	jitNameCode(jit->dispatchPrivileged, jit->memRoutines[0], "dispatchPc");
 	for (int kind = 0; kind < 6; ++kind) {
@@ -2549,6 +2619,12 @@ static void emitFpuSlow(struct Compiler* c, const struct FpuSlow* s) {
 	if (s->add) {
 		aAddImm(e, R_CYC, R_CYC, s->add, 17);
 	}
+	uint8_t* sent = NULL;
+	if (s->helper == (const void*) jitHelperPref && !c->mmu && !c->block->user) {
+		aMov(e, 0, hostReg[in->n]);
+		aBl(e, c->jit->sendRoutine);
+		sent = aCbnz(e, 0, NULL);
+	}
 	spill(c);
 	if (s->helper) {
 		// (the store queue's helper takes a delay slot's as the exact CPU does)
@@ -2572,6 +2648,9 @@ static void emitFpuSlow(struct Compiler* c, const struct FpuSlow* s) {
 	}
 	if (fpuStatic(c, in)) {
 		emitCheckAfter(c, in, 0);
+	}
+	if (sent) {
+		patchHere(e, sent);
 	}
 	if (s->take) {
 		aAddImm(e, R_CYC, R_CYC, -s->take, 17);

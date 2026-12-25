@@ -34,7 +34,7 @@
 
 // The queue's blocks, and how many are given together: each time may wake the thread, which costs the
 // CPU's side a system call
-enum { TA_QUEUE = 1 << 13, TA_PUBLISH = 1 << 10 };
+enum { TA_QUEUE = DC_TA_QUEUE, TA_PUBLISH = DC_TA_PUBLISH };
 
 enum { TA_CYCLES = 4, TA_TEXTURES = 1024, TA_SEEN = 4096 };
 enum { TA_BLOCK, TA_REG, TA_STROBE, TA_SCENE };  // what is queued: 32 bytes, a register, a strobe, a render
@@ -50,17 +50,16 @@ struct TaCycle {
 };
 
 struct DcTaThread {
+	struct DcTaQueue q;
 	pthread_t thread;
 	pthread_mutex_t lock;
 	pthread_cond_t given, taken;
-	uint32_t (*blocks)[8];
 	uint8_t kinds[TA_QUEUE];
 	uint32_t regs[0x400];
-	// The CPU's side: the blocks queued; whether the state is the thread's; the list open, the vertices'
-	// kind, the global parameter and a 64-byte parameter's first half's, as ta.inc keeps them; the 32-bit
-	// path offsets the object lists may be between
-	uint64_t queued;
-	bool feeding, half;
+	// The CPU's side: whether the state is the thread's; the list open, the vertices' kind, the global
+	// parameter and a 64-byte parameter's first half's (with q.half, whether it has come), as ta.inc keeps
+	// them; the 32-bit path offsets the object lists may be between
+	bool feeding;
 	uint8_t list, kind;
 	uint32_t pcw, first;
 	uint32_t low, high;
@@ -70,12 +69,8 @@ struct DcTaThread {
 	uint32_t paramLow, paramHigh, regionLow, regionHigh;
 	struct TaCycle cycles[TA_CYCLES];
 	unsigned cycle;
-	uint8_t apart0[64];
-	// Shared: the blocks given to the thread and taken by it, and who sleeps
-	uint64_t published;
-	uint8_t apart1[64];
-	uint64_t done;
-	uint8_t apart2[64];
+	uint8_t apart[64];
+	// Shared: who sleeps
 	bool sleeping, waiting, quit;
 	// The thread's: the errors raised since the last wait (SB_ISTERR's bits)
 	uint32_t errors;
@@ -126,15 +121,15 @@ static void* taWork(void* user) {
 	struct DcTaThread* T = dc->taThread;
 	uint64_t done = 0;
 	for (;;) {
-		uint64_t given = __atomic_load_n(&T->published, __ATOMIC_ACQUIRE);
+		uint64_t given = __atomic_load_n(&T->q.published, __ATOMIC_ACQUIRE);
 		for (unsigned spin = 0; given == done && spin < 256; ++spin) {
 			taPause();
-			given = __atomic_load_n(&T->published, __ATOMIC_ACQUIRE);
+			given = __atomic_load_n(&T->q.published, __ATOMIC_ACQUIRE);
 		}
 		if (given == done) {
 			pthread_mutex_lock(&T->lock);
 			__atomic_store_n(&T->sleeping, true, __ATOMIC_SEQ_CST);
-			while (__atomic_load_n(&T->published, __ATOMIC_SEQ_CST) == done && !T->quit) {
+			while (__atomic_load_n(&T->q.published, __ATOMIC_SEQ_CST) == done && !T->quit) {
 				pthread_cond_wait(&T->given, &T->lock);
 			}
 			__atomic_store_n(&T->sleeping, false, __ATOMIC_SEQ_CST);
@@ -146,8 +141,8 @@ static void* taWork(void* user) {
 			continue;
 		}
 		while (done != given) {
-			const uint32_t* b = T->blocks[done & (TA_QUEUE - 1)];
-			switch (T->kinds[done & (TA_QUEUE - 1)]) {
+			const uint32_t* b = T->q.blocks[done & (TA_QUEUE - 1)];
+			switch (T->q.kinds[done & (TA_QUEUE - 1)]) {
 			case TA_BLOCK: hollyTaParameter(&dc->holly, b); break;
 			case TA_REG: T->regs[b[0] >> 2] = b[1]; break;
 			case TA_STROBE: hollyTaStrobe(&dc->holly, b[0]); break;
@@ -155,7 +150,7 @@ static void* taWork(void* user) {
 			}
 			++done;
 			if (!(done & 255) || done == given) {
-				__atomic_store_n(&T->done, done, __ATOMIC_SEQ_CST);
+				__atomic_store_n(&T->q.done, done, __ATOMIC_SEQ_CST);
 				if (__atomic_load_n(&T->waiting, __ATOMIC_SEQ_CST)) {
 					pthread_mutex_lock(&T->lock);
 					pthread_cond_signal(&T->taken);
@@ -167,10 +162,10 @@ static void* taWork(void* user) {
 }
 
 static void taPublish(struct DcTaThread* T) {
-	if (T->published == T->queued) {
+	if (T->q.published == T->q.queued) {
 		return;
 	}
-	__atomic_store_n(&T->published, T->queued, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&T->q.published, T->q.queued, __ATOMIC_SEQ_CST);
 	if (__atomic_load_n(&T->sleeping, __ATOMIC_SEQ_CST)) {
 		pthread_mutex_lock(&T->lock);
 		pthread_cond_signal(&T->given);
@@ -182,14 +177,14 @@ static void taPublish(struct DcTaThread* T) {
 static void taWait(struct DcTaThread* T, uint64_t blocks) {
 	taPublish(T);
 	for (unsigned spin = 0; spin < 512; ++spin) {
-		if (__atomic_load_n(&T->done, __ATOMIC_ACQUIRE) >= blocks) {
+		if (__atomic_load_n(&T->q.done, __ATOMIC_ACQUIRE) >= blocks) {
 			return;
 		}
 		taPause();
 	}
 	pthread_mutex_lock(&T->lock);
 	__atomic_store_n(&T->waiting, true, __ATOMIC_SEQ_CST);
-	while (__atomic_load_n(&T->done, __ATOMIC_SEQ_CST) < blocks) {
+	while (__atomic_load_n(&T->q.done, __ATOMIC_SEQ_CST) < blocks) {
 		pthread_cond_wait(&T->taken, &T->lock);
 	}
 	__atomic_store_n(&T->waiting, false, __ATOMIC_SEQ_CST);
@@ -201,8 +196,9 @@ static void dcTaSync(struct DC* dc) {
 	if (!T || !T->feeding) {
 		return;
 	}
-	taWait(T, T->queued);
+	taWait(T, T->q.queued);
 	T->feeding = false;
+	T->q.plain = 0;
 	uint32_t errors = T->errors;
 	T->errors = 0;
 	for (unsigned i = 0; errors; ++i, errors >>= 1) {
@@ -243,7 +239,7 @@ static void taSpan(struct DC* dc, struct DcTaThread* T) {
 static void taFeedBegin(struct DC* dc, struct DcTaThread* T) {
 	const struct Holly* H = &dc->holly;
 	T->list = H->taList;
-	T->half = H->taHalf;
+	T->q.half = H->taHalf;
 	T->kind = H->taVertexKind;
 	T->pcw = H->taPcw;
 	T->first = H->taParam[0];
@@ -259,13 +255,13 @@ static void taFeedBegin(struct DC* dc, struct DcTaThread* T) {
 }
 
 static void taQueue(struct DcTaThread* T, unsigned kind, const void* block, size_t size) {
-	if (T->queued - __atomic_load_n(&T->done, __ATOMIC_ACQUIRE) >= TA_QUEUE) {
-		taWait(T, T->queued - TA_QUEUE / 2);
+	if (T->q.queued - __atomic_load_n(&T->q.done, __ATOMIC_ACQUIRE) >= TA_QUEUE) {
+		taWait(T, T->q.queued - TA_QUEUE / 2);
 	}
-	memcpy(T->blocks[T->queued & (TA_QUEUE - 1)], block, size);
-	T->kinds[T->queued & (TA_QUEUE - 1)] = (uint8_t) kind;
-	++T->queued;
-	if (T->queued - T->published >= TA_PUBLISH) {
+	memcpy(T->q.blocks[T->q.queued & (TA_QUEUE - 1)], block, size);
+	T->q.kinds[T->q.queued & (TA_QUEUE - 1)] = (uint8_t) kind;
+	++T->q.queued;
+	if (T->q.queued - T->q.published >= TA_PUBLISH) {
 		taPublish(T);
 	}
 }
@@ -318,7 +314,8 @@ static void dcTaStrobe(struct DC* dc, uint32_t r) {
 	}
 	taQueue(T, TA_STROBE, &r, 4);
 	T->list = TA_LIST_NONE;
-	T->half = false;
+	T->q.half = false;
+	T->q.plain = 0;
 }
 
 // A texture a polygon names, into the cycle's
@@ -345,9 +342,13 @@ static bool dcTaFeed(struct DC* dc, const uint32_t* block) {
 		taFeedBegin(dc, T);
 	}
 	taQueue(T, TA_BLOCK, block, 32);
+	if (T->q.plain && (T->q.half || block[0] >> 29 == 7)) {
+		T->q.half = !T->q.half && T->q.plain == 2;
+		return true;
+	}
 	// what hollyTaParameter() does with it, as far as the lists' ends need
 	uint32_t pcw = block[0];
-	if (!T->half && (pcw >> 29 == 4 || pcw >> 29 == 5) && (pcw & 8)) {
+	if (!T->q.half && (pcw >> 29 == 4 || pcw >> 29 == 5) && (pcw & 8)) {
 		struct TaCycle* C = &T->cycles[T->cycle];
 		if (block[2] != C->textures[TA_TEXTURES][0] || block[3] != C->textures[TA_TEXTURES][1] || !C->count) {
 			C->textures[TA_TEXTURES][0] = block[2];  // (the last one's)
@@ -358,12 +359,15 @@ static bool dcTaFeed(struct DC* dc, const uint32_t* block) {
 			taTexture(C, block[4], block[5]);
 		}
 	}
-	if (T->half) {
-		T->half = false;
+	if (T->q.half) {
+		T->q.half = false;
 		pcw = T->first;
 	} else if (taLongOf(T->list, T->kind, T->pcw, pcw)) {
-		T->half = true;
+		T->q.half = true;
 		T->first = pcw;
+		if (pcw >> 29 != 7) {
+			T->q.plain = 0;  // (its second half changes more)
+		}
 		return true;
 	}
 	switch (pcw >> 29) {
@@ -387,6 +391,10 @@ static bool dcTaFeed(struct DC* dc, const uint32_t* block) {
 		          : pcw >> 29 == 5 ? TA_VERTEX_SPRITE : TA_VERTEX_POLYGON;
 		break;
 	}
+	T->q.plain = T->list == TA_LIST_NONE ? 0 : taLongOf(T->list, T->kind, T->pcw, 0xE0000000) ? 2 : 1;
+	if (T->q.plain == 2) {
+		T->first = 0xE0000000;  // (compiled code may queue the next first half, a vertex's)
+	}
 	return true;
 }
 
@@ -397,7 +405,7 @@ static inline bool dcTaWritten(struct DC* dc, uint32_t at) {
 	if (T->feeding) {
 		uint32_t a = ((at >> 1) & 0x3FFFFC) | ((at & 4) << 20) | (at & 0x800000);
 		if ((a < T->low || a > T->high) &&
-		    (T->scene <= __atomic_load_n(&T->done, __ATOMIC_ACQUIRE) || ((a < T->paramLow || a > T->paramHigh) && (a < T->regionLow || a > T->regionHigh)))) {
+		    (T->scene <= __atomic_load_n(&T->q.done, __ATOMIC_ACQUIRE) || ((a < T->paramLow || a > T->paramHigh) && (a < T->regionLow || a > T->regionHigh)))) {
 			return false;
 		}
 		dcTaSync(dc);
@@ -491,7 +499,7 @@ static bool dcTaLate(struct DC* dc) {
 void dcSceneInto(struct DC* dc, struct HollyScene* into, void (*ready)(void* user, struct HollyScene* into), void* user) {
 	struct TaSceneInto to = { into, ready, user };
 	taQueue(dc->taThread, TA_SCENE, &to, sizeof(to));
-	dc->taThread->scene = dc->taThread->queued;
+	dc->taThread->scene = dc->taThread->q.queued;
 	taPublish(dc->taThread);
 }
 
@@ -514,12 +522,13 @@ bool dcSetTaThread(struct DC* dc, bool on) {
 		if (!T) {
 			return false;
 		}
-		T->blocks = malloc(TA_QUEUE * sizeof(*T->blocks));
+		T->q.blocks = malloc(TA_QUEUE * sizeof(*T->q.blocks));
+		T->q.kinds = T->kinds;
 		pthread_mutex_init(&T->lock, NULL);
 		pthread_cond_init(&T->given, NULL);
 		pthread_cond_init(&T->taken, NULL);
 		dc->taThread = T;
-		if (T->blocks && !pthread_create(&T->thread, NULL, taWork, dc)) {
+		if (T->q.blocks && !pthread_create(&T->thread, NULL, taWork, dc)) {
 			dc->taRegs = T->regs;
 			dcTaRegsTaken(dc);
 			return true;
@@ -529,7 +538,7 @@ bool dcSetTaThread(struct DC* dc, bool on) {
 	pthread_mutex_destroy(&T->lock);
 	pthread_cond_destroy(&T->given);
 	pthread_cond_destroy(&T->taken);
-	free(T->blocks);
+	free(T->q.blocks);
 	free(T);
 	return !on;
 }

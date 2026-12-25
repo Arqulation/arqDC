@@ -521,6 +521,7 @@ struct Jit {
 	uint8_t* lookupMiss;
 	// The shared tail of the exit stubs, for backends that use one.
 	uint8_t* exitLinkRoutine;
+	uint8_t* sendRoutine;  // a store queue into the tile accelerator's queue (AArch64)
 	// The memory routines, by MemKind: with RAM inline in privileged mode, and all through the
 	// exact CPU's checks in user mode.
 	uint8_t* memRoutines[6];
