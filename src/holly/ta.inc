@@ -88,10 +88,14 @@ static inline bool taMeet(uint32_t low0, uint32_t high0, uint32_t low1, uint32_t
 
 // The span of the usable runs' lists again
 static void taRunsSpan(struct HollyTaRuns* R) {
-	R->low = ~0u;
-	R->high = 0;
+	R->low = R->madeLow = ~0u;
+	R->high = R->madeHigh = 0;
 	for (unsigned l = 0; l < 10; ++l) {
 		const struct HollyTaRun* N = &R->run[l];
+		if (N->madeOk) {
+			R->madeLow = N->paramLow < R->madeLow ? N->paramLow : R->madeLow;
+			R->madeHigh = N->paramHigh > R->madeHigh ? N->paramHigh : R->madeHigh;
+		}
 		if (N->usable) {
 			uint32_t low = N->low < N->moreLow ? N->low : N->moreLow, high = N->high > N->moreHigh ? N->high : N->moreHigh;
 			R->low = low < R->low ? low : R->low;
@@ -103,6 +107,12 @@ static void taRunsSpan(struct HollyTaRuns* R) {
 // Whether a run's lists hold the 32-bit path offset a
 static inline bool taRunHolds(const struct HollyTaRun* N, uint32_t a) {
 	return (a >= N->low && a <= N->high) || (a >= N->moreLow && a <= N->moreHigh);
+}
+
+// Whether what run M wrote (its lists, its parameters) meets run L's parameters
+static bool taRunMeetsParams(const struct HollyTaRun* M, const struct HollyTaRun* L) {
+	return taMeet(M->low, M->high, L->paramLow, L->paramHigh) || taMeet(M->moreLow, M->moreHigh, L->paramLow, L->paramHigh) ||
+	       taMeet(M->paramLow, M->paramHigh, L->paramLow, L->paramHigh);
 }
 
 // Whether what run M wrote (its lists, its parameters) meets run L's lists
@@ -130,6 +140,7 @@ static void taRunStop(struct Holly* H, bool ended) {
 			L->usable = false;
 			++R->why[HOLLY_WHY_LATER];
 		}
+		L->madeOk = L != M && L->madeOk && !taRunMeetsParams(M, L);
 	}
 	bool own = taMeet(M->paramLow, M->paramHigh, M->low, M->high) || taMeet(M->paramLow, M->paramHigh, M->moreLow, M->moreHigh);
 	if (M->usable && !ended) {
@@ -139,6 +150,7 @@ static void taRunStop(struct Holly* H, bool ended) {
 	}
 	M->usable = M->usable && ended && !own;
 	M->open = false;
+	R->ended = M->usable ? (unsigned) R->current + 1 : 0;
 	R->current = -1;
 	taRunsSpan(R);
 }
@@ -158,6 +170,8 @@ static void taRunBegin(struct Holly* H, unsigned list, unsigned across, unsigned
 	unsigned at = 2 * list + R->newest[list];
 	struct HollyTaRun* M = &R->run[at];
 	M->open = M->usable = true;
+	M->madeOk = false;
+	R->ended = 0;
 	M->selection = !(HOLLY_TPVR(H, 0x074) & 0x100);  // FPU_SHAD_SCALE (core.inc)
 	M->across = across;
 	M->down = down;
@@ -203,11 +217,12 @@ static inline void taRunBlock(struct Holly* H, struct HollyTaRun* M, uint32_t bl
 // span it is in isn't any more
 static inline void hollyTaRunsWritten(struct HollyTaRuns* R, uint32_t at) {
 	uint32_t a = ((at >> 1) & 0x3FFFFC) | ((at & 4) << 20) | (at & 0x800000);  // its 32-bit path offset (hollyVram32())
-	if (a < R->low || a > R->high) {
+	if ((a < R->low || a > R->high) && (a < R->madeLow || a > R->madeHigh)) {
 		return;
 	}
 	for (unsigned l = 0; l < 10; ++l) {
 		struct HollyTaRun* N = &R->run[l];
+		N->madeOk = N->madeOk && (a < N->paramLow || a > N->paramHigh);
 		if (N->usable && taRunHolds(N, a)) {
 			N->usable = false;
 			++R->why[HOLLY_WHY_WRITTEN];
@@ -219,8 +234,9 @@ static inline void hollyTaRunsWritten(struct HollyTaRuns* R, uint32_t at) {
 // Every run let go: a state loaded, the machine reset
 static inline void hollyTaRunsDrop(struct HollyTaRuns* R) {
 	for (unsigned l = 0; l < 10; ++l) {
-		R->run[l].open = R->run[l].usable = false;
+		R->run[l].open = R->run[l].usable = R->run[l].madeOk = false;
 	}
+	R->ended = 0;
 	R->current = -1;
 	taRunsSpan(R);
 }

@@ -89,7 +89,8 @@ enum {
 	// renders kept for the video output to show
 	FRAMES = 4,
 	// pvr.frag's flags
-	F_PUNCH_THROUGH = 1, F_SHADOW = 2, F_VOLUMES = 4, F_BACKGROUND = 8,
+	F_PUNCH_THROUGH = HOLLY_SCENE_F_PUNCH_THROUGH, F_SHADOW = HOLLY_SCENE_F_SHADOW, F_VOLUMES = HOLLY_SCENE_F_VOLUMES,
+	F_BACKGROUND = HOLLY_SCENE_F_BACKGROUND,
 	// the stencil's bits: area 1, the shown polygon has the shadow bit, and the rest (planeBits) a modifier
 	// volume's inside so far
 	S_AREA = 2, S_SHADOW = 0x80, PLANES = 6,
@@ -97,14 +98,6 @@ enum {
 	GROUP_MOST = 96,
 };
 static const uint8_t planeBits[PLANES] = { 0x01, 0x04, 0x08, 0x10, 0x20, 0x40 };
-
-// A corner, as pvr.vert takes it
-struct Vertex {
-	float x, y, z;
-	float uv[4];           // volume 0's U and V, then volume 1's
-	uint32_t colours[4];   // volume 0's base and offset colours, then volume 1's
-	uint32_t words[6];     // ISP/TSP; TSP and TCW of volume 0; TSP and TCW of volume 1; flags
-};
 
 // pvr.glsl's push constants
 struct Constants {
@@ -158,7 +151,8 @@ enum { DRAW_POLYGONS, DRAW_VOLUMES, DRAW_FILL };
 // pvr.frag's variants, by variantOf()
 enum { GPU_VARIANTS = 24 };
 
-// A draw: what program, with what state, texture, scissor and stencil reference, which vertices
+// A draw: what program, with what state, texture, scissor and stencil reference, which of the
+// scene's vertices (by the indices from first)
 struct Batch {
 	uint8_t kind, pass, reference, variant;
 	uint32_t sampling;  // specialize()'s
@@ -291,8 +285,8 @@ struct Gpu {
 	uint32_t textureCount;
 	struct Frame frames[FRAMES];
 	uint64_t frameClock;
-	struct Vertex* vertices;
-	uint32_t vertexCount, vertexCapacity;
+	uint32_t* indices;  // (of the job's scene's vertices)
+	uint32_t indexCount, indexCapacity;
 	struct Batch* batches;
 	uint32_t batchCount, batchCapacity;
 	uint32_t* order;
@@ -460,18 +454,18 @@ static bool begin(struct Gpu* G, char* error, size_t errorSize) {
 	}
 	// the state every polygon's draw starts from: pvr.vert's corners
 	static const struct GfxVertexAttribute attributes[GFX_ATTRIBUTES_MAX] = {
-		{ GFX_FLOAT3, 0, offsetof(struct Vertex, x) },
-		{ GFX_FLOAT4, 1, offsetof(struct Vertex, uv) },
-		{ GFX_UBYTE4, 2, offsetof(struct Vertex, colours[0]) },
-		{ GFX_UBYTE4, 3, offsetof(struct Vertex, colours[1]) },
-		{ GFX_UBYTE4, 4, offsetof(struct Vertex, colours[2]) },
-		{ GFX_UBYTE4, 5, offsetof(struct Vertex, colours[3]) },
-		{ GFX_UINT4, 6, offsetof(struct Vertex, words[0]) },
-		{ GFX_UINT2, 7, offsetof(struct Vertex, words[4]) },
+		{ GFX_FLOAT3, 0, offsetof(struct HollySceneVertex, x) },
+		{ GFX_FLOAT4, 1, offsetof(struct HollySceneVertex, uv) },
+		{ GFX_UBYTE4, 2, offsetof(struct HollySceneVertex, colours[0]) },
+		{ GFX_UBYTE4, 3, offsetof(struct HollySceneVertex, colours[1]) },
+		{ GFX_UBYTE4, 4, offsetof(struct HollySceneVertex, colours[2]) },
+		{ GFX_UBYTE4, 5, offsetof(struct HollySceneVertex, colours[3]) },
+		{ GFX_UINT4, 6, offsetof(struct HollySceneVertex, words[0]) },
+		{ GFX_UINT2, 7, offsetof(struct HollySceneVertex, words[4]) },
 	};
 	G->base.topology = GFX_TRIANGLES;
 	G->base.depthTest = true;
-	G->base.stride = sizeof(struct Vertex);
+	G->base.stride = sizeof(struct HollySceneVertex);
 	memcpy(G->base.attributes, attributes, sizeof(attributes));
 	return true;
 }
@@ -740,6 +734,7 @@ void gpuDestroy(struct Gpu* G) {
 	for (unsigned i = 0; i < JOBS; ++i) {
 		struct Job* J = &G->jobs[i];
 		free(J->scene.polys);
+		free(J->scene.vertices);
 		free(J->textures);
 		free(J->of);
 		free(J->ops);
@@ -748,7 +743,7 @@ void gpuDestroy(struct Gpu* G) {
 	}
 	pthread_mutex_destroy(&G->lock);
 	pthread_cond_destroy(&G->changed);
-	free(G->vertices);
+	free(G->indices);
 	free(G->batches);
 	free(G->order);
 	free(G->depths);
@@ -882,8 +877,8 @@ static bool texturesLate(struct Gpu* G, struct DC* dc, struct Job* J) {
 	return true;
 }
 
-// The textures the job's draws will use, for each polygon by volume: from video RAM, or from the job's
-// table when the scene came later (dc NULL)
+// The textures the job's draws will use, for each polygon by volume, from video RAM. (A scene that comes
+// later has the job's table instead: shadeFor().)
 static bool texturesFor(struct Gpu* G, struct DC* dc, struct Job* J) {
 	const struct HollyScene* S = &J->scene;
 	if (S->count > J->textureCapacity) {
@@ -908,15 +903,7 @@ static bool texturesFor(struct Gpu* G, struct DC* dc, struct Job* J) {
 				known = true;
 				tcw = P->tcw[vol];
 				tsp = P->tsp[vol];
-				if (dc) {
-					texture = textureFor(G, dc, tcw, tsp);
-				} else {
-					const struct TextureOf* o = textureOf(J, tsp, tcw);
-					texture = o->tex;
-					if (!o->taken) {
-						__atomic_store_n(&G->missed, true, __ATOMIC_RELAXED);
-					}
-				}
+				texture = textureFor(G, dc, tcw, tsp);
 			}
 			J->textures[2 * (size_t) i + vol] = texture;
 		}
@@ -926,25 +913,22 @@ static bool texturesFor(struct Gpu* G, struct DC* dc, struct Job* J) {
 
 // ---- Draws
 
-static struct Vertex* moreVertices(struct Gpu* G, uint32_t n) {
-	if (G->vertexCount + n > G->vertexCapacity) {
-		uint32_t capacity = G->vertexCapacity ? 2 * G->vertexCapacity : 16384;
-		while (capacity < G->vertexCount + n) {
-			capacity *= 2;
-		}
-		struct Vertex* v = realloc(G->vertices, capacity * sizeof(*v));
+static uint32_t* moreIndices(struct Gpu* G, uint32_t n) {
+	if (G->indexCount + n > G->indexCapacity) {
+		uint32_t capacity = G->indexCapacity ? 2 * G->indexCapacity : 16384;
+		uint32_t* v = realloc(G->indices, capacity * sizeof(*v));
 		if (!v) {
 			return NULL;
 		}
-		G->vertices = v;
-		G->vertexCapacity = capacity;
+		G->indices = v;
+		G->indexCapacity = capacity;
 	}
-	struct Vertex* v = G->vertices + G->vertexCount;
-	G->vertexCount += n;
+	uint32_t* v = G->indices + G->indexCount;
+	G->indexCount += n;
 	return v;
 }
 
-// A draw of n vertices from first, joined to the last one where it can be
+// A draw of n indices from first, joined to the last one where it can be
 static void batch(struct Gpu* G, uint8_t kind, uint8_t pass, uint8_t reference, uint8_t variant, uint32_t sampling, GfxTexture* texture,
                   const int scissor[4], const struct GfxState* state, uint32_t first, uint32_t n) {
 	if (G->batchCount) {
@@ -983,17 +967,22 @@ static void batch(struct Gpu* G, uint8_t kind, uint8_t pass, uint8_t reference, 
 // corners move right and down by half a pixel at most (pvr.glsl's screen.zw), so a corner on its tiles'
 // left or top edge, or half a pixel inside their right or bottom edge, covers no pixel centre past
 // them; and a side of the tiles on the render's own edge leaves nothing out.
+struct Inside {
+	float left, top, right, bottom;
+};
+static inline struct Inside insideOf(const uint8_t* tiles, const struct HollyScene* S) {
+	struct Inside I = { tiles[0] ? (float) (tiles[0] * 32) : -INFINITY, tiles[1] ? (float) (tiles[1] * 32) : -INFINITY,
+	                    (float) ((tiles[2] + 1) * 32), (float) ((tiles[3] + 1) * 32) };
+	I.right = I.right >= (float) S->width ? INFINITY : I.right - 0.5f;
+	I.bottom = I.bottom >= (float) S->height ? INFINITY : I.bottom - 0.5f;
+	return I;
+}
+static inline bool insideAt(const struct Inside* I, float x, float y) {
+	return x >= I->left && x <= I->right && y >= I->top && y <= I->bottom;
+}
 static bool insideTiles(const struct HollyScenePoly* P, const struct HollyScene* S) {
-	float left = P->tiles[0] ? (float) (P->tiles[0] * 32) : -INFINITY, top = P->tiles[1] ? (float) (P->tiles[1] * 32) : -INFINITY;
-	float right = (float) ((P->tiles[2] + 1) * 32), bottom = (float) ((P->tiles[3] + 1) * 32);
-	right = right >= (float) S->width ? INFINITY : right - 0.5f;
-	bottom = bottom >= (float) S->height ? INFINITY : bottom - 0.5f;
-	for (unsigned c = 0; c < P->corners; ++c) {
-		if (!(P->x[c] >= left && P->x[c] <= right && P->y[c] >= top && P->y[c] <= bottom)) {
-			return false;
-		}
-	}
-	return true;
+	return !(P->out & HOLLY_SCENE_OUT_BEFORE) && (!(P->out & HOLLY_SCENE_OUT_RIGHT) || (P->tiles[2] + 1u) * 32 >= S->width) &&
+	       (!(P->out & HOLLY_SCENE_OUT_BELOW) || (P->tiles[3] + 1u) * 32 >= S->height);
 }
 
 // A polygon's tiles as a scissor, in the target's pixels
@@ -1006,21 +995,18 @@ static void tilesOf(const uint8_t* tiles, int scale, int scissor[4]) {
 }
 
 // A polygon's corners: three, or a quad's six (ABC and ACD)
-static uint32_t corners(struct Gpu* G, const struct HollyScenePoly* P, uint32_t flags) {
-	static const unsigned order[6] = { 0, 1, 2, 0, 2, 3 };
-	uint32_t n = P->corners == 4 ? 6 : 3, first = G->vertexCount;
-	struct Vertex* v = moreVertices(G, n);
+static uint32_t corners(struct Gpu* G, const struct HollyScenePoly* P) {
+	uint32_t first = G->indexCount, *v = moreIndices(G, P->corners == 4 ? 6 : 3);
 	if (!v) {
 		return UINT32_MAX;
 	}
-	for (uint32_t i = 0; i < n; ++i) {
-		unsigned c = order[i];
-		v[i] = (struct Vertex) {
-			P->x[c], P->y[c], P->z[c],
-			{ P->u[0][c], P->v[0][c], P->u[1][c], P->v[1][c] },
-			{ P->base[0][c], P->offset[0][c], P->base[1][c], P->offset[1][c] },
-			{ P->isp, P->tsp[0], P->tcw[0], P->tsp[1], P->tcw[1], flags },
-		};
+	v[0] = P->at[0];
+	v[1] = P->at[1];
+	v[2] = P->at[2];
+	if (P->corners == 4) {
+		v[3] = P->at[0];
+		v[4] = P->at[2];
+		v[5] = P->at[3];
 	}
 	return first;
 }
@@ -1119,7 +1105,18 @@ static void shadeFor(struct Gpu* G, const struct HollyScenePoly* P, unsigned pas
 		state.stencilWrite = S_SHADOW;
 		reference = P->shadow ? S_SHADOW : 0;
 	}
-	const struct Tex* kept = isp & (1u << 25) ? G->job->textures[2 * (size_t) (P - G->job->scene.polys) + vol] : NULL;
+	const struct Tex* kept = NULL;
+	if (isp & (1u << 25)) {
+		if (G->job->late) {
+			const struct TextureOf* o = textureOf(G->job, tsp, P->tcw[vol]);
+			kept = o->tex;
+			if (!o->taken) {
+				__atomic_store_n(&G->missed, true, __ATOMIC_RELAXED);
+			}
+		} else {
+			kept = G->job->textures[2 * (size_t) (P - G->job->scene.polys) + vol];
+		}
+	}
 	GfxTexture* texture = kept && kept->gfx ? kept->gfx : G->blank;
 	uint8_t variant = variantOf(isp, tsp, P->tcw[vol]);
 	if (G->fogZero && ((tsp >> 22) & 3) == 0) {
@@ -1147,15 +1144,15 @@ static void polygon(struct Gpu* G, const struct HollyScene* S, const struct Holl
 	} else {
 		tilesOf(P->tiles, scale, scissor);
 	}
-	uint32_t first = corners(G, P, flags);
+	uint32_t first = corners(G, P);
 	if (first != UINT32_MAX) {
 		// (the last draw is the last polygon's, so with the same words only the scissor can part them)
 		struct Batch* B = same && G->batchCount ? &G->batches[G->batchCount - 1] : NULL;
 		if (B && B->first + B->count == first && !memcmp(B->scissor, scissor, sizeof(scissor))) {
-			B->count += G->vertexCount - first;
+			B->count += G->indexCount - first;
 			return;
 		}
-		batch(G, DRAW_POLYGONS, (uint8_t) pass, H->reference, H->variant, H->sampling, H->texture, scissor, &H->state, first, G->vertexCount - first);
+		batch(G, DRAW_POLYGONS, (uint8_t) pass, H->reference, H->variant, H->sampling, H->texture, scissor, &H->state, first, G->indexCount - first);
 	} else {
 		G->shade.valid = false;
 	}
@@ -1188,15 +1185,15 @@ static void volumeGroup(struct Gpu* G, const struct HollyScene* S, struct Volume
 	for (unsigned plane = 0; plane < V->planes; ++plane) {
 		inside.stencilWrite = planeBits[plane];
 		bits |= planeBits[plane];
-		uint32_t start = G->vertexCount;
+		uint32_t start = G->indexCount;
 		for (unsigned i = 0; i < V->count; ++i) {
 			for (uint32_t p = V->volumes[i].first; V->volumes[i].plane == plane && p < V->volumes[i].end; ++p) {
-				if (corners(G, &S->polys[p], 0) == UINT32_MAX) {
+				if (corners(G, &S->polys[p]) == UINT32_MAX) {
 					return;
 				}
 			}
 		}
-		batch(G, DRAW_VOLUMES, 0, 0, 0, 0, NULL, scissor ? scissor : G->whole, &inside, start, G->vertexCount - start);
+		batch(G, DRAW_VOLUMES, 0, 0, 0, 0, NULL, scissor ? scissor : G->whole, &inside, start, G->indexCount - start);
 	}
 	if (V->planes) {
 		int area[4];
@@ -1252,11 +1249,12 @@ static void volumes(struct Gpu* G, const struct HollyScene* S, int scale) {
 		const struct HollyScenePoly* P = &S->polys[i];
 		joinTiles(V.tiles, P->tiles);
 		for (unsigned c = 0; c < P->corners; ++c) {
-			V.left = P->x[c] >= V.left ? V.left : P->x[c];
-			V.top = P->y[c] >= V.top ? V.top : P->y[c];
-			V.right = P->x[c] <= V.right ? V.right : P->x[c];
-			V.bottom = P->y[c] <= V.bottom ? V.bottom : P->y[c];
-			number &= P->x[c] == P->x[c] && P->y[c] == P->y[c];
+			float x = S->vertices[P->at[c]].x, y = S->vertices[P->at[c]].y;
+			V.left = x >= V.left ? V.left : x;
+			V.top = y >= V.top ? V.top : y;
+			V.right = x <= V.right ? V.right : x;
+			V.bottom = y <= V.bottom ? V.bottom : y;
+			number &= x == x && y == y;
 		}
 		unsigned instruction = P->isp >> 29;
 		if (instruction != 1 && instruction != 2) {
@@ -1264,9 +1262,8 @@ static void volumes(struct Gpu* G, const struct HollyScene* S, int scale) {
 		}
 		V.end = i + 1;
 		// its corners' box as a polygon: does its tiles' scissor leave any of it out?
-		struct HollyScenePoly box = { .corners = 2, .x = { V.left, V.right }, .y = { V.top, V.bottom } };
-		memcpy(box.tiles, V.tiles, sizeof(box.tiles));
-		bool whole = number && insideTiles(&box, S);
+		struct Inside box = insideOf(V.tiles, S);
+		bool whole = number && insideAt(&box, V.left, V.top) && insideAt(&box, V.right, V.bottom);
 		number = true;
 		unsigned plane = whole && group.count < GROUP_MOST && group.instruction == instruction ? planeFor(&group, &V) : PLANES;
 		if (plane == PLANES) {
@@ -1297,11 +1294,11 @@ static int byDepth(const void* a, const void* b) {
 	return x < y ? -1 : x > y ? 1 : i < j ? -1 : i > j;
 }
 
-// The scene's draws, in order: vertices into G->vertices and draws into G->batches
+// The scene's draws, in order: indices into G->indices and draws into G->batches
 static void draws(struct Gpu* G, const struct HollyScene* S, int scale) {
 	const uint32_t* first = S->first;
 	bool stencil = first[HOLLY_SCENE_OPAQUE_MODIFIER] < first[HOLLY_SCENE_TRANSLUCENT];
-	G->vertexCount = G->batchCount = 0;
+	G->indexCount = G->batchCount = 0;
 	G->shade.valid = false;
 	G->whole[0] = G->whole[1] = 0;
 	G->whole[2] = (int) S->width * scale;
@@ -1338,7 +1335,7 @@ static void draws(struct Gpu* G, const struct HollyScene* S, int scale) {
 		const struct HollyScenePoly* P = &S->polys[first[HOLLY_SCENE_TRANSLUCENT] + i];
 		float z = 0;
 		for (unsigned c = 0; c < P->corners; ++c) {
-			z += P->z[c];
+			z += S->vertices[P->at[c]].z;
 		}
 		G->order[i] = i;
 		G->depths[i] = z / P->corners;
@@ -1424,7 +1421,7 @@ static float depthOf(float z) {
 }
 
 // The job's pass: G's vertices and draws into its target
-static void drawPass(struct Gpu* G, const struct Job* J, int width, int height, GfxRef vertices, GfxRef uniforms) {
+static void drawPass(struct Gpu* G, const struct Job* J, int width, int height, GfxRef vertices, GfxRef indices, GfxRef uniforms) {
 	GfxDevice* D = G->device;
 	const struct HollyScene* S = &J->scene;
 	bool background = S->first[HOLLY_SCENE_OPAQUE] > S->first[HOLLY_SCENE_BACKGROUND];
@@ -1480,7 +1477,8 @@ static void drawPass(struct Gpu* G, const struct Job* J, int width, int height, 
 			gfxBindBuffer(D, 2, uniforms, sizeof(struct Registers));
 		}
 		gfxBindVertices(D, vertices);
-		gfxDraw(D, (int) B->count, (int) B->first);
+		gfxBindIndices(D, indices, true);
+		gfxDrawIndexed(D, (int) B->count, (int) B->first, 0);
 	}
 	gfxEndPass(D);
 }
@@ -1492,7 +1490,6 @@ static void run(struct Gpu* G, struct Job* J) {
 	const struct HollyScene* S = &J->scene;
 	int scale = J->scale, width = (int) S->width * scale, height = (int) S->height * scale;
 	G->job = J;
-	bool textured = !J->late || texturesFor(G, NULL, J);
 	G->fogZero = J->fogZero;
 	G->clampNone = J->clampNone;
 	G->fastFiltering = J->fastFiltering;
@@ -1512,23 +1509,21 @@ static void run(struct Gpu* G, struct Job* J) {
 		}
 	}
 	// what the draws read, made and sent before the pass: the vertices and the registers
-	if (textured) {
-		draws(G, S, scale);
-	} else {
-		G->vertexCount = G->batchCount = 0;
-	}
-	GfxRef vertices = { 0 }, uniforms = { 0 };
-	void* v = G->vertexCount ? gfxStream(D, G->vertexCount * sizeof(struct Vertex), 16, &vertices) : NULL;
+	draws(G, S, scale);
+	GfxRef vertices = { 0 }, indices = { 0 }, uniforms = { 0 };
+	void* v = G->indexCount ? gfxStream(D, S->vertexCount * sizeof(*S->vertices), 16, &vertices) : NULL;
+	void* at = G->indexCount ? gfxStream(D, G->indexCount * sizeof(*G->indices), 16, &indices) : NULL;
 	struct Registers* R = gfxStream(D, sizeof(struct Registers), 256, &uniforms);
-	bool made = J->target && J->target->gfx && J->depth && J->depth->gfx && R && (v || !G->vertexCount);
-	if (v) {
-		memcpy(v, G->vertices, G->vertexCount * sizeof(struct Vertex));
+	bool made = J->target && J->target->gfx && J->depth && J->depth->gfx && R && ((v && at) || !G->indexCount);
+	if (v && at) {
+		memcpy(v, S->vertices, S->vertexCount * sizeof(*S->vertices));
+		memcpy(at, G->indices, G->indexCount * sizeof(*G->indices));
 	}
 	if (R) {
 		*R = J->registers;
 	}
 	if (made) {
-		drawPass(G, J, width, height, vertices, uniforms);
+		drawPass(G, J, width, height, vertices, indices, uniforms);
 	}
 	if (made && J->toTexture) {
 		size_t bytes = (size_t) width * height * 4;
@@ -1608,18 +1603,10 @@ bool gpuRender(void* user, struct DC* dc) {
 	J->fastFiltering = G->wantFiltering;
 	J->fastShading = G->wantShading;
 	// The scene: its polygons are the job's from here, and the machine gets the ones of the job before
-	struct HollyScene* from = &dc->scene;
-	struct HollyScenePoly* polys = J->scene.polys;
-	uint32_t capacity = J->scene.capacity;
 	J->late = late;
 	J->ready = false;
 	if (!late) {
-		J->scene = (struct HollyScene) { .polys = from->polys, .count = from->count, .capacity = from->capacity, .backgroundDepth = from->backgroundDepth,
-		                                 .preSort = from->preSort, .width = from->width, .height = from->height };
-		memcpy(J->scene.first, from->first, sizeof(from->first));
-		from->polys = polys;
-		from->capacity = capacity;
-		from->count = 0;
+		hollySceneMove(&J->scene, &dc->scene);
 	}
 	bool textured = late ? texturesLate(G, dc, J) : texturesFor(G, dc, J);
 	uint32_t palette[1024];

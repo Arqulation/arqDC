@@ -623,6 +623,7 @@ int main(int argc, char** argv) {
 	dcReset(dc);
 	dcSetLeanFloat(dc, leanFloat);
 	dcSetTaThread(dc, taThread);
+	dcSetRendererLate(dc, taThread);  // (its polygons are made ahead then, as the libretro core's are)
 	if (jit && !dcSetRecompiler(dc, true)) {
 		fprintf(stderr, "dcrun: the recompiler can't run on this host; the interpreter runs everything\n");
 	}

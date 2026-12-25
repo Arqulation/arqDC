@@ -16,7 +16,9 @@
 
 #pragma once
 
+#include <math.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 // The video RAM: 8 MB, a NAOMI's 16 (vramMask)
@@ -191,19 +193,33 @@ struct HollyScenePoly {
 	uint8_t list, shadow, volumes, corners;
 	uint8_t tiles[4];
 	uint32_t key;
-	float x[4], y[4], z[4];
-	float u[2][4], v[2][4];
-	uint32_t base[2][4], offset[2][4];
+	uint32_t out;    // HOLLY_SCENE_OUT_*: where a corner is past its tiles
+	uint32_t at[4];  // its corners in the scene's vertices
 };
+// (left of them or above; right of half a pixel inside their right edge; below the same of their bottom)
+enum { HOLLY_SCENE_OUT_BEFORE = 1, HOLLY_SCENE_OUT_RIGHT = 2, HOLLY_SCENE_OUT_BELOW = 4 };
+// A corner, laid out as gpu.c's vertices: triangles of a strip have the ones they share once. words: its
+// polygon's ISP/TSP, volume 0's TSP and TCW, volume 1's, and HOLLY_SCENE_F_* for its list and volumes.
+struct HollySceneVertex {
+	float x, y, z;
+	float uv[4];          // volume 0's U and V, then volume 1's
+	uint32_t colours[4];  // volume 0's base and offset colours, then volume 1's
+	uint32_t words[6];
+};
+enum { HOLLY_SCENE_F_PUNCH_THROUGH = 1, HOLLY_SCENE_F_SHADOW = 2, HOLLY_SCENE_F_VOLUMES = 4, HOLLY_SCENE_F_BACKGROUND = 8 };
 // The lists' polygons one after another, the background first (a quad over the whole render, there when
 // a tile clears the depth): first[] says where each list starts, and first[HOLLY_SCENE_LISTS] where they
 // end. backgroundDepth is the depth that clear sets. preSort: the translucent list is drawn as it came,
 // else sorted. width and height: the tiles' extent in pixels. seen, seenSize and seenCount are the walk's
 // own (a table of the polygons a list has given so far), and order and spare the sort's (sortCapacity
-// polygons' worth). The machine frees polys, seen, order and spare.
+// polygons' worth). strip and stripKey are the last strip's corners made so far (HOLLY_TA_NONE for not yet)
+// and which strip that is. The machine frees polys, vertices, seen, order and spare.
 struct HollyScene {
 	struct HollyScenePoly* polys;
 	uint32_t count, capacity;
+	struct HollySceneVertex* vertices;
+	uint32_t vertexCount, vertexCapacity;
+	uint32_t stripKey, strip[8];
 	uint32_t first[HOLLY_SCENE_LISTS + 1];
 	float backgroundDepth;
 	bool preSort;
@@ -213,6 +229,32 @@ struct HollyScene {
 	uint64_t* order;
 	struct HollyScenePoly* spare;
 	uint32_t sortCapacity;
+};
+
+// from's polygons to to, which gives it its own room for the next ones
+static inline void hollySceneMove(struct HollyScene* to, struct HollyScene* from) {
+	struct HollyScene room = *to;
+	*to = (struct HollyScene) { .polys = from->polys, .count = from->count, .capacity = from->capacity, .vertices = from->vertices,
+	                            .vertexCount = from->vertexCount, .vertexCapacity = from->vertexCapacity, .backgroundDepth = from->backgroundDepth,
+	                            .preSort = from->preSort, .width = from->width, .height = from->height };
+	for (unsigned i = 0; i <= HOLLY_SCENE_LISTS; ++i) {
+		to->first[i] = from->first[i];
+	}
+	from->polys = room.polys;
+	from->capacity = room.capacity;
+	from->vertices = room.vertices;
+	from->vertexCapacity = room.vertexCapacity;
+	from->count = from->vertexCount = 0;
+}
+
+// Where the CPU's side wrote among what may be parameters, for the polygons made ahead of a render: the
+// tile accelerator's thread's count of blocks at the write, and the 32-bit path offsets, of the last
+// writes; dropped: the count of the last one before those
+enum { HOLLY_TA_WRITES = 8 };
+struct HollyTaWrites {
+	uint64_t at[HOLLY_TA_WRITES], dropped;
+	uint32_t low[HOLLY_TA_WRITES], high[HOLLY_TA_WRITES];
+	unsigned last;
 };
 
 // What the tile accelerator's lists gave, for hollyScene() to take their polygons without walking the
@@ -247,10 +289,21 @@ struct HollyTaRun {
 	uint8_t ended[HOLLY_TILES];
 	struct HollyTaPoly* polys;
 	uint32_t count, capacity;
+	// Its polygons as a scene has them, made ahead of the render from when it ended (core.inc's
+	// hollyTaRunMake()): from its second, as a render's first list may take the whole of it, its background
+	// then the first. madeOk: none of what they are made from has changed; madeNext, the next of polys to
+	// make, and madeAll, that none is left. The PARAM_BASE and FPU_CULL_VAL they are made with, and the tile
+	// accelerator's thread's count of blocks before the run (ta-thread.inc).
+	bool madeOk, madeAll;
+	uint32_t madeBase, madeCull, madeNext;
+	uint64_t madeSince;
+	struct HollyScene made;
 };
 // The runs, list l's in run[2 * l] and run[2 * l + 1], newest[l] saying which of them began last; the
 // one being taken (-1 for none); low and high take in every usable run's lists, for a write to the
-// video RAM to be checked against quickly. walk: hollyScene() walks every list; check: it walks those
+// video RAM to be checked against quickly, and madeLow and madeHigh the parameters of the runs with
+// polygons made. ended: the run that ended last, plus 1, until the thread has looked at it. written:
+// the CPU's side's writes, for the scene being made; made counts the lists taken as they were made ahead. walk: hollyScene() walks every list; check: it walks those
 // it takes from a run as well, and compares. taken and walked count the lists it took
 // from a run and walked, checked and differed those it compared and found different, and the first
 // that differed is described by diff: its list, the polygons the walk found and the run gave, the first
@@ -260,7 +313,10 @@ struct HollyTaRuns {
 	uint8_t newest[5];
 	uint32_t serial;
 	int current;
-	uint32_t low, high;
+	uint32_t low, high, madeLow, madeHigh;
+	unsigned ended;
+	struct HollyTaWrites written;
+	uint64_t made;
 	bool walk, check;
 	uint64_t taken[5], walked[5], checked, differed;
 	uint32_t diff[4];

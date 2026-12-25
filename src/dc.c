@@ -80,9 +80,10 @@ static inline void dcVramWritten(struct DC* dc, uint32_t at);
 // the interrupts it raises
 static bool dcTaFeed(struct DC* dc, const uint32_t* block);
 static void dcTaSync(struct DC* dc);
+static void dcTaSettle(struct DC* dc);
 static void dcTaRaise(struct DC* dc, unsigned source);
 #define HOLLY_TA_FEED(H, block) (DC_OF_HOLLY(H)->taThread && dcTaFeed(DC_OF_HOLLY(H), block))
-#define HOLLY_TA_SYNC(H) dcTaSync(DC_OF_HOLLY(H))
+#define HOLLY_TA_SYNC(H) dcTaSettle(DC_OF_HOLLY(H))
 #define HOLLY_TA_RAISE(H, source) dcTaRaise(DC_OF_HOLLY(H), source)
 static void dcTaReg(struct DC* dc, uint32_t r, uint32_t v);
 static void dcTaStrobe(struct DC* dc, uint32_t r);
@@ -1056,11 +1057,14 @@ void dcDestroy(struct DC* dc) {
 		free(dc->core.polys);
 		free(dc->core.screen);
 		free(dc->scene.polys);
+		free(dc->scene.vertices);
 		free(dc->scene.seen);
 		free(dc->scene.order);
 		free(dc->scene.spare);
 		for (unsigned l = 0; l < 10; ++l) {
 			free(dc->taRuns.run[l].polys);
+			free(dc->taRuns.run[l].made.polys);
+			free(dc->taRuns.run[l].made.vertices);
 		}
 #if DC_SHARED
 		if (dc->memFd >= 0) {
