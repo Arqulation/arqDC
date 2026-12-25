@@ -2256,23 +2256,21 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 		return true;
 	}
 	if (in->id == SH4_OP_FCMPEQ || in->id == SH4_OP_FCMPGT) {
-		for (int i = 0; i < 2; ++i) {
-			int key = 2 + i;
-			fpLoad(e, 0, i ? m : n);
-			logicConst(e, A_AND_IMM, A_AND, key, 0, 0x7FFFFFFF);
-			compareConst(e, key, 0x7F800000);
-			fail[(*failCount)++] = aBcond(e, C_HI, NULL);  // a NaN
-			aDpImm(e, A_SUB_IMM, 1, key, 1);
-			compareConst(e, 1, 0x7FFFFF);
-			fail[(*failCount)++] = aBcond(e, C_LO, NULL);  // denormalized
-			aAsrImm(e, 0, 0, 31);
-			aDp(e, A_EOR, key, key, 0, S_LSL, 0);
-			aDp(e, A_SUB, key, key, 0, S_LSL, 0);
-		}
+		// The host's comparison; a NaN is the helper's. FPSCR.DN's flushing of denormalized numbers only
+		// matters when neither number is as large as a normal one and one of them isn't 0: the helper's too.
+		int const vn = HOST_FR(n), vm = HOST_FR(m);
+		emit32(e, 0x1E202000u | (uint32_t) vm << 16 | (uint32_t) vn << 5);  // FCMP sn, sm
+		fail[(*failCount)++] = aBcond(e, C_VS, NULL);
+		aFmovWS(e, 1, vn);
+		aFmovWS(e, 2, vm);
+		aDp(e, A_ORR, 1, 1, 2, S_LSL, 0);
+		aLslImm(e, 1, 1, 1);
+		aDpImm(e, A_SUB_IMM, 1, 1, 1);
+		aLsrImm(e, 1, 1, 24);
+		fail[(*failCount)++] = aCbz(e, 1, NULL);
 		loadField(e, 0, OFF(cpu.regs.fpscr), 4);
 		logicConst(e, A_AND_IMM, A_AND, 0, 0, ~(0x3Fu << SH4_FPSCR_CAUSE_SHIFT));
 		storeField(e, 0, OFF(cpu.regs.fpscr), 4);
-		aDp(e, A_SUBS, ZR, 2, 3, S_LSL, 0);
 		aCset(e, R_T, in->id == SH4_OP_FCMPEQ ? C_EQ : C_GT);
 		return true;
 	}
@@ -2755,7 +2753,7 @@ static void emitSlot(struct Compiler* c, int index) {
 
 // Whether a slot may change T, which its BT/S or BF/S read before it.
 static bool slotWritesT(const struct Inst* slot) {
-	return slot->kind == I_EXEC || slot->kind == I_FPU || flagWrites(slot);  // FCMP writes T
+	return slot->kind == I_EXEC || slot->id == SH4_OP_FCMPEQ || slot->id == SH4_OP_FCMPGT || flagWrites(slot);
 }
 
 // Saves PR and sets it to the return address, for BSR, BSRF and JSR before their slot.
