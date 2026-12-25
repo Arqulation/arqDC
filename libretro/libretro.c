@@ -838,7 +838,42 @@ unsigned retro_get_region(void) {
 
 static void cheatsApply(void);
 
+#ifdef ARQ_DC_GPU
+static double secondsNow(void) {
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return (double) now.tv_sec + (double) now.tv_nsec / 1e9;
+}
+
+// Whether pictures are shown a frame late, for speed: while the frontend goes fast forward, or the console's
+// frames have taken this device longer than the console over the last second. Not while the frontend
+// runs frames it doesn't show (run-ahead), which are there to take a frame's delay away.
+static bool showLater(double seconds) {
+	static double spent;
+	static unsigned frames, hiddenFrames;
+	static bool behind;
+	bool fast = false;
+	int enabled = 3;
+	if (environ_cb(RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE, &enabled) && !(enabled & 1)) {
+		hiddenFrames = 60;
+	} else if (hiddenFrames) {
+		--hiddenFrames;
+	}
+	spent += seconds;
+	if (++frames == 60) {
+		double had = frames / dcFieldRate(dc);
+		behind = spent > had * (behind ? 0.6 : 0.97);
+		spent = 0;
+		frames = 0;
+	}
+	return !hiddenFrames && (behind || (environ_cb(RETRO_ENVIRONMENT_GET_FASTFORWARDING, &fast) && fast));
+}
+#endif
+
 void retro_run(void) {
+#ifdef ARQ_DC_GPU
+	double began = secondsNow();
+#endif
 	input_poll_cb();
 	if (dc) {
 		readOptions();
@@ -902,6 +937,8 @@ void retro_run(void) {
 			int to[4] = { (int) area[0] * scale, (int) area[1] * scale, (int) area[2] * scale, (int) area[3] * scale };
 			gpuPixels(gpu, target, frame + (size_t) area[1] * frameWidth + area[0], area[2], area[3], frameWidth, to);
 		}
+		// (before the frontend's part, which may wait for the display)
+		gpuSetShowLater(gpu, dc && showLater(secondsNow() - began));
 		pictureGiven(target);
 		video_cb(RETRO_HW_FRAME_BUFFER_VALID, frameWidth * scale, height * scale, 0);
 	} else if (onGpu) {

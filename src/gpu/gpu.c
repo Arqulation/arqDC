@@ -130,20 +130,26 @@ struct Texture {
 	uint32_t made, used, checked;
 };
 
+// A render's picture: its texture and, with a thread that draws, the job that draws it, the fence set after
+// that and the one set after it was last shown (each a GLsync the other context waits for), and the
+// texture as the context that shows it has it
+struct Picture {
+	struct Tex* texture;
+	int width, height;
+	uint64_t job;
+	void *drawn, *shown;
+	GfxTexture* wrapped;
+};
+
 // A render of the frame buffer at FB_W_SOF1's address (by the 32-bit path), kept to show: its extent in
 // the console's pixels, the scaler's (2 across for halved, and the vertical factor over 0x400) and the
-// render it was drawn in. With a thread that draws, also the job that draws it, the fence set after that
-// and the one set after it was last shown (each a GLsync the other context waits for), and the texture as
-// the context that shows it has it.
+// render it was drawn in.
 struct Frame {
-	struct Tex* texture;
-	int textureWidth, textureHeight;
+	struct Picture* picture;
 	uint32_t address;
 	unsigned width, height, across, factor;
 	uint32_t render;
-	uint64_t used, job;
-	void *drawn, *shown;
-	GfxTexture* wrapped;
+	uint64_t used;
 };
 
 enum { DRAW_POLYGONS, DRAW_VOLUMES, DRAW_FILL };
@@ -208,7 +214,7 @@ struct Job {
 	int scale;
 	bool fogZero, clampNone, fastFiltering, fastShading, toTexture, readOk;
 	struct Tex *target, *depth;
-	struct Frame* frame;
+	struct Picture* picture;
 	void* wait;
 	uint32_t* read;
 	size_t readCapacity;
@@ -284,6 +290,13 @@ struct Gpu {
 	struct Texture textures[TEXTURES_MOST];
 	uint32_t textureCount;
 	struct Frame frames[FRAMES];
+	// (one for each frame, one held to be shown and one to draw meanwhile)
+	struct Picture pictures[FRAMES + 2];
+	// Pictures shown a frame late (gpuSetShowLater()): the one the last gpuShow() came to, NULL for none,
+	// with the rectangles it is shown from and to
+	bool showLater;
+	struct Picture* held;
+	int heldFrom[4], heldTo[4];
 	uint64_t frameClock;
 	uint32_t* indices;  // (of the job's scene's vertices)
 	uint32_t indexCount, indexCapacity;
@@ -483,8 +496,8 @@ static void end(struct Gpu* G) {
 	for (uint32_t i = 0; i < G->textureCount; ++i) {
 		texFree(G, G->textures[i].texture);
 	}
-	for (unsigned i = 0; i < FRAMES; ++i) {
-		texFree(G, G->frames[i].texture);
+	for (unsigned i = 0; i < FRAMES + 2; ++i) {
+		texFree(G, G->pictures[i].texture);
 	}
 	texFree(G, G->depth);
 	texFree(G, G->palette);
@@ -718,12 +731,12 @@ void gpuDestroy(struct Gpu* G) {
 	} else if (G->device) {
 		end(G);
 	}
-	for (unsigned i = 0; i < FRAMES; ++i) {
-		if (G->frames[i].wrapped) {
-			gfxDestroyTexture(G->show, G->frames[i].wrapped);
+	for (unsigned i = 0; i < FRAMES + 2; ++i) {
+		if (G->pictures[i].wrapped) {
+			gfxDestroyTexture(G->show, G->pictures[i].wrapped);
 		}
-		fenceDrop(G->show, G->frames[i].drawn);
-		fenceDrop(G->show, G->frames[i].shown);
+		fenceDrop(G->show, G->pictures[i].drawn);
+		fenceDrop(G->show, G->pictures[i].shown);
 	}
 	if (G->picture) {
 		gfxDestroyTexture(G->show, G->picture);
@@ -1350,15 +1363,44 @@ static void draws(struct Gpu* G, const struct HollyScene* S, int scale) {
 
 // ---- Renders
 
+// A picture no frame has and that isn't held, of a size: one that has it already if there is one
+static struct Picture* pictureFor(struct Gpu* G, int width, int height) {
+	struct Picture* P = NULL;
+	for (unsigned i = 0; i < FRAMES + 2; ++i) {
+		struct Picture* N = &G->pictures[i];
+		bool taken = N == G->held;
+		for (unsigned f = 0; f < FRAMES; ++f) {
+			taken |= N == G->frames[f].picture;
+		}
+		if (!taken && (!P || (N->texture && N->width == width && N->height == height))) {
+			P = N;
+		}
+	}
+	if (P->texture && (P->width != width || P->height != height)) {
+		texDrop(G, P->texture);
+		P->texture = NULL;
+		if (P->wrapped) {
+			gfxDestroyTexture(G->show, P->wrapped);
+			P->wrapped = NULL;
+		}
+	}
+	if (!P->texture) {
+		P->texture = texMake(G, width, height, GFX_FORMAT_RGBA8, GFX_TEXTURE_TARGET | GFX_TEXTURE_SAMPLED);
+		P->width = width;
+		P->height = height;
+	}
+	return P->texture ? P : NULL;
+}
+
 // The target for a render of the frame buffer at address, width by height: the one kept for it, or the
 // one shown longest ago
 static struct Frame* frameFor(struct Gpu* G, uint32_t address, int width, int height) {
 	struct Frame* F = NULL;
 	for (unsigned i = 0; i < FRAMES && !F; ++i) {
-		F = G->frames[i].texture && G->frames[i].address == address ? &G->frames[i] : NULL;
+		F = G->frames[i].picture && G->frames[i].address == address ? &G->frames[i] : NULL;
 	}
 	for (unsigned i = 0; i < FRAMES && !F; ++i) {
-		F = !G->frames[i].texture ? &G->frames[i] : NULL;
+		F = !G->frames[i].picture ? &G->frames[i] : NULL;
 	}
 	if (!F) {
 		F = &G->frames[0];
@@ -1366,22 +1408,13 @@ static struct Frame* frameFor(struct Gpu* G, uint32_t address, int width, int he
 			F = G->frames[i].used < F->used ? &G->frames[i] : F;
 		}
 	}
-	if (F->texture && (F->textureWidth != width || F->textureHeight != height)) {
-		texDrop(G, F->texture);
-		F->texture = NULL;
-		if (F->wrapped) {
-			gfxDestroyTexture(G->show, F->wrapped);
-			F->wrapped = NULL;
-		}
-	}
-	if (!F->texture) {
-		F->texture = texMake(G, width, height, GFX_FORMAT_RGBA8, GFX_TEXTURE_TARGET | GFX_TEXTURE_SAMPLED);
-		F->textureWidth = width;
-		F->textureHeight = height;
+	if (!F->picture || F->picture == G->held || F->picture->width != width || F->picture->height != height) {
+		F->picture = NULL;
+		F->picture = pictureFor(G, width, height);
 	}
 	F->address = address;
 	F->used = ++G->frameClock;
-	return F->texture ? F : NULL;
+	return F->picture ? F : NULL;
 }
 
 // The render's registers for pvr.frag
@@ -1562,11 +1595,11 @@ static void run(struct Gpu* G, struct Job* J) {
 	if (G->threaded) {
 		// (nothing else ends the device's turn or sends its work)
 		gfxFlush(D);
-		if (J->frame) {
+		if (J->picture) {
 			void* fence = gfxGlFence(D);
 			pthread_mutex_lock(&G->lock);
-			void* old = J->frame->drawn;
-			J->frame->drawn = fence;
+			void* old = J->picture->drawn;
+			J->picture->drawn = fence;
 			pthread_mutex_unlock(&G->lock);
 			fenceDrop(D, old);
 		}
@@ -1669,7 +1702,7 @@ bool gpuRender(void* user, struct DC* dc) {
 		}
 	} else {
 		F = frameFor(G, sof1 & dc->holly.vramMask, width, height);
-		J->target = F ? F->texture : NULL;
+		J->target = F ? F->picture->texture : NULL;
 	}
 	if (!G->depth || G->depthWidth < width || G->depthHeight < height) {
 		texDrop(G, G->depth);
@@ -1681,11 +1714,11 @@ bool gpuRender(void* user, struct DC* dc) {
 	if (!textured || !J->target || !J->depth || (toTexture && !J->read)) {
 		return false;  // (out of memory; the textures' work so far goes with the next job)
 	}
-	J->frame = F;
+	J->picture = F ? F->picture : NULL;
 	if (F) {
-		J->wait = F->shown;
-		F->shown = NULL;
-		F->job = G->given + 1;
+		J->wait = J->picture->shown;
+		J->picture->shown = NULL;
+		J->picture->job = G->given + 1;
 		F->width = across;
 		F->height = down;
 		F->across = scaler & 0x10000 ? 2 : 1;
@@ -1725,27 +1758,46 @@ static uint32_t path64(uint32_t a) {
 	return (a & 0xFF800000u) | ((a & 0x3FFFFFu) << 1);
 }
 
-// A frame drawn on the other context: from there once its job is done and its fence passed, with a fence
+// A picture drawn on the other context: from there once its job is done and its fence passed, with a fence
 // for the next job that draws over it
-static bool showFrame(struct Gpu* G, struct Frame* F, GfxTexture* target, const int to[4], const int from[4]) {
+static bool showPicture(struct Gpu* G, struct Picture* P, GfxTexture* target, const int to[4], const int from[4]) {
 	GfxDevice* D = G->show;
-	waitFor(G, F->job);
-	if (!F->texture || !F->texture->gfx) {
+	waitFor(G, P->job);
+	if (!P->texture || !P->texture->gfx) {
 		return false;
 	}
-	fenceDrop(D, F->drawn);
-	F->drawn = NULL;
-	if (!F->wrapped) {
-		F->wrapped = gfxGlWrap(D, gfxGlTexture(F->texture->gfx), F->textureWidth, F->textureHeight, GFX_FORMAT_RGBA8);
+	fenceDrop(D, P->drawn);
+	P->drawn = NULL;
+	if (!P->wrapped) {
+		P->wrapped = gfxGlWrap(D, gfxGlTexture(P->texture->gfx), P->width, P->height, GFX_FORMAT_RGBA8);
 	}
-	if (!F->wrapped) {
+	if (!P->wrapped) {
 		return false;
 	}
-	gfxBlitTexture(D, target, to, F->wrapped, from, GFX_LINEAR);
-	fenceDrop(D, F->shown);
-	F->shown = gfxGlFence(D);
+	gfxBlitTexture(D, target, to, P->wrapped, from, GFX_LINEAR);
+	fenceDrop(D, P->shown);
+	P->shown = gfxGlFence(D);
 	return true;
 }
+
+// The picture shown now when the output has come to P: the last one it came to, whose drawing has had a
+// frame's time, or P itself if there is none or the output's size has changed
+static bool showHeld(struct Gpu* G, struct Picture* P, GfxTexture* target, const int to[4], const int from[4]) {
+	struct Picture* last = G->held;
+	int lastFrom[4];
+	bool same = last && !memcmp(G->heldTo, to, sizeof(G->heldTo));
+	memcpy(lastFrom, G->heldFrom, sizeof(lastFrom));
+	G->held = P;
+	memcpy(G->heldFrom, from, sizeof(G->heldFrom));
+	memcpy(G->heldTo, to, sizeof(G->heldTo));
+	return same ? showPicture(G, last, target, to, lastFrom) : showPicture(G, P, target, to, from);
+}
+
+void gpuSetShowLater(struct Gpu* G, bool later) {
+	G->showLater = later && G->threaded;
+	G->held = G->showLater ? G->held : NULL;
+}
+
 
 bool gpuShow(struct Gpu* G, struct DC* dc, GfxTexture* target) {
 	GfxDevice* D = G->show;
@@ -1761,7 +1813,7 @@ bool gpuShow(struct Gpu* G, struct DC* dc, GfxTexture* target) {
 	bool interlaced = PVR(dc, PVR_SPG_CONTROL) & 0x10;
 	for (unsigned i = 0; i < FRAMES; ++i) {
 		struct Frame* F = &G->frames[i];
-		if (!F->texture || F->address != first) {
+		if (!F->picture || F->address != first) {
 			continue;
 		}
 		bool written = dcVramWrittenSince(dc, path64(first), path64(end - 1) + 8, F->render);
@@ -1771,16 +1823,17 @@ bool gpuShow(struct Gpu* G, struct DC* dc, GfxTexture* target) {
 		}
 		// the frame buffer's pixels from the render's: halved across, and a line every factor over 0x400
 		int from[4] = { 0, 0, (int) (width * F->across) * s, (int) ((uint64_t) height * F->factor / 0x400) * s };
-		from[2] = from[2] < F->textureWidth ? from[2] : F->textureWidth;
-		from[3] = from[3] < F->textureHeight ? from[3] : F->textureHeight;
+		from[2] = from[2] < F->picture->width ? from[2] : F->picture->width;
+		from[3] = from[3] < F->picture->height ? from[3] : F->picture->height;
 		F->used = ++G->frameClock;
 		if (!G->threaded) {
-			gfxBlitTexture(D, target, to, F->texture->gfx, from, GFX_LINEAR);
+			gfxBlitTexture(D, target, to, F->picture->texture->gfx, from, GFX_LINEAR);
 			return true;
 		}
-		return showFrame(G, F, target, to, from);
+		return (G->showLater ? showHeld : showPicture)(G, F->picture, target, to, from);
 	}
 	// the frame buffer as it is in video RAM
+	G->held = NULL;
 	uint32_t* p = pixels(G, (size_t) width * height);
 	return p && dcFramebuffer(dc, p, &width, &height) && gpuPixels(G, target, p, width, height, width, to);
 }

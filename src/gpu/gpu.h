@@ -54,6 +54,9 @@ bool gpuRender(void* gpu, struct DC* dc);
 // the GPU's render of the frame buffer it reads where there is one, else from video RAM. False when the
 // output is off.
 bool gpuShow(struct Gpu* gpu, struct DC* dc, GfxTexture* target);
+// With a drawing thread: gpuShow() shows the picture before the one the output has come to, so that the
+// emulation goes on while that one is drawn. Off at first; the console runs the same either way.
+void gpuSetShowLater(struct Gpu* gpu, bool later);
 // Pixels of the CPU's (0x00RRGGBB, width by height, rows pitch pixels apart) drawn into target's
 // rectangle to (x, y, width, height), each pixel as a block.
 bool gpuPixels(struct Gpu* gpu, GfxTexture* target, const uint32_t* pixels, unsigned width, unsigned height, size_t pitch, const int to[4]);

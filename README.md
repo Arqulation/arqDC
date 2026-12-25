@@ -94,6 +94,9 @@ Fast also runs the tile accelerator, and the walk that makes a render's polygons
 own (`src/holly/ta-thread.inc`, `dcrun --ta-thread`). Whatever reads their results waits for them, so a
 game plays the same every time; only the accelerator's error interrupts come later, and a game that reads
 its lists from video RAM as they are made may find them unfinished.
+With the OpenGL renderer's thread, the core shows each picture a frame late while the frontend goes fast
+forward, or while the device can't keep up with the console, so that the emulation doesn't wait for a
+picture to be drawn (`gpuSetShowLater()`). At full speed, and with run-ahead, pictures come at once.
 The sound side has a thread too (`src/aica/aica-thread.inc`), which the CPU waits for whenever it
 reaches the AICA: its sound is the same sample for sample.
 
