@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "fill.frag.h"
 #include "fill.vert.h"
@@ -222,6 +223,24 @@ struct Job {
 // (one that is drawn and one behind it)
 enum { JOBS = 2 };
 
+// The programs asked of the thread that builds them (building()), in order, and how many it has done
+enum { BUILDS = 1024 };
+struct Wanted {
+	bool fast;
+	uint8_t variant;
+	bool done;
+	uint32_t specs[3];
+};
+struct Builder {
+	const struct GfxHost* host;
+	pthread_t thread;
+	pthread_mutex_t lock;
+	pthread_cond_t changed;
+	struct Wanted wanted[BUILDS];
+	uint32_t count, built;
+	bool on, failed, quit;
+};
+
 // The renderer in two halves. The emulation's: gpuRender() makes a job of each render, with the textures
 // from video RAM and the frames kept, and gpuShow() shows one. The drawing's: run() does a job on the
 // device. The second is on a thread and device of its own after gpuCreateThreaded(), else one calls the
@@ -244,6 +263,7 @@ struct Gpu {
 	pthread_cond_t changed;
 	char* error;
 	size_t errorSize;
+	struct Builder builder;
 	// The job run() is at
 	struct Job* job;
 	// The last polygon's (polygon()), while the scene's draws are made
@@ -385,18 +405,9 @@ static void texFree(struct Gpu* G, struct Tex* T) {
 	}
 }
 
-// The drawing's programs and textures, on its thread. False with the reason in error.
-static bool begin(struct Gpu* G, char* error, size_t errorSize) {
-	GfxDevice* device = G->device;
-	// Linear depth needs a float depth buffer and clip space's depth from 0 to 1, as Vulkan's is and GL's
-	// with clip control: GL's own goes from -1 to 1 and is halved and moved up by a half, which loses
-	// depths as small as these.
-	G->linearDepth = gfxCaps(device)->depth32fStencil && gfxCaps(device)->depthZeroToOne;
-	// (the float depth buffer all the same without it, with the fragment program writing the depth: the
-	// logarithm's 24 bits can't tell a polygon from the background just behind it. The GPU then shades the
-	// hidden pixels too.)
-	G->floatDepth = gfxCaps(device)->depth32fStencil && !G->linearDepth;
-	struct GfxCode vertex = G->linearDepth ? (struct GfxCode) GFX_CODE(linear_pvr_vert) : (struct GfxCode) GFX_CODE(pvr_vert);
+// pvr.frag's programs on a device, by variantOf(), exact and with Fast shading
+static bool polygonPrograms(GfxDevice* device, bool linearDepth, GfxProgram** polygons, GfxProgram** fastPolygons) {
+	struct GfxCode vertex = linearDepth ? (struct GfxCode) GFX_CODE(linear_pvr_vert) : (struct GfxCode) GFX_CODE(pvr_vert);
 	static const struct GfxCode fragments[2][GPU_VARIANTS] = {
 		{ [0] = GFX_CODE(v0_pvr_frag), [1] = GFX_CODE(v1_pvr_frag), [3] = GFX_CODE(v3_pvr_frag), [4] = GFX_CODE(v4_pvr_frag), [5] = GFX_CODE(v5_pvr_frag), [7] = GFX_CODE(v7_pvr_frag), [9] = GFX_CODE(v9_pvr_frag), [11] = GFX_CODE(v11_pvr_frag), [13] = GFX_CODE(v13_pvr_frag), [15] = GFX_CODE(v15_pvr_frag), [17] = GFX_CODE(v17_pvr_frag), [19] = GFX_CODE(v19_pvr_frag), [21] = GFX_CODE(v21_pvr_frag), [23] = GFX_CODE(v23_pvr_frag) },
 		{ [0] = GFX_CODE(linear_v0_pvr_frag), [1] = GFX_CODE(linear_v1_pvr_frag), [3] = GFX_CODE(linear_v3_pvr_frag), [4] = GFX_CODE(linear_v4_pvr_frag), [5] = GFX_CODE(linear_v5_pvr_frag), [7] = GFX_CODE(linear_v7_pvr_frag), [9] = GFX_CODE(linear_v9_pvr_frag), [11] = GFX_CODE(linear_v11_pvr_frag), [13] = GFX_CODE(linear_v13_pvr_frag), [15] = GFX_CODE(linear_v15_pvr_frag), [17] = GFX_CODE(linear_v17_pvr_frag), [19] = GFX_CODE(linear_v19_pvr_frag), [21] = GFX_CODE(linear_v21_pvr_frag), [23] = GFX_CODE(linear_v23_pvr_frag) },
@@ -410,14 +421,30 @@ static bool begin(struct Gpu* G, char* error, size_t errorSize) {
 		if (!fragments[0][v].size) {
 			continue;  // a kind variantOf() never gives (filtered or with a texture's kind, but untextured)
 		}
-		G->polygons[v] = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = vertex, .fragment = fragments[G->linearDepth][v],
+		polygons[v] = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = vertex, .fragment = fragments[linearDepth][v],
 		                                                                  .bindings = { GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_UNIFORM },
 		                                                                  .constantBytes = sizeof(struct Constants), .specs = 3, .name = "arqDC polygons" });
-		G->fastPolygons[v] = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = vertex, .fragment = fastFragments[G->linearDepth][v],
+		fastPolygons[v] = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = vertex, .fragment = fastFragments[linearDepth][v],
 		                                                                      .bindings = { GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_UNIFORM },
 		                                                                      .constantBytes = sizeof(struct Constants), .specs = 3, .name = "arqDC polygons (fast)" });
-		programs &= G->polygons[v] != NULL && G->fastPolygons[v] != NULL;
+		programs &= polygons[v] != NULL && fastPolygons[v] != NULL;
 	}
+	return programs;
+}
+
+// The drawing's programs and textures, on its thread. False with the reason in error.
+static bool begin(struct Gpu* G, char* error, size_t errorSize) {
+	GfxDevice* device = G->device;
+	// Linear depth needs a float depth buffer and clip space's depth from 0 to 1, as Vulkan's is and GL's
+	// with clip control: GL's own goes from -1 to 1 and is halved and moved up by a half, which loses
+	// depths as small as these.
+	G->linearDepth = gfxCaps(device)->depth32fStencil && gfxCaps(device)->depthZeroToOne;
+	// (the float depth buffer all the same without it, with the fragment program writing the depth: the
+	// logarithm's 24 bits can't tell a polygon from the background just behind it. The GPU then shades the
+	// hidden pixels too.)
+	G->floatDepth = gfxCaps(device)->depth32fStencil && !G->linearDepth;
+	struct GfxCode vertex = G->linearDepth ? (struct GfxCode) GFX_CODE(linear_pvr_vert) : (struct GfxCode) GFX_CODE(pvr_vert);
+	bool programs = polygonPrograms(device, G->linearDepth, G->polygons, G->fastPolygons);
 	G->volumes = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = vertex, .fragment = G->linearDepth ? (struct GfxCode) GFX_CODE(linear_volume_frag) : (struct GfxCode) GFX_CODE(volume_frag),
 	                                                              .constantBytes = sizeof(struct Constants), .name = "arqDC modifier volumes" });
 	G->fill = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(fill_vert), .fragment = GFX_CODE(fill_frag),
@@ -519,6 +546,115 @@ static void* drawing(void* user) {
 	return NULL;
 }
 
+// ---- Programs built beside the drawing
+
+// Drivers do much of a program's compiling in the call that asks for it, "in the background" or not: some
+// 75 ms each on a handheld, which held the picture up the first time a scene was drawn. So a thread with a
+// device of its own builds them, which leaves them in the devices' cache folder, and the drawing's device
+// loads them from there.
+
+static struct GfxLayout targetLayout(const struct Gpu* G) {
+	return (struct GfxLayout) { { GFX_FORMAT_RGBA8 }, G->linearDepth || G->floatDepth ? GFX_FORMAT_DEPTH32F_STENCIL : GFX_FORMAT_DEPTH_STENCIL, 1 };
+}
+
+static void* building(void* user) {
+	struct Gpu* G = user;
+	struct Builder* U = &G->builder;
+	char error[256];
+	GfxDevice* D = U->host->make(U->host->user, error, sizeof(error));
+	GfxProgram* programs[2][GPU_VARIANTS] = { 0 };
+	bool made = D && polygonPrograms(D, G->linearDepth, programs[0], programs[1]);
+	struct GfxState state = G->base;
+	struct GfxLayout const layout = targetLayout(G);
+	pthread_mutex_lock(&U->lock);
+	U->failed = !made;
+	while (made) {
+		while (U->built == U->count && !U->quit) {
+			pthread_cond_wait(&U->changed, &U->lock);
+		}
+		if (U->quit) {
+			break;
+		}
+		struct Wanted* W = &U->wanted[U->built];
+		pthread_mutex_unlock(&U->lock);
+		memcpy(state.specs, W->specs, sizeof(W->specs));
+		GfxProgram* program = programs[W->fast][W->variant];
+		gfxPrepare(D, program, &state, &layout);
+		for (unsigned i = 0; i < 3000 && !gfxPrepared(D, program, &state, &layout); ++i) {
+			nanosleep(&(struct timespec) { .tv_nsec = 1000000 }, NULL);
+		}
+		pthread_mutex_lock(&U->lock);
+		W->done = true;
+		++U->built;
+	}
+	pthread_mutex_unlock(&U->lock);
+	for (unsigned v = 0; D && v < 2 * GPU_VARIANTS; ++v) {
+		if (programs[v / GPU_VARIANTS][v % GPU_VARIANTS]) {
+			gfxDestroyProgram(D, programs[v / GPU_VARIANTS][v % GPU_VARIANTS]);
+		}
+	}
+	if (D) {
+		U->host->drop(U->host->user, D);
+	}
+	return NULL;
+}
+
+// Whether the builder has done with a program (asked for now if it wasn't), or can't be asked
+static bool built(struct Gpu* G, bool fast, uint8_t variant, const uint32_t specs[3]) {
+	struct Builder* U = &G->builder;
+	if (!U->on) {
+		return true;
+	}
+	pthread_mutex_lock(&U->lock);
+	uint32_t i = U->count;
+	while (i > 0 && !(U->wanted[i - 1].variant == variant && U->wanted[i - 1].fast == fast && !memcmp(U->wanted[i - 1].specs, specs, sizeof(U->wanted[0].specs)))) {
+		--i;
+	}
+	bool done = i ? U->wanted[i - 1].done || U->failed : U->failed || U->count == BUILDS;
+	if (!i && !done) {
+		struct Wanted* W = &U->wanted[U->count++];
+		*W = (struct Wanted) { fast, variant, false, { specs[0], specs[1], specs[2] } };
+		pthread_cond_signal(&U->changed);
+	}
+	pthread_mutex_unlock(&U->lock);
+	return done;
+}
+
+void gpuBuildBeside(struct Gpu* G, const struct GfxHost* host) {
+	struct Builder* U = &G->builder;
+	if (U->on || !G->threaded) {
+		return;
+	}
+	U->host = host;
+	pthread_mutex_init(&U->lock, NULL);
+	pthread_cond_init(&U->changed, NULL);
+	// the general programs first, which draw until the special ones are there
+	for (unsigned v = 0; v < GPU_VARIANTS; ++v) {
+		if (G->polygons[v]) {
+			U->wanted[U->count++] = (struct Wanted) { G->wantShading, (uint8_t) v, false, { 0 } };
+		}
+	}
+	U->on = pthread_create(&U->thread, NULL, building, G) == 0;
+	if (!U->on) {
+		pthread_mutex_destroy(&U->lock);
+		pthread_cond_destroy(&U->changed);
+	}
+}
+
+static void buildingEnd(struct Gpu* G) {
+	struct Builder* U = &G->builder;
+	if (U->on) {
+		pthread_mutex_lock(&U->lock);
+		U->quit = true;
+		pthread_cond_signal(&U->changed);
+		pthread_mutex_unlock(&U->lock);
+		pthread_join(U->thread, NULL);
+		pthread_mutex_destroy(&U->lock);
+		pthread_cond_destroy(&U->changed);
+		U->on = false;
+	}
+}
+
 static struct Gpu* create(GfxDevice* show, int scale, char* error, size_t errorSize) {
 	struct Gpu* G = calloc(1, sizeof(*G));
 	if (!G || !show) {
@@ -581,6 +717,7 @@ void gpuDestroy(struct Gpu* G) {
 	if (!G) {
 		return;
 	}
+	buildingEnd(G);
 	if (G->threaded) {
 		pthread_mutex_lock(&G->lock);
 		G->quit = true;
@@ -938,10 +1075,14 @@ static void specialize(struct Gpu* G, struct GfxState* state, uint8_t variant, u
 	state->specs[0] = words;
 	state->specs[1] = mip ? 0x80000000u : 0;
 	state->specs[2] = 1u | (textured && (isp & (1u << 24)) ? 2u : 0) | flags << 4 | (pass == 1 ? 0x100u : 0) | (textured && G->fastFiltering ? 0x200u : 0);
-	struct GfxLayout layout = { { GFX_FORMAT_RGBA8 }, G->linearDepth || G->floatDepth ? GFX_FORMAT_DEPTH32F_STENCIL : GFX_FORMAT_DEPTH_STENCIL, 1 };
+	struct GfxLayout const layout = targetLayout(G);
 	GfxProgram* program = G->fastShading ? G->fastPolygons[variant] : G->polygons[variant];
-	if (!gfxPrepared(G->device, program, state, &layout)) {
+	bool ready = gfxPrepared(G->device, program, state, &layout);
+	if (!ready && built(G, G->fastShading, variant, state->specs)) {
 		gfxPrepare(G->device, program, state, &layout);
+		ready = gfxPrepared(G->device, program, state, &layout);
+	}
+	if (!ready) {
 		state->specs[0] = state->specs[1] = state->specs[2] = 0;
 		*sampling = 0;
 	}

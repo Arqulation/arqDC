@@ -323,26 +323,25 @@ static void* glProc(const char* name) {
 }
 
 // With OpenGL Renderer Thread, the context the renderer draws in on its thread, sharing the frontend's
-// objects (gfx-egl.h)
-static struct GfxEgl* egl;
+// objects (gfx-egl.h), and the one its programs are built in beside it (gpuBuildBeside())
+static struct GfxEgl *egl, *buildEgl;
 
 static struct GfxGlOptions glOptions(void) {
 	return (struct GfxGlOptions) { .getProcAddress = glProc, .log = gfxSaid, .cacheDirectory = cacheDir[0] ? cacheDir : NULL, .zeroToOne = true };
 }
 
 static GfxDevice* threadMake(void* user, char* error, size_t errorSize) {
-	(void) user;
 	const struct GfxGlOptions options = glOptions();
-	return gfxEglDevice(egl, &options, error, errorSize);
+	return gfxEglDevice(*(struct GfxEgl**) user, &options, error, errorSize);
 }
 
 static void threadDrop(void* user, GfxDevice* made) {
-	(void) user;
 	gfxDestroy(made);
-	gfxEglRelease(egl);
+	gfxEglRelease(*(struct GfxEgl**) user);
 }
 
-static const struct GfxHost threadHost = { .make = threadMake, .drop = threadDrop };
+static const struct GfxHost threadHost = { .make = threadMake, .drop = threadDrop, .user = &egl };
+static const struct GfxHost buildHost = { .make = threadMake, .drop = threadDrop, .user = &buildEgl };
 
 static void gpuStop(void) {
 	if (dc) {
@@ -355,7 +354,8 @@ static void gpuStop(void) {
 	}
 	device = NULL;
 	gfxEglDestroy(egl);
-	egl = NULL;
+	gfxEglDestroy(buildEgl);
+	egl = buildEgl = NULL;
 }
 
 // The renderer on the device the frontend's context gave, or why there's none (the CPU's renders are
@@ -389,6 +389,9 @@ static void gpuStart(GfxDevice* made, const char* error) {
 	}
 	gpuSetFastFiltering(gpu, fastGpuOption("arq_dc_texture_filtering"));
 	gpuSetFastShading(gpu, fastGpuOption("arq_dc_shading"));
+	if (egl && cacheDir[0] && (buildEgl = gfxEglCreateShared(glProc, why, sizeof(why)))) {
+		gpuBuildBeside(gpu, &buildHost);
+	}
 	if (dc) {
 		dcSetRenderer(dc, gpuRender, gpu);
 		dcSetRendererLate(dc, egl != NULL);

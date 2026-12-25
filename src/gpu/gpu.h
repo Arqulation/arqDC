@@ -36,6 +36,10 @@ struct Gpu* gpuCreate(GfxDevice* device, int scale, char* error, size_t errorSiz
 // shares its objects with show's context (gfx-egl.h), and takes it back there. show is the device the
 // frontend's picture is drawn with, on the thread that calls gpuShow(). The pictures are the same.
 struct Gpu* gpuCreateThreaded(const struct GfxHost* host, GfxDevice* show, int scale, char* error, size_t errorSize);
+// With a drawing thread: another that builds the GPU's programs, on a device of host's like the drawing's
+// and with the same cache folder, through which the drawing gets them (so only with such a folder). After
+// gpuSetFastShading().
+void gpuBuildBeside(struct Gpu* gpu, const struct GfxHost* host);
 // (on show's thread, with its context current)
 void gpuDestroy(struct Gpu* gpu);
 // Fast filtering: bilinear texels inside the texture blended by the GPU's own filter, with its own
