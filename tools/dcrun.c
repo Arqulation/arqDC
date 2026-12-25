@@ -5,7 +5,7 @@
 // dcrun --bios folder [--disc image] [--frames n] [--trace n] [--trace-regs n] [--shot file.ppm] [--packets]
 //       [--press button@frame ...] [--clock now|seconds] [--device port=kind ...] [--socket A1=kind ...]
 //       [--vmu A1=file ...] [--lcd] [--flash file] [--wav file.wav] [--aica-writes n] [--jit] [--hashes n]
-//       [--gpu vulkan|gl] [--fast-gpu] [--fast-shading] [--lean-float] [--scale n] [--state-save frame:file] [--state-load file] [--runahead] [--io-from frame]
+//       [--gpu vulkan|gl] [--fast-gpu] [--fast-shading] [--lean-float] [--ta-thread] [--scale n] [--state-save frame:file] [--state-load file] [--runahead] [--io-from frame]
 //       [--region auto|japan|usa|europe] [--tv auto|ntsc|pal] [--reset frame]
 // Runs the Dreamcast headless from its boot ROM (dc_boot.bin, and dc_flash.bin if it is there, in the
 // folder given), with a disc in the drive if one is given (src/disc/gdimage.h's kinds), and says where
@@ -403,7 +403,7 @@ int main(int argc, char** argv) {
 	long traceUntil = -1;  // --trace-until: the trace stops at this PC, only its last lines printed
 	bool lcd = false;
 	bool jit = false;
-	bool leanFloat = false, fastGpu = false, fastShading = false;
+	bool leanFloat = false, taThread = false, fastGpu = false, fastShading = false;
 	long hashes = 0;
 	const char* gpuName = NULL;
 	int scale = 1;
@@ -452,6 +452,8 @@ int main(int argc, char** argv) {
 			fastShading = true;
 		} else if (!strcmp(argv[i], "--lean-float")) {
 			leanFloat = true;
+		} else if (!strcmp(argv[i], "--ta-thread")) {
+			taThread = true;
 		} else if (!strcmp(argv[i], "--gpu") && i + 1 < argc) {
 			gpuName = argv[++i];
 		} else if (!strcmp(argv[i], "--scale") && i + 1 < argc) {
@@ -620,6 +622,7 @@ int main(int argc, char** argv) {
 		dcDiscRegions(dc) & 1 ? " Japan" : "", dcDiscRegions(dc) & 2 ? " the USA" : "", dcDiscRegions(dc) & 4 ? " Europe" : "");
 	dcReset(dc);
 	dcSetLeanFloat(dc, leanFloat);
+	dcSetTaThread(dc, taThread);
 	if (jit && !dcSetRecompiler(dc, true)) {
 		fprintf(stderr, "dcrun: the recompiler can't run on this host; the interpreter runs everything\n");
 	}

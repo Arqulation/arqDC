@@ -143,6 +143,17 @@ struct DC {
 	struct HollyCore core;
 	struct HollyScene scene;
 	struct HollyTaRuns taRuns;
+	struct DcTaThread* taThread;  // (dcSetTaThread(); NULL for none)
+	uint32_t* taRegs;             // the PowerVR2's registers as the tile accelerator has them
+	// A render given to the renderer before its scene is made (dcSetRendererLate()): whether it is, its
+	// extent in pixels, and the textures its polygons may have (TSP and texture control words)
+	bool rendererLate;
+	struct {
+		bool on;
+		unsigned width, height;
+		const uint32_t (*textures)[2];
+		uint32_t textureCount;
+	} late;
 	bool (*renderer)(void* user, struct DC* dc);
 	void* rendererUser;
 	bool (*discRead)(void* user, uint32_t fad, uint8_t* sector);
@@ -282,6 +293,9 @@ bool dcSetRecompiler(struct DC* dc, bool on);
 // point, fast but not as the chip rounds them and without its exception flags, by the interpreter and the
 // recompiler alike. It starts off (exact).
 void dcSetLeanFloat(struct DC* dc, bool on);
+// The tile accelerator on a thread of its own (src/holly/ta-thread.inc), for a host with a core to spare.
+// Its errors' interrupts come later than without it. Not machine state. False if it can't be had.
+bool dcSetTaThread(struct DC* dc, bool on);
 // The picture the video output shows, as it stands in video RAM: FB_R_CTRL's format, FB_R_SIZE's size
 // and FB_R_SOF1's start (and FB_R_SOF2's for an interlaced mode's second field, woven in), converted
 // to 0x00RRGGBB, without the border or the scaling. width and height say its size; false when the
@@ -295,6 +309,12 @@ void dcFramebufferSpan(const struct DC* dc, unsigned field, uint32_t* first, uin
 // machine sets dc->scene up (holly.h's struct HollyScene) and calls draw, and draws the render on the CPU
 // only when that returns false. NULL for the CPU's alone. dc->core.renders counts the renders.
 void dcSetRenderer(struct DC* dc, bool (*draw)(void* user, struct DC* dc), void* user);
+// The renderer can take a render before its scene is made, while the tile accelerator's thread is on:
+// dc->late.on is set and dc->scene isn't the render's. It says no by returning false (it is then called
+// again with the scene), or asks for the scene with dcSceneInto() once nothing can fail: into gets it, its
+// polys exchanged for the ones it had, and ready is called, on the thread.
+void dcSetRendererLate(struct DC* dc, bool on);
+void dcSceneInto(struct DC* dc, struct HollyScene* into, void (*ready)(void* user, struct HollyScene* into), void* user);
 // For such a renderer. A texture's mipmap level (0 the largest; tcw and tsp its words) as video RAM
 // stores its texels: a palette texture's palette indices (with the bank), a bump map's S and R (bits
 // 8-15 and 0-7), the others' colours as ARGB; (w >> level) by (h >> level), rows pitch texels apart.

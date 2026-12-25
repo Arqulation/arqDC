@@ -1,0 +1,584 @@
+/* Copyright (c) 2026 Magnominus
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+// The tile accelerator on a thread of its own (part of dc.c; dcSetTaThread()). The CPU's side queues the
+// blocks of 32 bytes the FIFO is given and goes on; the thread takes them in their order, with ta.inc's
+// code. While blocks wait, the accelerator's state (struct Holly's ta*, but taFill, taBlock and the YUV
+// converter's), its registers (a copy, dc->taRegs: a write to one is queued too), its runs and the object
+// lists are the thread's. The CPU's side waits for the thread (dcTaSync()) before anything else looks at
+// or changes those: a register the accelerator changes read, a state, a write to the video RAM the lists
+// are in.
+//
+// A render needn't wait either, when the renderer can take its scene later (dcSetRendererLate()): the
+// scene is made on the thread in its turn, and the CPU's side gives the renderer at once what has to be
+// looked at then: the textures. Those are the ones the polygons since TA_LIST_INIT named (a cycle), for
+// the cycle whose lists the region array names; without one, the render waits and has its scene first.
+//
+// The interrupt a list's end raises comes when it would without the thread: the CPU's side follows the
+// parameters' control words just enough to know where the lists end. The errors (the parameters or the
+// lists out of room, a strip cut short) come at the next wait instead, always at the same one. The CPU
+// reading the lists or the parameters from the video RAM while they are being made may find them
+// unfinished; that and the errors' times are all that differs.
+
+#ifndef DC_THREADS
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
+#define DC_THREADS 0
+#else
+#define DC_THREADS 1
+#endif
+#endif
+
+#if DC_THREADS
+#include <pthread.h>
+
+// The queue's blocks, and how many are given together: each time may wake the thread, which costs the
+// CPU's side a system call
+enum { TA_QUEUE = 1 << 13, TA_PUBLISH = 1 << 10 };
+
+enum { TA_CYCLES = 4, TA_TEXTURES = 1024, TA_SEEN = 4096 };
+enum { TA_BLOCK, TA_REG, TA_STROBE, TA_SCENE };  // what is queued: 32 bytes, a register, a strobe, a render
+
+// The textures the polygons since a TA_LIST_INIT named (TSP and texture control words), each once (seen:
+// a table of their places plus 1); where their tiles' first blocks are. odd: there may be others.
+struct TaCycle {
+	uint32_t textures[TA_TEXTURES + 1][2];
+	uint32_t count;
+	uint16_t seen[TA_SEEN];
+	uint32_t low, high;
+	bool odd;
+};
+
+struct DcTaThread {
+	pthread_t thread;
+	pthread_mutex_t lock;
+	pthread_cond_t given, taken;
+	uint32_t (*blocks)[8];
+	uint8_t kinds[TA_QUEUE];
+	uint32_t regs[0x400];
+	// The CPU's side: the blocks queued; whether the state is the thread's; the list open, the vertices'
+	// kind, the global parameter and a 64-byte parameter's first half's, as ta.inc keeps them; the 32-bit
+	// path offsets the object lists may be between
+	uint64_t queued;
+	bool feeding, half;
+	uint8_t list, kind;
+	uint32_t pcw, first;
+	uint32_t low, high;
+	// a scene to be made: the blocks queued when it was; the 32-bit path offsets its parameters and its
+	// region array may be between
+	uint64_t scene;
+	uint32_t paramLow, paramHigh, regionLow, regionHigh;
+	struct TaCycle cycles[TA_CYCLES];
+	unsigned cycle;
+	uint8_t apart0[64];
+	// Shared: the blocks given to the thread and taken by it, and who sleeps
+	uint64_t published;
+	uint8_t apart1[64];
+	uint64_t done;
+	uint8_t apart2[64];
+	bool sleeping, waiting, quit;
+	// The thread's: the errors raised since the last wait (SB_ISTERR's bits)
+	uint32_t errors;
+};
+
+static void dcTaRaise(struct DC* dc, unsigned source) {
+	struct DcTaThread* T = dc->taThread;
+	if (!T || !T->feeding) {
+		hollyRaise(&dc->holly, source);
+	} else if (source >> 8 == 2) {
+		T->errors |= 1u << (source & 31);  // (the lists' ends are raised by dcTaFeed())
+	}
+}
+
+static inline void taPause(void) {
+#if defined(__aarch64__) || defined(__arm__)
+	__asm__ volatile("yield");
+#elif defined(__x86_64__) || defined(__i386__)
+	__asm__ volatile("pause");
+#endif
+}
+
+struct TaSceneInto {
+	struct HollyScene* into;
+	void (*ready)(void* user, struct HollyScene* into);
+	void* user;
+};
+_Static_assert(sizeof(struct TaSceneInto) <= 32, "a queued block");
+
+static void taScene(struct DC* dc, const uint32_t* block) {
+	struct TaSceneInto to;
+	memcpy(&to, block, sizeof(to));
+	struct HollyScene *S = &dc->scene, *I = to.into;
+	hollyScene(&dc->holly, &dc->core, S);
+	struct HollyScenePoly* polys = I->polys;
+	uint32_t capacity = I->capacity;
+	*I = (struct HollyScene) { .polys = S->polys, .count = S->count, .capacity = S->capacity, .backgroundDepth = S->backgroundDepth,
+	                           .preSort = S->preSort, .width = S->width, .height = S->height };
+	memcpy(I->first, S->first, sizeof(S->first));
+	S->polys = polys;
+	S->capacity = capacity;
+	S->count = 0;
+	to.ready(to.user, I);
+}
+
+static void* taWork(void* user) {
+	struct DC* dc = user;
+	struct DcTaThread* T = dc->taThread;
+	uint64_t done = 0;
+	for (;;) {
+		uint64_t given = __atomic_load_n(&T->published, __ATOMIC_ACQUIRE);
+		for (unsigned spin = 0; given == done && spin < 256; ++spin) {
+			taPause();
+			given = __atomic_load_n(&T->published, __ATOMIC_ACQUIRE);
+		}
+		if (given == done) {
+			pthread_mutex_lock(&T->lock);
+			__atomic_store_n(&T->sleeping, true, __ATOMIC_SEQ_CST);
+			while (__atomic_load_n(&T->published, __ATOMIC_SEQ_CST) == done && !T->quit) {
+				pthread_cond_wait(&T->given, &T->lock);
+			}
+			__atomic_store_n(&T->sleeping, false, __ATOMIC_SEQ_CST);
+			bool quit = T->quit;
+			pthread_mutex_unlock(&T->lock);
+			if (quit) {
+				return NULL;
+			}
+			continue;
+		}
+		while (done != given) {
+			const uint32_t* b = T->blocks[done & (TA_QUEUE - 1)];
+			switch (T->kinds[done & (TA_QUEUE - 1)]) {
+			case TA_BLOCK: hollyTaParameter(&dc->holly, b); break;
+			case TA_REG: T->regs[b[0] >> 2] = b[1]; break;
+			case TA_STROBE: hollyTaStrobe(&dc->holly, b[0]); break;
+			case TA_SCENE: taScene(dc, b); break;
+			}
+			++done;
+			if (!(done & 255) || done == given) {
+				__atomic_store_n(&T->done, done, __ATOMIC_SEQ_CST);
+				if (__atomic_load_n(&T->waiting, __ATOMIC_SEQ_CST)) {
+					pthread_mutex_lock(&T->lock);
+					pthread_cond_signal(&T->taken);
+					pthread_mutex_unlock(&T->lock);
+				}
+			}
+		}
+	}
+}
+
+static void taPublish(struct DcTaThread* T) {
+	if (T->published == T->queued) {
+		return;
+	}
+	__atomic_store_n(&T->published, T->queued, __ATOMIC_SEQ_CST);
+	if (__atomic_load_n(&T->sleeping, __ATOMIC_SEQ_CST)) {
+		pthread_mutex_lock(&T->lock);
+		pthread_cond_signal(&T->given);
+		pthread_mutex_unlock(&T->lock);
+	}
+}
+
+// Until the thread has taken that many blocks
+static void taWait(struct DcTaThread* T, uint64_t blocks) {
+	taPublish(T);
+	for (unsigned spin = 0; spin < 512; ++spin) {
+		if (__atomic_load_n(&T->done, __ATOMIC_ACQUIRE) >= blocks) {
+			return;
+		}
+		taPause();
+	}
+	pthread_mutex_lock(&T->lock);
+	__atomic_store_n(&T->waiting, true, __ATOMIC_SEQ_CST);
+	while (__atomic_load_n(&T->done, __ATOMIC_SEQ_CST) < blocks) {
+		pthread_cond_wait(&T->taken, &T->lock);
+	}
+	__atomic_store_n(&T->waiting, false, __ATOMIC_SEQ_CST);
+	pthread_mutex_unlock(&T->lock);
+}
+
+static void dcTaSync(struct DC* dc) {
+	struct DcTaThread* T = dc->taThread;
+	if (!T || !T->feeding) {
+		return;
+	}
+	taWait(T, T->queued);
+	T->feeding = false;
+	uint32_t errors = T->errors;
+	T->errors = 0;
+	for (unsigned i = 0; errors; ++i, errors >>= 1) {
+		if (errors & 1) {
+			hollyRaise(&dc->holly, 0x200 | i);
+		}
+	}
+}
+
+// Where the object lists may be by the registers as the CPU's side has them, into the thread's span
+static void taSpan(struct DC* dc, struct DcTaThread* T) {
+	const struct Holly* H = &dc->holly;
+	uint32_t mask = H->vramMask & ~3u, words = 0;
+	uint32_t base = HOLLY_PVR(H, PVR_TA_OL_BASE) & 0xFFFFFC, next = HOLLY_PVR(H, PVR_TA_NEXT_OPB_INIT) & 0xFFFFFC;
+	uint32_t limit = HOLLY_PVR(H, PVR_TA_OL_LIMIT) & 0xFFFFFC;
+	for (unsigned l = 0; l <= TA_LIST_PUNCH_THROUGH; ++l) {
+		unsigned code = (HOLLY_PVR(H, PVR_TA_ALLOC_CTRL) >> (4 * l)) & 3;
+		words += code ? 4u << code : 0;
+	}
+	uint32_t last = base + 4 * words * HOLLY_TILES;
+	uint32_t low = base < next ? base : next, high = last > next ? last : next;
+	low = limit < low ? limit : low;
+	high = (limit > high ? limit : high) + 128;  // (the block a limit lets through)
+	if (high > mask) {
+		low = 0;
+		high = mask;
+	}
+	T->low = low < T->low ? low : T->low;
+	T->high = high > T->high ? high : T->high;
+	low = HOLLY_PVR(H, PVR_TA_ISP_BASE) & 0xFFFFFC;
+	high = HOLLY_PVR(H, PVR_TA_ISP_LIMIT) & 0xFFFFFC;
+	T->paramLow = low < T->paramLow ? low : T->paramLow;
+	T->paramHigh = high > T->paramHigh ? high : T->paramHigh;
+}
+
+// The state goes to the thread: what the CPU's side follows, and where the object lists may be (the
+// usable runs', the list's being taken, and those to come by the registers)
+static void taFeedBegin(struct DC* dc, struct DcTaThread* T) {
+	const struct Holly* H = &dc->holly;
+	T->list = H->taList;
+	T->half = H->taHalf;
+	T->kind = H->taVertexKind;
+	T->pcw = H->taPcw;
+	T->first = H->taParam[0];
+	T->low = dc->taRuns.low;
+	T->high = dc->taRuns.high;
+	T->paramLow = T->regionLow = ~0u;
+	T->paramHigh = T->regionHigh = 0;
+	uint32_t next = T->regs[PVR_TA_NEXT_OPB >> 2] & 0xFFFFFC;
+	T->low = next < T->low ? next : T->low;
+	T->high = next + 128 > T->high ? next + 128 : T->high;
+	taSpan(dc, T);
+	T->feeding = true;
+}
+
+static void taQueue(struct DcTaThread* T, unsigned kind, const void* block, size_t size) {
+	if (T->queued - __atomic_load_n(&T->done, __ATOMIC_ACQUIRE) >= TA_QUEUE) {
+		taWait(T, T->queued - TA_QUEUE / 2);
+	}
+	memcpy(T->blocks[T->queued & (TA_QUEUE - 1)], block, size);
+	T->kinds[T->queued & (TA_QUEUE - 1)] = (uint8_t) kind;
+	++T->queued;
+	if (T->queued - T->published >= TA_PUBLISH) {
+		taPublish(T);
+	}
+}
+
+// A register the accelerator or a scene goes by written
+static void dcTaReg(struct DC* dc, uint32_t r, uint32_t v) {
+	struct DcTaThread* T = dc->taThread;
+	if (!T || dc->holly.pvr[r >> 2] == v) {
+		return;
+	}
+	if (!T->feeding) {
+		T->regs[r >> 2] = v;
+		return;
+	}
+	taQueue(T, TA_REG, (const uint32_t[2]) { r, v }, 8);
+	dc->holly.pvr[r >> 2] = v;
+	taSpan(dc, T);
+}
+
+// Where the cycle's lists' first blocks are, for a render to find it by
+static void taCycleSpan(struct DC* dc, struct TaCycle* C) {
+	const struct Holly* H = &dc->holly;
+	uint32_t base = HOLLY_PVR(H, PVR_TA_OL_BASE) & 0xFFFFFC, clip = HOLLY_PVR(H, PVR_TA_GLOB_TILE_CLIP), words = 0;
+	for (unsigned l = 0; l <= TA_LIST_PUNCH_THROUGH; ++l) {
+		unsigned code = (HOLLY_PVR(H, PVR_TA_ALLOC_CTRL) >> (4 * l)) & 3;
+		words += code ? 4u << code : 0;
+	}
+	uint32_t end = base + 4 * words * ((clip & 0x3F) + 1) * (((clip >> 16) & 0xF) + 1);
+	C->low = base < C->low ? base : C->low;
+	C->high = end > C->high ? end : C->high;
+}
+
+static void dcTaStrobe(struct DC* dc, uint32_t r) {
+	struct DcTaThread* T = dc->taThread;
+	if (T && r == PVR_TA_LIST_INIT) {
+		T->cycle = (T->cycle + 1) % TA_CYCLES;
+		struct TaCycle* C = &T->cycles[T->cycle];
+		C->count = 0;
+		memset(C->seen, 0, sizeof(C->seen));
+		C->low = ~0u;
+		C->high = 0;
+		C->odd = false;
+	}
+	if (T && r != PVR_SOFTRESET) {
+		taCycleSpan(dc, &T->cycles[T->cycle]);
+	}
+	if (!T || !T->feeding) {
+		hollyTaStrobe(&dc->holly, r);
+		return;
+	}
+	taQueue(T, TA_STROBE, &r, 4);
+	T->list = TA_LIST_NONE;
+	T->half = false;
+}
+
+// A texture a polygon names, into the cycle's
+static void taTexture(struct TaCycle* C, uint32_t tsp, uint32_t tcw) {
+	uint32_t key = tsp & 0x3F, at = (tcw * 0x9E3779B1u + key * 0x85EBCA6Bu) >> 20;
+	for (; C->seen[at]; at = (at + 1) & (TA_SEEN - 1)) {
+		const uint32_t* t = C->textures[C->seen[at] - 1];
+		if (t[1] == tcw && (t[0] & 0x3F) == key) {
+			return;
+		}
+	}
+	if (C->count == TA_TEXTURES) {
+		C->odd = true;
+		return;
+	}
+	C->textures[C->count][0] = tsp;
+	C->textures[C->count][1] = tcw;
+	C->seen[at] = (uint16_t) ++C->count;
+}
+
+static bool dcTaFeed(struct DC* dc, const uint32_t* block) {
+	struct DcTaThread* T = dc->taThread;
+	if (!T->feeding) {
+		taFeedBegin(dc, T);
+	}
+	taQueue(T, TA_BLOCK, block, 32);
+	// what hollyTaParameter() does with it, as far as the lists' ends need
+	uint32_t pcw = block[0];
+	if (!T->half && (pcw >> 29 == 4 || pcw >> 29 == 5) && (pcw & 8)) {
+		struct TaCycle* C = &T->cycles[T->cycle];
+		if (block[2] != C->textures[TA_TEXTURES][0] || block[3] != C->textures[TA_TEXTURES][1] || !C->count) {
+			C->textures[TA_TEXTURES][0] = block[2];  // (the last one's)
+			C->textures[TA_TEXTURES][1] = block[3];
+			taTexture(C, block[2], block[3]);
+		}
+		if (pcw & 0x40) {
+			taTexture(C, block[4], block[5]);
+		}
+	}
+	if (T->half) {
+		T->half = false;
+		pcw = T->first;
+	} else if (taLongOf(T->list, T->kind, T->pcw, pcw)) {
+		T->half = true;
+		T->first = pcw;
+		return true;
+	}
+	switch (pcw >> 29) {
+	case 0: {
+		unsigned list = T->list == TA_LIST_NONE ? (pcw >> 24) & 7 : T->list;
+		T->list = TA_LIST_NONE;
+		if (list <= TA_LIST_PUNCH_THROUGH) {
+			hollyRaise(&dc->holly, taListEnd[list]);
+		}
+		break;
+	}
+	case 2:
+		T->cycles[T->cycle].odd = true;
+		T->list = T->list == TA_LIST_NONE ? (pcw >> 24) & 7 : T->list;
+		break;
+	case 4:
+	case 5:
+		T->list = T->list == TA_LIST_NONE ? (pcw >> 24) & 7 : T->list;
+		T->pcw = pcw;
+		T->kind = T->list == TA_LIST_OPAQUE_MODIFIER || T->list == TA_LIST_TRANSLUCENT_MODIFIER ? TA_VERTEX_VOLUME
+		          : pcw >> 29 == 5 ? TA_VERTEX_SPRITE : TA_VERTEX_POLYGON;
+		break;
+	}
+	return true;
+}
+
+// The video RAM's byte at at (a 64-bit path offset) written by the CPU's side: whether the runs must be
+// told, the thread done
+static inline bool dcTaWritten(struct DC* dc, uint32_t at) {
+	struct DcTaThread* T = dc->taThread;
+	if (T->feeding) {
+		uint32_t a = ((at >> 1) & 0x3FFFFC) | ((at & 4) << 20) | (at & 0x800000);
+		if ((a < T->low || a > T->high) &&
+		    (T->scene <= __atomic_load_n(&T->done, __ATOMIC_ACQUIRE) || ((a < T->paramLow || a > T->paramHigh) && (a < T->regionLow || a > T->regionHigh)))) {
+			return false;
+		}
+		dcTaSync(dc);
+	}
+	return true;
+}
+
+// The registers the thread changed back where a state has them; the thread's from there
+static void dcTaRegsBack(struct DC* dc) {
+	struct DcTaThread* T = dc->taThread;
+	if (T) {
+		dcTaSync(dc);
+		HOLLY_PVR(&dc->holly, PVR_TA_NEXT_OPB) = T->regs[PVR_TA_NEXT_OPB >> 2];
+		HOLLY_PVR(&dc->holly, PVR_TA_ITP_CURRENT) = T->regs[PVR_TA_ITP_CURRENT >> 2];
+		memcpy(&HOLLY_PVR(&dc->holly, PVR_TA_OL_POINTERS), &T->regs[PVR_TA_OL_POINTERS >> 2], 4 * HOLLY_TILES);
+	}
+}
+
+static void dcTaRegsTaken(struct DC* dc) {
+	struct DcTaThread* T = dc->taThread;
+	if (T) {
+		memcpy(T->regs, dc->holly.pvr, sizeof(T->regs));
+		for (unsigned i = 0; i < TA_CYCLES; ++i) {
+			T->cycles[i].odd = true;  // (what a state's polygons named isn't known)
+		}
+	}
+}
+
+// A render whose scene can be made later: dc->late set up. Its region array names each tile once at the
+// most, tiles' lists in one cycle's blocks.
+static bool dcTaLate(struct DC* dc) {
+	struct DcTaThread* T = dc->taThread;
+	const struct Holly* H = &dc->holly;
+	if (!T || H->vramB || (HOLLY_PVR(H, PVR_FB_W_SOF1) & 0x01000000)) {
+		return false;
+	}
+	uint32_t first = HOLLY_PVR(H, PVR_REGION_BASE) & 0xFFFFFC, region = first;
+	bool type2 = HOLLY_PVR(H, PVR_FPU_PARAM_CFG) & (1u << 21), last = false;
+	unsigned most[2] = { 0, 0 };
+	uint32_t low = ~0u, high = 0;
+	for (unsigned n = 0; !last; ++n) {
+		if (n == 2 * HOLLY_TILES) {
+			return false;
+		}
+		uint32_t control = taRead(H, region);
+		unsigned tx = (control >> 2) & 63, ty = (control >> 8) & 63;
+		most[0] = tx > most[0] ? tx : most[0];
+		most[1] = ty > most[1] ? ty : most[1];
+		for (unsigned slot = 0; slot < (type2 ? 5 : 4); ++slot) {
+			uint32_t pointer = taRead(H, region + 4 + 4 * slot);
+			if (!(pointer & 0x80000000)) {
+				pointer &= 0xFFFFFC;
+				low = pointer < low ? pointer : low;
+				high = pointer > high ? pointer : high;
+			}
+		}
+		region += type2 ? 24 : 20;
+		last = control & 0x80000000;
+	}
+	struct TaCycle* C = NULL;
+	for (unsigned i = 0; i < TA_CYCLES && !C; ++i) {
+		struct TaCycle* N = &T->cycles[(T->cycle + TA_CYCLES - i) % TA_CYCLES];
+		if (low >= N->low && high < N->high) {
+			C = N;
+		}
+	}
+	if (!C || C->odd) {
+		return false;
+	}
+	// the background's texture
+	uint32_t tag = HOLLY_PVR(H, PVR_ISP_BACKGND_T), at = (HOLLY_PVR(H, PVR_PARAM_BASE) & 0xF00000) + ((tag >> 3) & 0x1FFFFF) * 4;
+	if (taRead(H, at) & (1u << 25)) {
+		taTexture(C, taRead(H, at + 4), taRead(H, at + 8));
+		if ((tag >> 27) & 1) {
+			taTexture(C, taRead(H, at + 12), taRead(H, at + 16));
+		}
+	}
+	if (!T->feeding) {
+		taFeedBegin(dc, T);
+	}
+	T->regionLow = first < T->regionLow ? first : T->regionLow;
+	T->regionHigh = region > T->regionHigh ? region : T->regionHigh;
+	dc->late.on = true;
+	dc->late.width = (most[0] + 1) * CORE_TILE;
+	dc->late.height = (most[1] + 1) * CORE_TILE;
+	dc->late.textures = (const uint32_t(*)[2]) C->textures;
+	dc->late.textureCount = C->count;
+	return true;
+}
+
+void dcSceneInto(struct DC* dc, struct HollyScene* into, void (*ready)(void* user, struct HollyScene* into), void* user) {
+	struct TaSceneInto to = { into, ready, user };
+	taQueue(dc->taThread, TA_SCENE, &to, sizeof(to));
+	dc->taThread->scene = dc->taThread->queued;
+	taPublish(dc->taThread);
+}
+
+bool dcSetTaThread(struct DC* dc, bool on) {
+	struct DcTaThread* T = dc->taThread;
+	if (on == (T != NULL)) {
+		return true;
+	}
+	if (!on) {
+		dcTaRegsBack(dc);
+		dc->taRegs = dc->holly.pvr;
+		pthread_mutex_lock(&T->lock);
+		T->quit = true;
+		pthread_cond_signal(&T->given);
+		pthread_mutex_unlock(&T->lock);
+		pthread_join(T->thread, NULL);
+		dc->taThread = NULL;
+	} else {
+		T = calloc(1, sizeof(*T));
+		if (!T) {
+			return false;
+		}
+		T->blocks = malloc(TA_QUEUE * sizeof(*T->blocks));
+		pthread_mutex_init(&T->lock, NULL);
+		pthread_cond_init(&T->given, NULL);
+		pthread_cond_init(&T->taken, NULL);
+		dc->taThread = T;
+		if (T->blocks && !pthread_create(&T->thread, NULL, taWork, dc)) {
+			dc->taRegs = T->regs;
+			dcTaRegsTaken(dc);
+			return true;
+		}
+		dc->taThread = NULL;
+	}
+	pthread_mutex_destroy(&T->lock);
+	pthread_cond_destroy(&T->given);
+	pthread_cond_destroy(&T->taken);
+	free(T->blocks);
+	free(T);
+	return !on;
+}
+
+#else
+
+static void dcTaRaise(struct DC* dc, unsigned source) {
+	hollyRaise(&dc->holly, source);
+}
+static void dcTaSync(struct DC* dc) {
+	(void) dc;
+}
+static bool dcTaFeed(struct DC* dc, const uint32_t* block) {
+	(void) dc;
+	(void) block;
+	return false;
+}
+static void dcTaReg(struct DC* dc, uint32_t r, uint32_t v) {
+	(void) dc;
+	(void) r;
+	(void) v;
+}
+static void dcTaStrobe(struct DC* dc, uint32_t r) {
+	hollyTaStrobe(&dc->holly, r);
+}
+static void dcTaRegsBack(struct DC* dc) {
+	(void) dc;
+}
+static void dcTaRegsTaken(struct DC* dc) {
+	(void) dc;
+}
+static bool dcTaLate(struct DC* dc) {
+	(void) dc;
+	return false;
+}
+void dcSceneInto(struct DC* dc, struct HollyScene* into, void (*ready)(void* user, struct HollyScene* into), void* user) {
+	(void) dc;
+	(void) into;
+	(void) ready;
+	(void) user;
+}
+static inline bool dcTaWritten(struct DC* dc, uint32_t at) {
+	(void) dc;
+	(void) at;
+	return true;
+}
+bool dcSetTaThread(struct DC* dc, bool on) {
+	(void) dc;
+	return !on;
+}
+
+#endif

@@ -162,7 +162,7 @@ static bool coreCulled(const struct Holly* H, uint32_t isp, double det, bool rev
 	}
 	unsigned mode = (isp >> 27) & 3;
 	double facing = reverse ? -det : det;
-	if (mode && coreAbs(det) < coreAbs(taFloat(HOLLY_PVR(H, PVR_FPU_CULL_VAL)))) {
+	if (mode && coreAbs(det) < coreAbs(taFloat(HOLLY_TPVR(H, PVR_FPU_CULL_VAL)))) {
 		return true;
 	}
 	return (mode == 2 && facing < 0) || (mode == 3 && facing > 0);
@@ -1055,8 +1055,8 @@ static void coreFlush(struct Holly* H, struct HollyCore* C, const struct CoreTil
 // ISP_BACKGND_T (bits 3-23 the parameters' address in words from PARAM_BASE, 0-2 the first vertex,
 // 24-26 the skip, 27 the shadow), at ISP_BACKGND_D's depth (its low four bits dropped).
 static int coreBackground(struct Holly* H, struct HollyCore* C) {
-	uint32_t tag = HOLLY_PVR(H, PVR_ISP_BACKGND_T), params = HOLLY_PVR(H, PVR_PARAM_BASE) & 0xF00000;
-	bool shadow = (tag >> 27) & 1, volumes = shadow && !(HOLLY_PVR(H, PVR_FPU_SHAD_SCALE) & 0x100);
+	uint32_t tag = HOLLY_TPVR(H, PVR_ISP_BACKGND_T), params = HOLLY_TPVR(H, PVR_PARAM_BASE) & 0xF00000;
+	bool shadow = (tag >> 27) & 1, volumes = shadow && !(HOLLY_TPVR(H, PVR_FPU_SHAD_SCALE) & 0x100);
 	unsigned skip = (tag >> 24) & 7, vertexWords = 3 + skip * (volumes ? 2 : 1), first = tag & 7;
 	unsigned index[3] = { first, first + 1, first + 2 };
 	return coreSetup(H, C, params + ((tag >> 3) & 0x1FFFFF) * 4, volumes ? 5 : 3, vertexWords, index, 3, false, shadow, volumes, TA_LIST_OPAQUE, true);
@@ -1073,8 +1073,8 @@ static void hollyRegions(const struct Holly* H, struct HollyCore* C) {
 	if (!H->vramB) {
 		return;
 	}
-	uint32_t region = HOLLY_PVR(H, PVR_REGION_BASE) & 0xFFFFFC;
-	unsigned step = HOLLY_PVR(H, PVR_FPU_PARAM_CFG) & (1u << 21) ? 24 : 20, most[2] = { 0, 0 }, count = 0;
+	uint32_t region = HOLLY_TPVR(H, PVR_REGION_BASE) & 0xFFFFFC;
+	unsigned step = HOLLY_TPVR(H, PVR_FPU_PARAM_CFG) & (1u << 21) ? 24 : 20, most[2] = { 0, 0 }, count = 0;
 	for (unsigned budget = (H->vramMask + 1) / 4 / CORE_PIXELS; budget; --budget) {
 		uint32_t control = taRegion(H, region);
 		unsigned tx = (control >> 2) & 63, ty = (control >> 8) & 63;
@@ -1479,10 +1479,10 @@ static void coreSceneOne(struct Holly* H, struct HollyCore* C, struct HollyScene
 // One of the lists (the region entries' slot-th pointer) from every tile, as coreList() walks a tile's,
 // each polygon once, then in the order the tile accelerator stored them
 static void coreSceneList(struct Holly* H, struct HollyCore* C, struct HollyScene* S, unsigned slot, unsigned list) {
-	uint32_t region = HOLLY_PVR(H, PVR_REGION_BASE) & 0xFFFFFC, params = HOLLY_PVR(H, PVR_PARAM_BASE) & 0xF00000;
-	bool type2 = HOLLY_PVR(H, PVR_FPU_PARAM_CFG) & (1u << 21);
+	uint32_t region = HOLLY_TPVR(H, PVR_REGION_BASE) & 0xFFFFFC, params = HOLLY_TPVR(H, PVR_PARAM_BASE) & 0xF00000;
+	bool type2 = HOLLY_TPVR(H, PVR_FPU_PARAM_CFG) & (1u << 21);
 	bool modifier = list == HOLLY_SCENE_OPAQUE_MODIFIER || list == HOLLY_SCENE_TRANSLUCENT_MODIFIER;
-	bool selection = !(HOLLY_PVR(H, PVR_FPU_SHAD_SCALE) & 0x100);
+	bool selection = !(HOLLY_TPVR(H, PVR_FPU_SHAD_SCALE) & 0x100);
 	uint32_t start = S->count;
 	S->first[list] = start;
 	if (S->seen) {
@@ -1551,8 +1551,8 @@ static bool coreSceneTaken(struct Holly* H, struct HollyCore* C, struct HollySce
 	// region array names again; the list's last if none
 	const struct HollyTaRun* M = &R->run[2 * slot + R->newest[slot]];
 	{
-		uint32_t region = HOLLY_PVR(H, PVR_REGION_BASE) & 0xFFFFFC;
-		bool type2 = HOLLY_PVR(H, PVR_FPU_PARAM_CFG) & (1u << 21), last = false;
+		uint32_t region = HOLLY_TPVR(H, PVR_REGION_BASE) & 0xFFFFFC;
+		bool type2 = HOLLY_TPVR(H, PVR_FPU_PARAM_CFG) & (1u << 21), last = false;
 		for (unsigned entries = 0; entries < HOLLY_TILES && !last; ++entries) {
 			uint32_t control = taRegion(H, region);
 			uint32_t pointer = (slot < 4 || type2) && !taRegionOthers(C, region, control) ? taRegion(H, region + 4 + 4 * slot) : 0x80000000;
@@ -1578,7 +1578,7 @@ static bool coreSceneTaken(struct Holly* H, struct HollyCore* C, struct HollySce
 			break;
 		}
 	}
-	bool selection = !(HOLLY_PVR(H, PVR_FPU_SHAD_SCALE) & 0x100);
+	bool selection = !(HOLLY_TPVR(H, PVR_FPU_SHAD_SCALE) & 0x100);
 	unsigned why = !M->usable ? HOLLY_WHY_SPOILED : M->open ? HOLLY_WHY_OPEN : M->selection != selection ? HOLLY_WHY_SELECTION : 99;
 	if (why == 99 && R->current >= 0) {
 		const struct HollyTaRun* N = &R->run[R->current];
@@ -1590,8 +1590,8 @@ static bool coreSceneTaken(struct Holly* H, struct HollyCore* C, struct HollySce
 		++R->why[why];
 		return false;
 	}
-	uint32_t region = HOLLY_PVR(H, PVR_REGION_BASE) & 0xFFFFFC;
-	bool type2 = HOLLY_PVR(H, PVR_FPU_PARAM_CFG) & (1u << 21), last = false;
+	uint32_t region = HOLLY_TPVR(H, PVR_REGION_BASE) & 0xFFFFFC;
+	bool type2 = HOLLY_TPVR(H, PVR_FPU_PARAM_CFG) & (1u << 21), last = false;
 	uint8_t named[HOLLY_TILES];
 	unsigned tiles = M->across * M->down;
 	memset(named, 0, tiles);
@@ -1624,7 +1624,7 @@ static bool coreSceneTaken(struct Holly* H, struct HollyCore* C, struct HollySce
 		}
 	}
 	static const unsigned array[4] = { 0, 1, 2, 3 };
-	uint32_t params = HOLLY_PVR(H, PVR_PARAM_BASE) & 0xF00000, start = S->count;
+	uint32_t params = HOLLY_TPVR(H, PVR_PARAM_BASE) & 0xF00000, start = S->count;
 	bool modifier = list == HOLLY_SCENE_OPAQUE_MODIFIER || list == HOLLY_SCENE_TRANSLUCENT_MODIFIER;
 	S->first[list] = start;
 	for (uint32_t i = 0; i < M->count; ++i) {
@@ -1685,8 +1685,8 @@ static void coreSceneListOf(struct Holly* H, struct HollyCore* C, struct HollySc
 // the background is there if a tile clears its depth; the translucent list is pre-sorted if a tile with
 // one says so (type 2 entries) or ISP_FEED_CFG does.
 static void hollyScene(struct Holly* H, struct HollyCore* C, struct HollyScene* S) {
-	uint32_t region = HOLLY_PVR(H, PVR_REGION_BASE) & 0xFFFFFC;
-	bool type2 = HOLLY_PVR(H, PVR_FPU_PARAM_CFG) & (1u << 21), clear = false, preSort = false;
+	uint32_t region = HOLLY_TPVR(H, PVR_REGION_BASE) & 0xFFFFFC;
+	bool type2 = HOLLY_TPVR(H, PVR_FPU_PARAM_CFG) & (1u << 21), clear = false, preSort = false;
 	unsigned most[2] = { 0, 0 };
 	S->count = 0;
 	hollyRegions(H, C);
@@ -1711,8 +1711,8 @@ static void hollyScene(struct Holly* H, struct HollyCore* C, struct HollyScene* 
 	}
 	S->width = (most[0] + 1) * CORE_TILE;
 	S->height = (most[1] + 1) * CORE_TILE;
-	S->preSort = type2 ? preSort : HOLLY_PVR(H, PVR_ISP_FEED_CFG) & 1;
-	S->backgroundDepth = taFloat(HOLLY_PVR(H, PVR_ISP_BACKGND_D) & ~15u);
+	S->preSort = type2 ? preSort : HOLLY_TPVR(H, PVR_ISP_FEED_CFG) & 1;
+	S->backgroundDepth = taFloat(HOLLY_TPVR(H, PVR_ISP_BACKGND_D) & ~15u);
 	S->first[HOLLY_SCENE_BACKGROUND] = 0;
 	C->count = 0;
 	if (clear && coreBackground(H, C) == 0) {

@@ -18,6 +18,7 @@
 #include <time.h>
 
 #ifdef ARQ_DC_GPU
+#include "gfx-egl.h"
 #include "gfx-gl.h"
 #include "gfx-vulkan.h"
 #include "gpu/gpu.h"
@@ -154,6 +155,7 @@ static bool addImage(void) {
 #define CHOICES(...) { __VA_ARGS__, { NULL, NULL } }
 static struct retro_core_option_v2_category categories[] = {
 	{ "system", "System", "The console's region and TV standard, and how the CPU is emulated." },
+	{ "system_performance", "System: Performance", "How the emulation uses the host's processor cores." },
 	{ "video", "Video", "The renderer, the video cable and the VMU's screen." },
 	{ "input", "Input", "What is in the controllers' sockets." },
 	{ "media", "Media and Saves", "The VMUs' files." },
@@ -188,6 +190,12 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 	{ "arq_dc_cpu", "CPU Emulation", NULL,
 		"The recompiler is much faster; the interpreter is there for checking a problem. Applies on Restart.",
 		NULL, "system", CHOICES({ "Recompiler", NULL }, { "Interpreter", NULL }), "Recompiler" },
+	{ "arq_dc_gl_thread", "OpenGL Renderer Thread", NULL,
+		"OpenGL. On: the renderer draws on a thread and OpenGL context of its own beside the emulation, sharing the "
+		"frontend's where its EGL allows, which is faster with a core to spare. Off: it draws in the frontend's own "
+		"context, on the emulation's thread, for a frontend whose shared contexts misbehave. Applies when a game next "
+		"starts.",
+		NULL, "system_performance", CHOICES({ "Off", NULL }, { "On", NULL }), "On" },
 	{ "arq_dc_renderer", "Renderer", NULL,
 		"Auto draws on the GPU with whatever the frontend draws with (Vulkan or OpenGL), else on the CPU. Software "
 		"draws on the CPU. Vulkan and OpenGL draw on the GPU, at the Resolution below, and leave the CPU much "
@@ -284,6 +292,8 @@ static bool showOptions(void) {
 	environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &filtering);
 	struct retro_core_option_display shading = { "arq_dc_shading", !optionIs(environ_cb, "arq_dc_renderer", "Software") };
 	environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &shading);
+	struct retro_core_option_display thread = { "arq_dc_gl_thread", !optionIs(environ_cb, "arq_dc_renderer", "Software") && !optionIs(environ_cb, "arq_dc_renderer", "Vulkan") };
+	environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &thread);
 	return true;
 }
 
@@ -312,6 +322,28 @@ static void* glProc(const char* name) {
 	return (void*) hw.get_proc_address(name);
 }
 
+// With OpenGL Renderer Thread, the context the renderer draws in on its thread, sharing the frontend's
+// objects (gfx-egl.h)
+static struct GfxEgl* egl;
+
+static struct GfxGlOptions glOptions(void) {
+	return (struct GfxGlOptions) { .getProcAddress = glProc, .log = gfxSaid, .cacheDirectory = cacheDir[0] ? cacheDir : NULL, .zeroToOne = true };
+}
+
+static GfxDevice* threadMake(void* user, char* error, size_t errorSize) {
+	(void) user;
+	const struct GfxGlOptions options = glOptions();
+	return gfxEglDevice(egl, &options, error, errorSize);
+}
+
+static void threadDrop(void* user, GfxDevice* made) {
+	(void) user;
+	gfxDestroy(made);
+	gfxEglRelease(egl);
+}
+
+static const struct GfxHost threadHost = { .make = threadMake, .drop = threadDrop };
+
 static void gpuStop(void) {
 	if (dc) {
 		dcSetRenderer(dc, NULL, NULL);
@@ -322,6 +354,8 @@ static void gpuStop(void) {
 		gfxDestroy(device);
 	}
 	device = NULL;
+	gfxEglDestroy(egl);
+	egl = NULL;
 }
 
 // The renderer on the device the frontend's context gave, or why there's none (the CPU's renders are
@@ -329,7 +363,21 @@ static void gpuStop(void) {
 static void gpuStart(GfxDevice* made, const char* error) {
 	char why[256] = "";
 	device = made;
-	gpu = made ? gpuCreate(made, scale, why, sizeof(why)) : NULL;
+	gpu = NULL;
+	if (made && gfxCaps(made)->gl && !optionIs(environ_cb, "arq_dc_gl_thread", "Off")) {
+		egl = gfxEglCreateShared(glProc, why, sizeof(why));
+		gpu = egl ? gpuCreateThreaded(&threadHost, made, scale, why, sizeof(why)) : NULL;
+		if (!gpu) {
+			gfxEglDestroy(egl);
+			egl = NULL;
+			if (log_cb) {
+				log_cb(RETRO_LOG_INFO, "arqDC: no OpenGL context for a renderer thread: %s\n", why);
+			}
+		}
+	}
+	if (made && !gpu) {
+		gpu = gpuCreate(made, scale, why, sizeof(why));
+	}
 	if (!gpu) {
 		if (log_cb) {
 			log_cb(RETRO_LOG_ERROR, "arqDC: GPU renderer: %s; the software renderer draws\n", made ? why : error);
@@ -337,19 +385,20 @@ static void gpuStart(GfxDevice* made, const char* error) {
 		return;
 	}
 	if (log_cb) {
-		log_cb(RETRO_LOG_INFO, "arqDC: GPU renderer on %s, at %dx\n", gfxCaps(made)->renderer, scale);
+		log_cb(RETRO_LOG_INFO, "arqDC: GPU renderer on %s, at %dx%s\n", gfxCaps(made)->renderer, scale, egl ? ", on a thread of its own" : "");
 	}
 	gpuSetFastFiltering(gpu, fastGpuOption("arq_dc_texture_filtering"));
 	gpuSetFastShading(gpu, fastGpuOption("arq_dc_shading"));
 	if (dc) {
 		dcSetRenderer(dc, gpuRender, gpu);
+		dcSetRendererLate(dc, egl != NULL);
 	}
 }
 
 static void glReset(void) {
 	char error[256] = "";
 	gpuStop();
-	const struct GfxGlOptions options = { .getProcAddress = glProc, .log = gfxSaid, .cacheDirectory = cacheDir[0] ? cacheDir : NULL, .zeroToOne = true };
+	const struct GfxGlOptions options = glOptions();
 	gpuStart(gfxGlCreate(&options, error, sizeof(error)), error);
 }
 
@@ -720,6 +769,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 	readOptions();
 	dc->cable = (uint8_t) cableOption();
 	dcSetLeanFloat(dc, !modeIs("Exact"));
+	dcSetTaThread(dc, modeIs("Fast") && !getenv("ARQDC_NOTATHREAD"));
 	if (!optionIs(environ_cb, "arq_dc_cpu", "Interpreter") && !dcSetRecompiler(dc, true) && log_cb) {
 		log_cb(RETRO_LOG_INFO, "arqDC: no recompiler for this CPU; the interpreter runs the games\n");
 	}

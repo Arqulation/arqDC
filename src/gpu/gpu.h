@@ -25,12 +25,18 @@
 
 #include "dc.h"
 #include "gfx.h"
+#include "gfx-host.h"
 
 struct Gpu;
 
 // The renderer on a device, drawing at scale times the console's resolution (1 to 8), or NULL with the
 // reason in error.
 struct Gpu* gpuCreate(GfxDevice* device, int scale, char* error, size_t errorSize);
+// The same, drawing on a thread of its own beside the emulation: host makes the device there, a GL one that
+// shares its objects with show's context (gfx-egl.h), and takes it back there. show is the device the
+// frontend's picture is drawn with, on the thread that calls gpuShow(). The pictures are the same.
+struct Gpu* gpuCreateThreaded(const struct GfxHost* host, GfxDevice* show, int scale, char* error, size_t errorSize);
+// (on show's thread, with its context current)
 void gpuDestroy(struct Gpu* gpu);
 // Fast filtering: bilinear texels inside the texture blended by the GPU's own filter, with its own
 // rounding (a step off now and then) instead of the console's exact arithmetic. Off at first.

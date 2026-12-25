@@ -25,6 +25,10 @@
 //   HOLLY_VRAM_WRITTEN(H, at)  Holly wrote the video RAM's byte at at (a 64-bit path offset): textures
 //                         and the frame buffer through the tile accelerator's paths, the renderer's pixels
 //   HOLLY_TA_RUNS(H)      the machine's struct HollyTaRuns (holly.h), or NULL to keep none
+//   HOLLY_TA_FEED(H, b)   whether something else takes the FIFO's 32 bytes b (ta-thread.inc);
+//                         HOLLY_TA_SYNC(H) waits for it, HOLLY_TA_RAISE(H, s) is its interrupts,
+//                         HOLLY_TA_REG(H, r, v) says a register it or a scene goes by was written,
+//                         HOLLY_TA_STROBE(H, r) one that starts it over, HOLLY_TA_REGS(H) its registers
 // and calls hollyReset() at power-on, hollyEvents() when HOLLY_NOW() reaches H->nextEvent, and
 // hollySbRead/Write() and hollyPvrRead/Write() for the registers (32-bit accesses; the machine answers
 // for addresses these say they don't know).
@@ -36,6 +40,14 @@
 #endif
 #ifndef HOLLY_VRAM_WRITTEN
 #define HOLLY_VRAM_WRITTEN(H, at) ((void) 0)
+#endif
+#ifndef HOLLY_TA_FEED
+#define HOLLY_TA_FEED(H, block) false
+#define HOLLY_TA_SYNC(H) ((void) 0)
+#define HOLLY_TA_REG(H, r, v) ((void) 0)
+#define HOLLY_TA_STROBE(H, r) hollyTaStrobe(H, r)
+#define HOLLY_TA_REGS(H) ((H)->pvr)
+#define HOLLY_TA_RAISE(H, source) hollyRaise(H, source)
 #endif
 #ifndef HOLLY_TA_RUNS
 #define HOLLY_TA_RUNS(H) ((struct HollyTaRuns*) NULL)
@@ -100,6 +112,8 @@ enum {
 
 #define HOLLY_SB(H, r) ((H)->sb[(r) >> 2])
 #define HOLLY_PVR(H, r) ((H)->pvr[(r) >> 2])
+// The same as the tile accelerator and a scene's walk see them (the thread they may be on has its own)
+#define HOLLY_TPVR(H, r) (HOLLY_TA_REGS(H)[(r) >> 2])
 
 // ---- The video RAM
 
@@ -731,6 +745,11 @@ static bool hollySbWrite(struct Holly* H, uint32_t r, uint32_t v) {
 
 // r is the offset from H'005F8000, a word's.
 static bool hollyPvrRead(struct Holly* H, uint32_t r, uint32_t* v) {
+	if (r == PVR_TA_NEXT_OPB || r == PVR_TA_ITP_CURRENT || (r >= PVR_TA_OL_POINTERS && r < PVR_TA_OL_POINTERS + 4 * HOLLY_TILES)) {
+		HOLLY_TA_SYNC(H);
+		*v = HOLLY_TPVR(H, r);
+		return true;
+	}
 	switch (r) {
 	case PVR_SPG_STATUS: *v = hollySpgStatus(H); return true;
 	case PVR_STARTRENDER: *v = 0; return true;
@@ -739,7 +758,20 @@ static bool hollyPvrRead(struct Holly* H, uint32_t r, uint32_t* v) {
 	return true;
 }
 
+// SOFTRESET's bit 0, TA_LIST_INIT's or TA_LIST_CONT's strobe
+static void hollyTaStrobe(struct Holly* H, uint32_t r) {
+	if (r == PVR_SOFTRESET) {
+		hollyTaReset(H);
+	} else {
+		hollyTaInit(H, r == PVR_TA_LIST_CONT);
+	}
+}
+
 static bool hollyPvrWrite(struct Holly* H, uint32_t r, uint32_t v) {
+	if (r == PVR_PARAM_BASE || r == PVR_REGION_BASE || (r >= PVR_FPU_SHAD_SCALE && r <= PVR_ISP_FEED_CFG) ||
+	    (r >= PVR_TA_OL_BASE && r <= PVR_TA_ALLOC_CTRL && r != PVR_TA_NEXT_OPB && r != PVR_TA_ITP_CURRENT) || r == PVR_TA_NEXT_OPB_INIT) {
+		HOLLY_TA_REG(H, r, v);
+	}
 	switch (r) {
 	case PVR_ID:
 	case PVR_REVISION:
@@ -758,14 +790,14 @@ static bool hollyPvrWrite(struct Holly* H, uint32_t r, uint32_t v) {
 		// bit 0 resets the tile accelerator (bit 1 the renderer, which keeps nothing between renders)
 		H->pvr[r >> 2] = v & 7;
 		if (v & 1) {
-			hollyTaReset(H);
+			HOLLY_TA_STROBE(H, r);
 		}
 		return true;
 	case PVR_TA_LIST_INIT:
 		// a strobe: it reads 0 again at once (the NAOMI 2's BIOS checks it has)
 		H->pvr[r >> 2] = 0;
 		if (v & 0x80000000) {
-			hollyTaInit(H, false);
+			HOLLY_TA_STROBE(H, r);
 		}
 		return true;
 	case PVR_TA_YUV_TEX_BASE:
@@ -777,7 +809,7 @@ static bool hollyPvrWrite(struct Holly* H, uint32_t r, uint32_t v) {
 	case PVR_TA_LIST_CONT:
 		H->pvr[r >> 2] = v & 0x80000000;
 		if (v & 0x80000000) {
-			hollyTaInit(H, true);
+			HOLLY_TA_STROBE(H, r);
 		}
 		return true;
 	case PVR_SPG_LOAD:

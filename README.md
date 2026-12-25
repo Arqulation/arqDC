@@ -90,6 +90,10 @@ faster, a hair different in the last bits, with no exception flags; double preci
 adds the GPU's own texture filtering and shading (Video: Texture Filtering and Shading, whose Auto
 follows the Mode). The recompiler and the interpreter give the same bits in each (`dcrun --lean-float`,
 `--fast-gpu`, `--fast-shading`).
+Fast also runs the tile accelerator, and the walk that makes a render's polygons, on a thread of their
+own (`src/holly/ta-thread.inc`, `dcrun --ta-thread`). Whatever reads their results waits for them, so a
+game plays the same every time; only the accelerator's error interrupts come later, and a game that reads
+its lists from video RAM as they are made may find them unfinished.
 
 Some of arqGBA's mechanisms have nothing to do on the Dreamcast and are left out:
 
@@ -122,9 +126,13 @@ that softens interlaced flicker (SCALER_CTL above 0x400 with Y_COEFF), and a pic
 height is interpolated where the console repeats lines. `docs/PLAN.md` lists what isn't in yet.
 
 In the libretro core, Video: Renderer picks Auto (the default: the GPU, with whatever the frontend
-draws with), Software, Vulkan or OpenGL, and Resolution the scale; both apply when a game next starts. `dcrun --gpu vulkan` (or `gl`, on an EGL context with no window) draws
-with it headless, and `--scale n` sets the scale; `--shot` then saves the GPU's picture. CMake builds it
-with `-DARQ_DC_GPU=ON`, the default; it needs a C++ compiler for `gfx/`.
+draws with), Software, Vulkan or OpenGL, and Resolution the scale; both apply when a game next
+starts. On OpenGL the renderer draws on a thread and context of its own, sharing the frontend's,
+unless System: Performance: OpenGL Renderer Thread is Off or the frontend's EGL can't share; `gpu.c`
+gives it each render as a job with copies of what it needs, so the picture is the same either way.
+`dcrun --gpu vulkan` (or `gl`, on an EGL context with no window) draws with it headless, and
+`--scale n` sets the scale; `--shot` then saves the GPU's picture. CMake builds it with
+`-DARQ_DC_GPU=ON`, the default; it needs a C++ compiler for `gfx/`.
 
 ## The BIOS
 

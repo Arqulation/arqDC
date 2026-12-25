@@ -76,6 +76,19 @@ static uint64_t dcMapleDma(struct DC* dc);
 #define HOLLY_RENDER(H) dcRender(DC_OF_HOLLY(H))
 static void dcRender(struct DC* dc);
 static inline void dcVramWritten(struct DC* dc, uint32_t at);
+// The tile accelerator on a thread of its own (dcSetTaThread()): what it is given, waiting for it, and
+// the interrupts it raises
+static bool dcTaFeed(struct DC* dc, const uint32_t* block);
+static void dcTaSync(struct DC* dc);
+static void dcTaRaise(struct DC* dc, unsigned source);
+#define HOLLY_TA_FEED(H, block) (DC_OF_HOLLY(H)->taThread && dcTaFeed(DC_OF_HOLLY(H), block))
+#define HOLLY_TA_SYNC(H) dcTaSync(DC_OF_HOLLY(H))
+#define HOLLY_TA_RAISE(H, source) dcTaRaise(DC_OF_HOLLY(H), source)
+static void dcTaReg(struct DC* dc, uint32_t r, uint32_t v);
+static void dcTaStrobe(struct DC* dc, uint32_t r);
+#define HOLLY_TA_REG(H, r, v) dcTaReg(DC_OF_HOLLY(H), r, v)
+#define HOLLY_TA_STROBE(H, r) dcTaStrobe(DC_OF_HOLLY(H), r)
+#define HOLLY_TA_REGS(H) (DC_OF_HOLLY(H)->taRegs)
 #define HOLLY_VRAM_WRITTEN(H, at) dcVramWritten(DC_OF_HOLLY(H), at)
 #define HOLLY_TA_RUNS(H) (&DC_OF_HOLLY(H)->taRuns)
 #define HOLLY_GD_DMA(H) dcGdDma(DC_OF_HOLLY(H))
@@ -83,13 +96,16 @@ static void dcGdDma(struct DC* dc);
 #define HOLLY_G2_DMA(H, c) dcG2Dma(DC_OF_HOLLY(H), c)
 static uint64_t dcG2Dma(struct DC* dc, unsigned channel);
 #include "holly/holly.inc"
+#include "holly/ta-thread.inc"
 
 // The video RAM's byte at at (a 64-bit path offset) written: the textures a renderer on the GPU made from
 // its page go, and so does a tile accelerator's run whose lists it is in
 static inline void dcVramWritten(struct DC* dc, uint32_t at) {
 	at &= dc->holly.vramMask;
 	dc->core.written[at >> 12] = dc->core.renders;
-	hollyTaRunsWritten(&dc->taRuns, at);
+	if (!dc->taThread || dcTaWritten(dc, at)) {
+		hollyTaRunsWritten(&dc->taRuns, at);
+	}
 }
 #define AICA_NOW(A) (DC_OF_AICA(A)->cpu.cycles)
 #define AICA_HZ DC_CPU_HZ
@@ -895,6 +911,7 @@ struct DC* dcCreate(void) {
 		dc->ramMask = DC_RAM_SIZE - 1;
 		dc->holly.vramMask = HOLLY_VRAM_SIZE - 1;
 		aicaSetRamSize(&dc->aica, 2 << 20);
+		dc->taRegs = dc->holly.pvr;
 		dc->taRuns.current = -1;
 		dc->taRuns.walk = getenv("ARQDC_SCENEWALK") != NULL;
 		dc->taRuns.check = getenv("ARQDC_SCENECHECK") != NULL;
@@ -1018,6 +1035,7 @@ uint8_t* dcEeprom(struct DC* dc, int which, bool* changed) {
 
 void dcDestroy(struct DC* dc) {
 	if (dc) {
+		dcSetTaThread(dc, false);
 		jitDeinit(dc);
 		aicaJitDestroy(dc->armJit);
 		aicaDspJitDestroy(dc->dspJit);
@@ -1067,10 +1085,12 @@ bool dcLoadFlash(struct DC* dc, const uint8_t* data, size_t size) {
 // Power-on, or SB_SFRES's reset (which keeps the RAM)
 static void dcResetParts(struct DC* dc) {
 	dc->resetPending = false;
+	dcTaSync(dc);
 	sh4Reset(&dc->cpu);
 	aicaReset(&dc->aica);
 	aicaJitFlush(dc->armJit);  // (the sound RAM cleared)
 	hollyReset(&dc->holly);
+	dcTaRegsTaken(dc);
 	gdromReset(&dc->gdrom);
 	// the video RAM cleared: whatever a renderer made from it is gone
 	for (unsigned i = 0; i < HOLLY_VRAM_MAX >> 12; ++i) {
@@ -1144,6 +1164,7 @@ static const uint8_t* dcTake(const uint8_t* p, void* to, size_t size) {
 }
 
 void dcStateSave(const struct DC* dc, void* data) {
+	dcTaRegsBack((struct DC*) dc);
 	struct DCStateClocks clocks = { dc->frames, dc->limit, dc->nextEvent, dc->resetPending, dc->system, { 0 } };
 	uint8_t* p = dcPut(data, dcStateTag, sizeof(dcStateTag));
 	// (with the searches compiled code made counted in URC)
@@ -1212,6 +1233,7 @@ static void dcTakeRam(struct DC* dc, const uint8_t* from) {
 // Holly from a state: the video RAM's pages that change are copied, and a texture a renderer on the GPU
 // made from one goes.
 static void dcTakeHolly(struct DC* dc, const uint8_t* from) {
+	dcTaSync(dc);
 	const uint8_t* vram = from + offsetof(struct Holly, vram);
 	for (uint32_t page = 0; page < (dc->holly.vramMask + 1) >> 12; ++page) {
 		if (memcmp(dc->holly.vram + (page << 12), vram + (page << 12), 1u << 12)) {
@@ -1222,6 +1244,7 @@ static void dcTakeHolly(struct DC* dc, const uint8_t* from) {
 	uint8_t* vramB = dc->holly.vramB;
 	memcpy(&dc->holly, from, offsetof(struct Holly, vram));
 	dc->holly.vramB = vramB;
+	dcTaRegsTaken(dc);
 	hollyTaRunsDrop(&dc->taRuns);
 }
 
@@ -1932,6 +1955,14 @@ void dcFramebufferSpan(const struct DC* dc, unsigned field, uint32_t* first, uin
 // STARTRENDER: the frontend's renderer if it takes the render, else the CPU's
 static void dcRender(struct DC* dc) {
 	++dc->core.renders;
+	if (dc->renderer && dc->rendererLate && dcTaLate(dc)) {
+		bool given = dc->renderer(dc->rendererUser, dc);
+		dc->late.on = false;
+		if (given) {
+			return;
+		}
+	}
+	dcTaSync(dc);
 	if (dc->renderer) {
 		hollyScene(&dc->holly, &dc->core, &dc->scene);
 		if (dc->renderer(dc->rendererUser, dc)) {
@@ -1944,6 +1975,10 @@ static void dcRender(struct DC* dc) {
 void dcSetRenderer(struct DC* dc, bool (*draw)(void* user, struct DC* dc), void* user) {
 	dc->renderer = draw;
 	dc->rendererUser = user;
+}
+
+void dcSetRendererLate(struct DC* dc, bool on) {
+	dc->rendererLate = on;
 }
 
 void dcTextureLevel(const struct DC* dc, uint32_t tcw, uint32_t tsp, unsigned level, uint32_t* out, unsigned pitch) {

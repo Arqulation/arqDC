@@ -57,7 +57,7 @@ static inline bool taRegionMore(const struct Holly* H, const struct HollyCore* C
 	if (!C->second || (*region & 0x80000000)) {
 		return false;
 	}
-	*region = (HOLLY_PVR(H, PVR_REGION_BASE) & 0xFFFFFC) | 0x80000000;
+	*region = (HOLLY_TPVR(H, PVR_REGION_BASE) & 0xFFFFFC) | 0x80000000;
 	return true;
 }
 
@@ -158,7 +158,7 @@ static void taRunBegin(struct Holly* H, unsigned list, unsigned across, unsigned
 	unsigned at = 2 * list + R->newest[list];
 	struct HollyTaRun* M = &R->run[at];
 	M->open = M->usable = true;
-	M->selection = !(HOLLY_PVR(H, 0x074) & 0x100);  // FPU_SHAD_SCALE (core.inc)
+	M->selection = !(HOLLY_TPVR(H, 0x074) & 0x100);  // FPU_SHAD_SCALE (core.inc)
 	M->across = across;
 	M->down = down;
 	M->serial = ++R->serial;
@@ -276,7 +276,7 @@ static inline void taTileInto(uint8_t tiles[4], int x, int y) {
 static void taRunLayout(struct Holly* H, bool volumes, bool modifier) {
 	struct HollyTaRun* M = taRun(H);
 	if (M && M->usable) {
-		unsigned across = (HOLLY_PVR(H, PVR_TA_GLOB_TILE_CLIP) & 0x3F) + 1, down = ((HOLLY_PVR(H, PVR_TA_GLOB_TILE_CLIP) >> 16) & 0xF) + 1;
+		unsigned across = (HOLLY_TPVR(H, PVR_TA_GLOB_TILE_CLIP) & 0x3F) + 1, down = ((HOLLY_TPVR(H, PVR_TA_GLOB_TILE_CLIP) >> 16) & 0xF) + 1;
 		across = across > 40 ? 40 : across;
 		down = down > 15 ? 15 : down;
 		bool shadow = H->taPcw & 0x80;
@@ -309,8 +309,8 @@ static void hollyTaInit(struct Holly* H, bool carryOn) {
 	H->taTriangles = 0;
 	H->taVolume[0] = -1;
 	if (!carryOn) {
-		HOLLY_PVR(H, PVR_TA_NEXT_OPB) = HOLLY_PVR(H, PVR_TA_NEXT_OPB_INIT);
-		HOLLY_PVR(H, PVR_TA_ITP_CURRENT) = HOLLY_PVR(H, PVR_TA_ISP_BASE);
+		HOLLY_TPVR(H, PVR_TA_NEXT_OPB) = HOLLY_TPVR(H, PVR_TA_NEXT_OPB_INIT);
+		HOLLY_TPVR(H, PVR_TA_ITP_CURRENT) = HOLLY_TPVR(H, PVR_TA_ISP_BASE);
 	}
 }
 
@@ -318,7 +318,7 @@ static void hollyTaInit(struct Holly* H, bool carryOn) {
 
 // The tiles across and down (TA_GLOB_TILE_CLIP: the last tile's x in bits 0-5, y in 16-19)
 static void taTiles(const struct Holly* H, unsigned* across, unsigned* down) {
-	uint32_t clip = HOLLY_PVR(H, PVR_TA_GLOB_TILE_CLIP);
+	uint32_t clip = HOLLY_TPVR(H, PVR_TA_GLOB_TILE_CLIP);
 	*across = (clip & 0x3F) + 1;
 	*down = ((clip >> 16) & 0xF) + 1;
 	*across = *across > 40 ? 40 : *across;
@@ -327,7 +327,7 @@ static void taTiles(const struct Holly* H, unsigned* across, unsigned* down) {
 
 // A list's object pointer blocks in words (TA_ALLOC_CTRL: two bits a list, 0 for none, then 8, 16 or 32)
 static unsigned taBlockWords(const struct Holly* H, unsigned list) {
-	unsigned code = list <= TA_LIST_PUNCH_THROUGH ? (HOLLY_PVR(H, PVR_TA_ALLOC_CTRL) >> (4 * list)) & 3 : 0;
+	unsigned code = list <= TA_LIST_PUNCH_THROUGH ? (HOLLY_TPVR(H, PVR_TA_ALLOC_CTRL) >> (4 * list)) & 3 : 0;
 	return code ? 4u << code : 0;
 }
 
@@ -343,13 +343,13 @@ static void taBeginList(struct Holly* H, unsigned list) {
 	for (unsigned l = 0; l < list && l <= TA_LIST_PUNCH_THROUGH; ++l) {
 		before += taBlockWords(H, l);
 	}
-	uint32_t base = HOLLY_PVR(H, PVR_TA_OL_BASE) & 0xFFFFFC;
+	uint32_t base = HOLLY_TPVR(H, PVR_TA_OL_BASE) & 0xFFFFFC;
 	for (unsigned t = 0; t < across * down; ++t) {
 		H->taNext[t] = base + (before * across * down + size * t) * 4;
 		H->taPrev[t] = HOLLY_TA_NONE;
 		H->taSerial[t] = HOLLY_TA_NONE;
 		H->taRoom[t] = size ? size - 1 : HOLLY_TA_FULL;
-		HOLLY_PVR(H, PVR_TA_OL_POINTERS + 4 * t) = 0;
+		HOLLY_TPVR(H, PVR_TA_OL_POINTERS + 4 * t) = 0;
 	}
 	taRunBegin(H, list, across, down, 4 * size);
 }
@@ -372,9 +372,9 @@ static bool taEntry(struct Holly* H, struct HollyTaRun* M, unsigned t, uint32_t 
 	}
 	if (H->taRoom[t] == 0) {
 		// a new block: TA_NEXT_OPB moves up a block, or down with TA_ALLOC_CTRL's OPB_Mode (bit 20)
-		uint32_t size = 4 * taBlockWords(H, H->taList), block = HOLLY_PVR(H, PVR_TA_NEXT_OPB) & 0xFFFFFC;
-		uint32_t limit = HOLLY_PVR(H, PVR_TA_OL_LIMIT) & 0xFFFFFC;
-		bool downward = HOLLY_PVR(H, PVR_TA_ALLOC_CTRL) & 0x100000;
+		uint32_t size = 4 * taBlockWords(H, H->taList), block = HOLLY_TPVR(H, PVR_TA_NEXT_OPB) & 0xFFFFFC;
+		uint32_t limit = HOLLY_TPVR(H, PVR_TA_OL_LIMIT) & 0xFFFFFC;
+		bool downward = HOLLY_TPVR(H, PVR_TA_ALLOC_CTRL) & 0x100000;
 		block = downward ? block - size : block;
 		if (downward ? block < limit : block + size > limit) {
 			taWrite(H, H->taNext[t], 0xF0000000);  // the tile's list ends there
@@ -382,10 +382,10 @@ static bool taEntry(struct Holly* H, struct HollyTaRun* M, unsigned t, uint32_t 
 			if (M) {
 				M->ended[t] = 1;
 			}
-			hollyRaise(H, TA_ERROR_OL_LIMIT);
+			HOLLY_TA_RAISE(H, TA_ERROR_OL_LIMIT);
 			return false;
 		}
-		HOLLY_PVR(H, PVR_TA_NEXT_OPB) = downward ? block : block + size;
+		HOLLY_TPVR(H, PVR_TA_NEXT_OPB) = downward ? block : block + size;
 		taRunBlock(H, M, block, size);
 		taWrite(H, H->taNext[t], 0xE0000000 | block);
 		H->taNext[t] = block;
@@ -402,19 +402,20 @@ static bool taEntry(struct Holly* H, struct HollyTaRun* M, unsigned t, uint32_t 
 	H->taNext[t] += 4;
 	--H->taRoom[t];
 	H->taSerial[t] = H->taPolygons;
-	HOLLY_PVR(H, PVR_TA_OL_POINTERS + 4 * t) = 0x80000000 | (H->taNext[t] & 0xFFFFFC);
+	HOLLY_TPVR(H, PVR_TA_OL_POINTERS + 4 * t) = 0x80000000 | (H->taNext[t] & 0xFFFFFC);
 	return true;
 }
+
+static const uint16_t taListEnd[5] = { HOLLY_INT_OPAQUE, HOLLY_INT_OPAQUE_MODIFIER, HOLLY_INT_TRANSLUCENT, HOLLY_INT_TRANSLUCENT_MODIFIER, HOLLY_INT_PUNCH_THROUGH };
 
 // The end of a list: an end in every tile's object list, and the list's interrupt. An end with no list
 // open ends an empty list: its own control word names the list, as a first polygon's would, and the
 // list's interrupt comes all the same, with nothing written (a movie player sends an empty opaque list
 // each frame and waits for its interrupt before it frees the frame's buffer).
 static void taEndList(struct Holly* H, uint32_t pcw) {
-	static const uint16_t listEnd[5] = { HOLLY_INT_OPAQUE, HOLLY_INT_OPAQUE_MODIFIER, HOLLY_INT_TRANSLUCENT, HOLLY_INT_TRANSLUCENT_MODIFIER, HOLLY_INT_PUNCH_THROUGH };
 	if (H->taList == TA_LIST_NONE) {
 		if (((pcw >> 24) & 7) <= TA_LIST_PUNCH_THROUGH) {
-			hollyRaise(H, listEnd[(pcw >> 24) & 7]);
+			HOLLY_TA_RAISE(H, taListEnd[(pcw >> 24) & 7]);
 		}
 		return;
 	}
@@ -431,7 +432,7 @@ static void taEndList(struct Holly* H, uint32_t pcw) {
 	}
 	taRunStop(H, true);
 	if (H->taList <= TA_LIST_PUNCH_THROUGH) {
-		hollyRaise(H, listEnd[H->taList]);
+		HOLLY_TA_RAISE(H, taListEnd[H->taList]);
 	}
 	H->taList = TA_LIST_NONE;
 }
@@ -497,9 +498,9 @@ static void taBoxEntries(struct Holly* H, const int box[4], uint32_t entry, bool
 // it (words from the megabyte TA_ISP_BASE is in, as PARAM_BASE gives it to the renderer), or
 // HOLLY_TA_NONE when they would pass TA_ISP_LIMIT.
 static uint32_t taStore(struct Holly* H, const uint32_t* words, unsigned n) {
-	uint32_t at = HOLLY_PVR(H, PVR_TA_ITP_CURRENT) & 0xFFFFFC;
-	if (at + 4 * n > (HOLLY_PVR(H, PVR_TA_ISP_LIMIT) & 0xFFFFFC)) {
-		hollyRaise(H, TA_ERROR_ISP_LIMIT);
+	uint32_t at = HOLLY_TPVR(H, PVR_TA_ITP_CURRENT) & 0xFFFFFC;
+	if (at + 4 * n > (HOLLY_TPVR(H, PVR_TA_ISP_LIMIT) & 0xFFFFFC)) {
+		HOLLY_TA_RAISE(H, TA_ERROR_ISP_LIMIT);
 		return HOLLY_TA_NONE;
 	}
 	uint32_t in = at & 0x3FFFFC;
@@ -524,9 +525,9 @@ static uint32_t taStore(struct Holly* H, const uint32_t* words, unsigned n) {
 		M->paramLow = first < M->paramLow ? first : M->paramLow;
 		M->paramHigh = last > M->paramHigh ? last : M->paramHigh;
 	}
-	HOLLY_PVR(H, PVR_TA_ITP_CURRENT) = at + 4 * n;
+	HOLLY_TPVR(H, PVR_TA_ITP_CURRENT) = at + 4 * n;
 	++H->taPolygons;
-	return ((at - (HOLLY_PVR(H, PVR_TA_ISP_BASE) & 0xF00000)) >> 2) & 0x1FFFFF;
+	return ((at - (HOLLY_TPVR(H, PVR_TA_ISP_BASE) & 0xF00000)) >> 2) & 0x1FFFFF;
 }
 
 // A colour's channel from a float: 0 to 1 as 0 to 255, the fraction dropped. Clamped first (a NaN to
@@ -605,20 +606,24 @@ static void taGlobal(struct Holly* H, const uint32_t* p) {
 // Whether a parameter takes 64 bytes: polygon types 2 and 4 (intensity with an offset colour or two
 // volumes); vertices with floating colour and textured (types 5 and 6), textured with two volumes
 // (11-14), a sprite's, a modifier volume's.
-static bool taLong(const struct Holly* H, uint32_t pcw) {
-	unsigned type = pcw >> 29, list = H->taList == TA_LIST_NONE ? (pcw >> 24) & 7 : H->taList;
+static inline bool taLongOf(unsigned open, unsigned kind, uint32_t global, uint32_t pcw) {
+	unsigned type = pcw >> 29, list = open == TA_LIST_NONE ? (pcw >> 24) & 7 : open;
 	bool modifier = list == TA_LIST_OPAQUE_MODIFIER || list == TA_LIST_TRANSLUCENT_MODIFIER;
 	if (type == 4 && !modifier) {
 		unsigned colour = (pcw >> 4) & 3;
 		return colour == 2 && ((pcw & 0x40) || (pcw & 0xC) == 0xC);
 	}
-	if (type == 7 && H->taList != TA_LIST_NONE) {
-		if (H->taVertexKind != TA_VERTEX_POLYGON) {
+	if (type == 7 && open != TA_LIST_NONE) {
+		if (kind != TA_VERTEX_POLYGON) {
 			return true;
 		}
-		return (H->taPcw & 8) && (((H->taPcw >> 4) & 3) == 1 || (H->taPcw & 0x40));
+		return (global & 8) && (((global >> 4) & 3) == 1 || (global & 0x40));
 	}
 	return false;
+}
+
+static inline bool taLong(const struct Holly* H, uint32_t pcw) {
+	return taLongOf(H->taList, H->taVertexKind, H->taPcw, pcw);
 }
 
 // The strip's vertices taken so far, as one strip of at most six triangles: stored with the global
@@ -849,7 +854,7 @@ static void hollyTaParameter(struct Holly* H, const uint32_t* block) {
 		// a strip that didn't end: dropped, and the illegal parameter error
 		H->taCount = 0;
 		H->taTriangles = 0;
-		hollyRaise(H, TA_ERROR_ILLEGAL);
+		HOLLY_TA_RAISE(H, TA_ERROR_ILLEGAL);
 	}
 	switch (type) {
 	case 0: taEndList(H, pcw); return;
@@ -970,7 +975,7 @@ static void hollyTaInput(struct Holly* H, uint32_t a, const uint32_t* block) {
 		}
 	} else if (a & 0x00800000) {
 		taYuvInput(H, block);
-	} else {
+	} else if (!HOLLY_TA_FEED(H, block)) {
 		hollyTaParameter(H, block);
 	}
 }
