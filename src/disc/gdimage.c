@@ -6,6 +6,7 @@
 #include "disc/gdimage.h"
 
 #include <ctype.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,6 +38,22 @@ struct ImageTrack {
 
 enum { CHD_FRAME = 2448 };  // a .chd's frame: the sector's 2352 bytes and 96 of subchannel
 
+// A .chd's hunks read ahead of the machine, on a thread: decompressing one takes a handheld about as long
+// as a tenth of a frame, on the machine's thread while a game loads as it plays. The slots hold the hunks
+// after the last one taken (asked), up to ahead of them. chd_read() takes one caller at a time: the
+// thread's is reading (-1: none), and the machine's says so with held.
+enum { AHEAD_SLOTS = 6, AHEAD_MOST = 4 };
+struct Ahead {
+	pthread_t thread;
+	pthread_mutex_t lock;
+	pthread_cond_t wanted, read;
+	uint8_t* data[AHEAD_SLOTS];
+	int64_t number[AHEAD_SLOTS];  // -1: empty
+	int64_t asked, reading, failed;
+	int ahead;
+	bool on, held, quit;
+};
+
 struct GdImage {
 	struct GDROMToc toc;
 	struct ImageTrack tracks[99];
@@ -48,8 +65,9 @@ struct GdImage {
 	// a .chd, and the hunk read last
 	chd_file* chd;
 	uint8_t* hunk;
-	uint32_t hunkFrames;
+	uint32_t hunkFrames, hunks;
 	int64_t hunkNumber;
+	struct Ahead ahead;
 	// a CD read by Arqulators' disc library
 	struct Disc* cd;
 	uint32_t cdFrames;
@@ -120,10 +138,131 @@ static struct GdImage* dropImage(struct GdImage* g) {
 
 // ---- .chd
 
+static int aheadSlot(const struct Ahead* A, int64_t hunk) {
+	for (int i = 0; i < AHEAD_SLOTS; ++i) {
+		if (A->number[i] == hunk) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+// The next hunk to read, and a slot for it: one of those the machine isn't about to want
+static int64_t aheadNext(const struct GdImage* g, int* slot) {
+	const struct Ahead* A = &g->ahead;
+	int64_t last = A->asked + A->ahead;
+	for (int64_t h = A->asked + 1; A->asked >= 0 && h <= last && h < g->hunks; ++h) {
+		if (h == A->failed || aheadSlot(A, h) >= 0) {
+			continue;
+		}
+		for (int i = 0; i < AHEAD_SLOTS; ++i) {
+			if (A->number[i] <= A->asked || A->number[i] > last) {
+				*slot = i;
+				return h;
+			}
+		}
+	}
+	return -1;
+}
+
+static void* readingAhead(void* user) {
+	struct GdImage* g = user;
+	struct Ahead* A = &g->ahead;
+	pthread_mutex_lock(&A->lock);
+	while (!A->quit) {
+		int slot = 0;
+		int64_t hunk = A->held ? -1 : aheadNext(g, &slot);
+		if (hunk < 0) {
+			pthread_cond_wait(&A->wanted, &A->lock);
+			continue;
+		}
+		A->reading = hunk;
+		A->number[slot] = -1;
+		pthread_mutex_unlock(&A->lock);
+		bool ok = chd_read(g->chd, (uint32_t) hunk, A->data[slot]) == CHDERR_NONE;
+		pthread_mutex_lock(&A->lock);
+		A->reading = -1;
+		if (ok) {
+			A->number[slot] = hunk;
+		} else {
+			A->failed = hunk;  // (the machine tries it itself, if it comes to it)
+		}
+		pthread_cond_signal(&A->read);
+	}
+	pthread_mutex_unlock(&A->lock);
+	return NULL;
+}
+
+// Without the memory or the thread, the hunks are read as they are asked for
+static void aheadStart(struct GdImage* g, uint32_t hunkBytes) {
+	struct Ahead* A = &g->ahead;
+	A->asked = A->reading = A->failed = -1;
+	bool made = true;
+	for (int i = 0; i < AHEAD_SLOTS; ++i) {
+		A->number[i] = -1;
+		A->data[i] = malloc(hunkBytes);
+		made &= A->data[i] != NULL;
+	}
+	pthread_mutex_init(&A->lock, NULL);
+	pthread_cond_init(&A->wanted, NULL);
+	pthread_cond_init(&A->read, NULL);
+	A->on = made && pthread_create(&A->thread, NULL, readingAhead, g) == 0;
+}
+
+static void aheadStop(struct GdImage* g) {
+	struct Ahead* A = &g->ahead;
+	if (A->on) {
+		pthread_mutex_lock(&A->lock);
+		A->quit = true;
+		pthread_cond_signal(&A->wanted);
+		pthread_mutex_unlock(&A->lock);
+		pthread_join(A->thread, NULL);
+	}
+	pthread_mutex_destroy(&A->lock);
+	pthread_cond_destroy(&A->wanted);
+	pthread_cond_destroy(&A->read);
+	for (int i = 0; i < AHEAD_SLOTS; ++i) {
+		free(A->data[i]);
+	}
+}
+
+// A hunk into g->hunk: one read ahead, or read now
+static bool takeHunk(struct GdImage* g, int64_t hunk) {
+	struct Ahead* A = &g->ahead;
+	if (!A->on) {
+		return chd_read(g->chd, (uint32_t) hunk, g->hunk) == CHDERR_NONE;
+	}
+	pthread_mutex_lock(&A->lock);
+	// (the thread at this hunk is waited for; at another one too, unless this one is there)
+	int slot;
+	A->held = true;
+	while ((slot = aheadSlot(A, hunk)) < 0 && A->reading >= 0) {
+		pthread_cond_wait(&A->read, &A->lock);
+	}
+	bool ok = slot >= 0;
+	if (ok) {
+		uint8_t* data = A->data[slot];
+		A->data[slot] = g->hunk;
+		A->number[slot] = -1;
+		g->hunk = data;
+	} else {
+		pthread_mutex_unlock(&A->lock);
+		ok = chd_read(g->chd, (uint32_t) hunk, g->hunk) == CHDERR_NONE;
+		pthread_mutex_lock(&A->lock);
+	}
+	// one ahead at first, more while they are taken one after another
+	A->ahead = hunk != A->asked + 1 ? 1 : A->ahead < AHEAD_MOST ? A->ahead + 1 : AHEAD_MOST;
+	A->asked = hunk;
+	A->held = false;
+	pthread_cond_signal(&A->wanted);
+	pthread_mutex_unlock(&A->lock);
+	return ok;
+}
+
 static bool readChd(struct GdImage* g, int64_t frame, uint8_t* data, size_t size) {
 	int64_t hunk = frame / g->hunkFrames;
 	if (hunk != g->hunkNumber) {
-		g->hunkNumber = chd_read(g->chd, (uint32_t) hunk, g->hunk) == CHDERR_NONE ? hunk : -1;
+		g->hunkNumber = takeHunk(g, hunk) ? hunk : -1;
 		if (g->hunkNumber < 0) {
 			return false;
 		}
@@ -154,6 +293,8 @@ static struct GdImage* openChd(const char* path, char* error, size_t errorSize) 
 	g->hunk = malloc(header->hunkbytes);
 	g->hunkFrames = header->hunkbytes / CHD_FRAME;
 	g->hunkNumber = -1;
+	g->hunks = header->totalhunks;
+	aheadStart(g, header->hunkbytes);
 	bool gd = false, xa = false;
 	uint32_t lengths[100] = { 0 };
 	int64_t lba = 0, offset = 0;
@@ -815,6 +956,7 @@ void gdImageClose(struct GdImage* g) {
 		inPlaceClose(g->zip);
 	}
 	if (g->chd) {
+		aheadStop(g);
 		chd_close(g->chd);
 	}
 	free(g->hunk);
