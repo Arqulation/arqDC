@@ -524,7 +524,7 @@ static void aicaWrite(struct AICA* A, uint32_t a, unsigned size, uint32_t v) {
 	aicaRegStore(A, a & (AICA_REGS_SIZE - 1), size, v, false);
 	// (its interrupts wanted: not as late as a thread's next event could be)
 	uint64_t next = (A->samples + AICA_SLICE) * AICA_SAMPLE_CLOCKS;
-	if ((aicaReg(A, AICA_MCIEB) & AICA_INT_ALL) && A->nextEvent > aicaClockOf(A, next)) {
+	if ((aicaReg(A, AICA_MCIEB) & AICA_INT_ALL & ~AICA_INT_CPU) && A->nextEvent > aicaClockOf(A, next)) {
 		A->nextEvent = aicaClockOf(A, next);
 		AICA_SCHEDULE(A);
 	}

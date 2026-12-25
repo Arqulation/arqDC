@@ -1656,6 +1656,7 @@ void dcRunFrame(struct DC* dc) {
 		}
 	}
 	dc->limit = SH4_NEVER;
+	dcSoundSync(dc);  // (here whether or not a state is saved now)
 	dcSchedule(dc);
 	++dc->frames;
 	if (dc->cart.dimm) {

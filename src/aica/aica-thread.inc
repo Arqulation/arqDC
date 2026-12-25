@@ -9,10 +9,12 @@
 // reach is given to the thread, and the CPU goes on; an access waits for the thread, then catches up the
 // rest itself. The sound is the same, sample for sample, whatever the thread's speed.
 //
-// Two things go the other way. The interrupt to the main CPU would come late: while the AICA's are
-// enabled (MCIEB) the thread isn't given anything. One enabled by the ARM itself comes when the thread's
-// work is waited for, which is always at the same clock. And CD-DA is the drive's to play, whose state
-// is the machine's: not on the thread while the drive plays (what it is given then is from before).
+// Two things go the other way. The interrupt to the main CPU comes when the thread's work is waited for:
+// at an access, the next event or the frame's end, always at the same clock, but up to a slice late. So
+// the thread isn't given anything while the main CPU has the timers', the DMA's or the samples' enabled
+// (MCIEB). The one the ARM's program raises itself it may be late for: Sega's sound library enables it in
+// every game that has it, and hardly uses it. And CD-DA is the drive's to play, whose state is the
+// machine's: not on the thread while the drive plays (what it is given then is from before).
 
 // The samples between two events while the thread has the work: each may wake it
 #define DC_SOUND_SLICE 128u
@@ -101,7 +103,7 @@ static unsigned dcSoundPost(struct DC* dc, uint64_t until) {
 		return 0;
 	}
 	dcSoundSync(dc);
-	if (dc->aica.midi || dc->gdrom.unit == GDROM_UNIT_PLAY || (aicaReg(&dc->aica, AICA_MCIEB) & AICA_INT_ALL)) {
+	if (dc->aica.midi || dc->gdrom.unit == GDROM_UNIT_PLAY || (aicaReg(&dc->aica, AICA_MCIEB) & AICA_INT_ALL & ~AICA_INT_CPU)) {
 		return 0;
 	}
 	T->until = until;
