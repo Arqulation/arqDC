@@ -110,7 +110,13 @@ static inline void dcVramWritten(struct DC* dc, uint32_t at) {
 #define AICA_NOW(A) (DC_OF_AICA(A)->cpu.cycles)
 #define AICA_HZ DC_CPU_HZ
 #define AICA_SCHEDULE(A) dcSchedule(DC_OF_AICA(A))
-#define AICA_MAIN_INT(A, on) hollyExternal(&DC_OF_AICA(A)->holly, HOLLY_INT_AICA, on)
+// (the sound side on a thread of its own: aica/aica-thread.inc)
+static void dcSoundInt(struct DC* dc, bool on);
+static void dcSoundSync(struct DC* dc);
+static unsigned dcSoundPost(struct DC* dc, uint64_t until);
+#define AICA_MAIN_INT(A, on) dcSoundInt(DC_OF_AICA(A), on)
+#define AICA_SYNC(A) dcSoundSync(DC_OF_AICA(A))
+#define AICA_POST(A, until) dcSoundPost(DC_OF_AICA(A), until)
 #define AICA_CDDA(A, clock, lr) dcCdda(DC_OF_AICA(A), clock, lr)
 #define AICA_MIDI_OUT(A, byte) dcMidiOut(DC_OF_AICA(A), byte)
 static void dcCdda(struct DC* dc, uint64_t clock, int16_t lr[2]);
@@ -192,6 +198,7 @@ static inline bool dcDiscRead(struct DC* dc, uint32_t fad, uint8_t* sector) {
 	return dc->discRead && dc->discRead(dc->discUser, fad, sector);
 }
 #include "gdrom/gdrom.inc"
+#include "aica/aica-thread.inc"
 #include "flash/flash.inc"
 #include "board/board.inc"
 static uint64_t dcSerialByte(const struct DC* dc);
@@ -1040,6 +1047,7 @@ uint8_t* dcEeprom(struct DC* dc, int which, bool* changed) {
 void dcDestroy(struct DC* dc) {
 	if (dc) {
 		dcSetTaThread(dc, false);
+		dcSetSoundThread(dc, false);
 		jitDeinit(dc);
 		aicaJitDestroy(dc->armJit);
 		aicaDspJitDestroy(dc->dspJit);
@@ -1090,6 +1098,7 @@ bool dcLoadFlash(struct DC* dc, const uint8_t* data, size_t size) {
 static void dcResetParts(struct DC* dc) {
 	dc->resetPending = false;
 	dcTaSync(dc);
+	dcSoundSync(dc);
 	sh4Reset(&dc->cpu);
 	aicaReset(&dc->aica);
 	aicaJitFlush(dc->armJit);  // (the sound RAM cleared)
@@ -1169,6 +1178,7 @@ static const uint8_t* dcTake(const uint8_t* p, void* to, size_t size) {
 
 void dcStateSave(const struct DC* dc, void* data) {
 	dcTaRegsBack((struct DC*) dc);
+	dcSoundSync((struct DC*) dc);
 	struct DCStateClocks clocks = { dc->frames, dc->limit, dc->nextEvent, dc->resetPending, dc->system, { 0 } };
 	uint8_t* p = dcPut(data, dcStateTag, sizeof(dcStateTag));
 	// (with the searches compiled code made counted in URC)
@@ -1267,6 +1277,7 @@ bool dcStateLoad(struct DC* dc, const void* data, size_t size) {
 	if (clocks.system != dc->system) {
 		return false;
 	}
+	dcSoundSync(dc);
 	p += sizeof(dcStateTag);
 	p = dcTake(p, &dc->cpu, sizeof(dc->cpu));
 	dc->utlbSearches = 0;
@@ -1674,6 +1685,7 @@ void dcSetLeanFloat(struct DC* dc, bool on) {
 }
 
 bool dcSetRecompiler(struct DC* dc, bool on) {
+	dcSoundSync(dc);
 	if (!on) {
 		jitDeinit(dc);
 		return true;
@@ -1887,6 +1899,10 @@ static void dcMidiOut(struct DC* dc, uint8_t byte) {
 }
 
 static void dcCdda(struct DC* dc, uint64_t clock, int16_t lr[2]) {
+	if (dc->soundThread && dc->soundThread->busy) {
+		lr[0] = lr[1] = 0;  // (the drive wasn't playing: dcSoundPost())
+		return;
+	}
 	gdromAudio(&dc->gdrom, clock, lr);
 }
 

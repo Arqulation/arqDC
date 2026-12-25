@@ -17,6 +17,10 @@
 //   AICA_ARM_JUMPED(A)     the ARM's PC written and its pipeline refilled
 //   AICA_RAM_WRITTEN(A, at, size) the sound RAM about to be written at offset at
 //   AICA_ARM_REG_STORED(A) the ARM wrote a register (its interrupt may come next)
+// and for running it on a thread of its own (aica-thread.inc):
+//   AICA_SYNC(A)           waits for what the thread was given, before the machine's side goes on
+//   AICA_POST(A, until)    gives the thread the ARM's clock to reach: the samples until the next event,
+//                          or 0 when it can't have it
 // defined, and calls aicaReset() at power-on, aicaEvents() when its clock reaches A->nextEvent, and the
 // main CPU's functions at the end for H'00700000-H'00707FFF, the sound RAM and H'00710000-H'0071000B
 // (the CPU reaches them over the G2 bus).
@@ -50,6 +54,12 @@
 #endif
 #ifndef AICA_DSP_DECODED
 #define AICA_DSP_DECODED(A) ((void) 0)
+#endif
+#ifndef AICA_SYNC
+#define AICA_SYNC(A) ((void) 0)
+#endif
+#ifndef AICA_POST
+#define AICA_POST(A, until) 0u
 #endif
 #ifndef AICA_MIDI_OUT
 #define AICA_MIDI_OUT(A, byte) ((void) (A), (void) (byte))
@@ -429,12 +439,19 @@ static void aicaRunTo(struct AICA* A, uint64_t until) {
 }
 
 static void aicaCatchUp(struct AICA* A) {
+	AICA_SYNC(A);
 	aicaRunTo(A, aicaArmClockAt(A, AICA_NOW(A)));
 }
 
 static void aicaEvents(struct AICA* A) {
-	aicaCatchUp(A);
-	A->nextEvent = aicaClockOf(A, (A->samples + AICA_SLICE) * AICA_SAMPLE_CLOCKS);
+	uint64_t until = aicaArmClockAt(A, AICA_NOW(A));
+	unsigned slice = AICA_POST(A, until);
+	if (slice) {
+		A->nextEvent = aicaClockOf(A, (until / AICA_SAMPLE_CLOCKS + slice) * AICA_SAMPLE_CLOCKS);
+	} else {
+		aicaCatchUp(A);
+		A->nextEvent = aicaClockOf(A, (A->samples + AICA_SLICE) * AICA_SAMPLE_CLOCKS);
+	}
 	AICA_SCHEDULE(A);
 }
 
@@ -505,6 +522,12 @@ static uint32_t aicaRead(struct AICA* A, uint32_t a) {
 static void aicaWrite(struct AICA* A, uint32_t a, unsigned size, uint32_t v) {
 	aicaCatchUp(A);
 	aicaRegStore(A, a & (AICA_REGS_SIZE - 1), size, v, false);
+	// (its interrupts wanted: not as late as a thread's next event could be)
+	uint64_t next = (A->samples + AICA_SLICE) * AICA_SAMPLE_CLOCKS;
+	if ((aicaReg(A, AICA_MCIEB) & AICA_INT_ALL) && A->nextEvent > aicaClockOf(A, next)) {
+		A->nextEvent = aicaClockOf(A, next);
+		AICA_SCHEDULE(A);
+	}
 }
 
 // The sound RAM at H'00800000 (repeated to H'00FFFFFF): a word read, and a write of size bytes, which

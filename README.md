@@ -94,6 +94,8 @@ Fast also runs the tile accelerator, and the walk that makes a render's polygons
 own (`src/holly/ta-thread.inc`, `dcrun --ta-thread`). Whatever reads their results waits for them, so a
 game plays the same every time; only the accelerator's error interrupts come later, and a game that reads
 its lists from video RAM as they are made may find them unfinished.
+The sound side has a thread too (`src/aica/aica-thread.inc`), which the CPU waits for whenever it
+reaches the AICA: its sound is the same sample for sample.
 
 Some of arqGBA's mechanisms have nothing to do on the Dreamcast and are left out:
 

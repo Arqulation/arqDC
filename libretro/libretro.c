@@ -773,6 +773,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 	dc->cable = (uint8_t) cableOption();
 	dcSetLeanFloat(dc, !modeIs("Exact"));
 	dcSetTaThread(dc, modeIs("Fast") && !getenv("ARQDC_NOTATHREAD"));
+	dcSetSoundThread(dc, modeIs("Fast") && !getenv("ARQDC_NOSOUNDTHREAD"));
 	if (!optionIs(environ_cb, "arq_dc_cpu", "Interpreter") && !dcSetRecompiler(dc, true) && log_cb) {
 		log_cb(RETRO_LOG_INFO, "arqDC: no recompiler for this CPU; the interpreter runs the games\n");
 	}

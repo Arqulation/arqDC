@@ -105,6 +105,8 @@ struct DC {
 	bool leanFloat;
 	// The tile accelerator's thread (dcSetTaThread(); NULL for none), a struct DcTaQueue first
 	struct DcTaThread* taThread;
+	// The sound side's (dcSetSoundThread())
+	struct DcSoundThread* soundThread;
 	// While the recompiler goes round a loop on the exact CPU to see whether it waits (jit.c)
 	bool idleProbing;
 	// Counts the times events ran; and for idle loops, its value when the run loop last looked at an
@@ -315,6 +317,9 @@ void dcSetLeanFloat(struct DC* dc, bool on);
 // The tile accelerator on a thread of its own (src/holly/ta-thread.inc), for a host with a core to spare.
 // Its errors' interrupts come later than without it. Not machine state. False if it can't be had.
 bool dcSetTaThread(struct DC* dc, bool on);
+// The sound side (the AICA: its ARM, the slots, the DSP) on a thread of its own beside the CPU, which waits
+// for it when it reaches the AICA. The sound is the same. False when it can't start.
+bool dcSetSoundThread(struct DC* dc, bool on);
 // The picture the video output shows, as it stands in video RAM: FB_R_CTRL's format, FB_R_SIZE's size
 // and FB_R_SOF1's start (and FB_R_SOF2's for an interlaced mode's second field, woven in), converted
 // to 0x00RRGGBB, without the border or the scaling. width and height say its size; false when the
