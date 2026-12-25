@@ -205,6 +205,10 @@ static void markWords(uint8_t* map, struct Block* block, uint32_t from, uint32_t
 	(void) block;
 	for (uint32_t offset = from; offset < to; offset += 4) {
 		map[offset >> 2] = CODE_MAP_BAKED;
+		if (offset < 32) {
+			// (RAM's start again after its end, for a run of stores checked at once: emitRunCheck())
+			map[(codeRamMask + 1 + offset) >> 2] = CODE_MAP_BAKED;
+		}
 	}
 }
 

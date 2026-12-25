@@ -189,7 +189,7 @@ struct DC {
 	void* memMap;
 	size_t memSize;
 	// For each word of RAM, whether compiled code was made from it (jit-internal.h's CODE_MAP_*)
-	uint8_t ramCode[DC_RAM_MAX / 4];
+	uint8_t ramCode[DC_RAM_MAX / 4 + 8];
 };
 
 // A machine with nothing loaded, or NULL without the memory for one.

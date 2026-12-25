@@ -728,6 +728,8 @@ static void emitSend(struct Emitter* e) {
 	aLogicImm(e, A_AND_IMM, 2, 4, DC_TA_QUEUE - 1);
 	aLdrX(e, 3, 16, TAQ(blocks));
 	aDp(e, A_ADD | W64, 3, 3, 2, S_LSL, 5);
+	// (the thread's core had these lines last: the ones 8 blocks on are asked back for writing now)
+	emit32(e, 0xF9800000 | (256 / 8) << 10 | 3 << 5 | 16);  // PRFM PSTL1KEEP, [x3, #256]
 	emit32(e, 0xAD000000 | 1 << 10 | 3 << 5 | 0);  // STP q0, q1, [x3]
 	aLdrX(e, 3, 16, TAQ(kinds));
 	aLdst(e, L_STRB, ZR, 3, 2, L_UXTW);
@@ -819,6 +821,8 @@ struct Stub {
 	int index;
 	// In a careful copy: where its code continues after the check.
 	uint8_t* resume;
+	// A run of stores' check (emitRunCheck()): it goes on after all when the address in w0 isn't RAM's.
+	bool run;
 };
 
 struct Compiler {
@@ -868,16 +872,19 @@ struct Compiler {
 	// copy, entered at any instruction.)
 	uint8_t align[16];
 	bool alignOk;
+	// Stores whose words an earlier one's check has seen free of compiled code (emitRunCheck())
+	bool covered[MAX_BLOCK_INSTS + 1];
 	// Cycles counted but not yet added to w20.
 	int pending;
 	// Instructions before this one were compiled with an earlier one (a division's steps, divRun()).
 	int skipUntil;
-	// (a check before each instruction, and one on its ways out of line, twice for a delay slot)
-	struct Stub stubs[3 * MAX_BLOCK_INSTS + 2];
+	// (a check before each instruction, a run of stores', and one on its ways out of line, twice for a
+	// delay slot)
+	struct Stub stubs[4 * MAX_BLOCK_INSTS + 2];
 	int stubCount;
 	// A conditional branch needs two.
-	struct Link links[4 * MAX_BLOCK_INSTS + 8];
-	uint8_t* linkSites[4 * MAX_BLOCK_INSTS + 8];
+	struct Link links[5 * MAX_BLOCK_INSTS + 8];
+	uint8_t* linkSites[5 * MAX_BLOCK_INSTS + 8];
 	int linkCount;
 	// Accesses whose inline path missed (through the fast map, or without one through R15): they go
 	// through the memory routine in the cold code. access: the fast map's instruction, or NULL. An FMOV
@@ -1019,6 +1026,7 @@ static void emitCheck(struct Compiler* c, int index, int ahead) {
 		aDpImm(e, A_SUBS_IMM, ZR, 16, 0);
 	}
 	struct Stub* stub = &c->stubs[c->stubCount++];
+	stub->run = false;
 	stub->site = aBcond(e, C_GE, NULL);
 	stub->pc = c->insts[index].address;
 	stub->pending = c->pending;
@@ -1039,6 +1047,7 @@ static void emitCheckAfter(struct Compiler* c, const struct Inst* in, int pendin
 		aDpImm(e, A_SUBS_IMM, ZR, 16, 0);
 	}
 	struct Stub* stub = &c->stubs[c->stubCount++];
+	stub->run = false;
 	stub->site = aBcond(e, C_GE, NULL);
 	stub->pc = c->insts[index].address;
 	stub->pending = pending;
@@ -1527,6 +1536,8 @@ static uint32_t systemField(unsigned id) {
 // A misaligned address, or a store to a word compiled code came from, goes through the memory routine
 // in the cold code; so does an address the map doesn't hold, whose access faults and is made a branch
 // there (backendFastPatch()). Uses w2 and x3.
+static void codeMapIndex(struct Compiler* c, int rd, int rn);
+
 static int emitFastAccess(struct Compiler* c, const struct Inst* in, int kind, int dest) {
 	struct Emitter* e = &c->e;
 	int const size = accessSize(kind);
@@ -1557,8 +1568,8 @@ static int emitFastAccess(struct Compiler* c, const struct Inst* in, int kind, i
 		aLogicImm(e, A_ANDS_IMM, ZR, 0, (uint32_t) (size - 1));
 		slow->sites[slow->siteCount++] = aBcond(e, C_NE, NULL);
 	}
-	if (store) {
-		aUbfx(e, 2, 0, 2, 22);
+	if (store && !c->covered[in - c->insts]) {
+		codeMapIndex(c, 2, 0);
 		loadField(e, 3, OFF(jitCodeMap), 8);
 		aLdst(e, L_LDRB, 2, 3, 2, L_UXTW);
 		slow->sites[slow->siteCount++] = aCbnz(e, 2, NULL);
@@ -1941,23 +1952,43 @@ static void fpuAccess(struct Compiler* c, const struct Inst* in, int reg, int pl
 
 static void fpuWriteBack(struct Compiler* c, const struct Inst* in, int size);
 
+// Whether an FPU access's address is known to be a multiple of its size (4 or 8), and that its base is once
+// the access has gone on: only where one way of FPSCR.SZ is compiled (known), as the other wouldn't show it
+static bool fpuAligned(struct Compiler* c, const struct Inst* in, int size, bool known) {
+	uint8_t const lg = size == 8 ? 3 : 2;
+	int const base = in->load ? in->m : in->n;
+	if (c->careful) {
+		return false;
+	}
+	if (in->id == SH4_OP_FMOVLD0 || in->id == SH4_OP_FMOVST0) {
+		return c->align[base] >= lg && c->align[0] >= lg;
+	}
+	bool const aligned = c->align[base] >= lg;
+	if (known && !in->slot && !aligned) {
+		c->align[base] = lg;
+	}
+	return aligned;
+}
+
 // An FPU load or store through the fast map, at the address in w0: one register, or a pair in one
 // access of 8 bytes (whose address has been checked). A misaligned address, one the map doesn't hold,
 // or a store to words compiled code came from goes out of line (emitSlowFpu()), one longword after the
 // other. There is always room: an instruction has two such accesses at most, a delay slot four.
-static void emitFastFpu(struct Compiler* c, const struct Inst* in, int reg, bool pair) {
+static void emitFastFpu(struct Compiler* c, const struct Inst* in, int reg, bool pair, bool aligned) {
 	struct Emitter* e = &c->e;
 	struct SlowAccess* slow = &c->slow[c->slowCount++];
 	*slow = (struct SlowAccess) { .in = in, .kind = in->load ? MEM_LOAD32 : MEM_STORE32, .pending = c->pending, .check = memStatic(c, in), .pair = pair, .reg = reg };
-	if (!pair) {
+	if (!pair && !aligned) {
 		aLogicImm(e, A_ANDS_IMM, ZR, 0, 3);
 		slow->sites[slow->siteCount++] = aBcond(e, C_NE, NULL);
 	}
 	if (!in->load) {
-		aUbfx(e, 2, 0, 2, 22);
-		loadField(e, 3, OFF(jitCodeMap), 8);
-		aLdst(e, pair ? L_LDRH : L_LDRB, 2, 3, 2, L_UXTW);
-		slow->sites[slow->siteCount++] = aCbnz(e, 2, NULL);
+		if (!c->covered[in - c->insts]) {
+			codeMapIndex(c, 2, 0);
+			loadField(e, 3, OFF(jitCodeMap), 8);
+			aLdst(e, pair ? L_LDRH : L_LDRB, 2, 3, 2, L_UXTW);
+			slow->sites[slow->siteCount++] = aCbnz(e, 2, NULL);
+		}
 		if (pair) {
 			fpLoadPair(e, 0, reg);
 		}
@@ -2517,7 +2548,7 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 		} else {
 			fpuAddress(c, in, 4);
 			if (fast) {
-				emitFastFpu(c, in, in->load ? n : m, false);
+				emitFastFpu(c, in, in->load ? n : m, false, fpuAligned(c, in, 4, known));
 			} else {
 				fpuAccess(c, in, in->load ? n : m, 0);
 				fpuWriteBack(c, in, 4);
@@ -2541,12 +2572,14 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 			// a pair is two longwords, the even register's first; an address that isn't a multiple
 			// of 8 is the exact CPU's address error
 			fpuAddress(c, in, 8);
-			aLogicImm(e, A_ANDS_IMM, ZR, 0, 7);
-			lateAdd = post - (int) in->clocks;
-			late[lateCount++] = aBcond(e, C_NE, NULL);
+			if (!fpuAligned(c, in, 8, known)) {
+				aLogicImm(e, A_ANDS_IMM, ZR, 0, 7);
+				lateAdd = post - (int) in->clocks;
+				late[lateCount++] = aBcond(e, C_NE, NULL);
+			}
 			int const reg = pairReg(in->load ? n : m);
 			if (fast) {
-				emitFastFpu(c, in, reg, true);
+				emitFastFpu(c, in, reg, true, true);
 			} else {
 				fpuAccess(c, in, reg, 0);
 				fpuAddress(c, in, 8);
@@ -2846,59 +2879,210 @@ static void emitOne(struct Compiler* c, const struct Inst* in, int index) {
 	}
 }
 
+// The one of R0-R15 an instruction changes, or NO_REG; ANY_REG for one that changes more or moves its
+// address register (stepOf()), or isn't listed.
+enum { NO_REG = -1, ANY_REG = -2 };
+
+static int writtenReg(const struct Inst* in) {
+	switch (in->id) {
+	case SH4_OP_CMPEQ: case SH4_OP_CMPHS: case SH4_OP_CMPGE: case SH4_OP_CMPHI: case SH4_OP_CMPGT: case SH4_OP_CMPPZ:
+	case SH4_OP_CMPPL: case SH4_OP_CMPIM: case SH4_OP_CMPSTR: case SH4_OP_TST: case SH4_OP_TSTI: case SH4_OP_NOP:
+	case SH4_OP_CLRT: case SH4_OP_SETT: case SH4_OP_DIV0S: case SH4_OP_DIV0U: case SH4_OP_MULL: case SH4_OP_MULSW:
+	case SH4_OP_MULUW: case SH4_OP_DMULS: case SH4_OP_DMULU: case SH4_OP_LDSMACH: case SH4_OP_LDSMACL: case SH4_OP_LDSPR:
+	case SH4_OP_LDSFPUL: case SH4_OP_MOVBS: case SH4_OP_MOVWS: case SH4_OP_MOVLS: case SH4_OP_MOVCAL: case SH4_OP_MOVBS4:
+	case SH4_OP_MOVWS4: case SH4_OP_MOVLS4: case SH4_OP_MOVBS0: case SH4_OP_MOVWS0: case SH4_OP_MOVLS0: case SH4_OP_MOVBSG:
+	case SH4_OP_MOVWSG: case SH4_OP_MOVLSG: case SH4_OP_PREF: case SH4_OP_FABS: case SH4_OP_FNEG: case SH4_OP_FADD:
+	case SH4_OP_FSUB: case SH4_OP_FMUL: case SH4_OP_FDIV: case SH4_OP_FCMPEQ: case SH4_OP_FCMPGT: case SH4_OP_FMAC:
+	case SH4_OP_FSQRT: case SH4_OP_FLOAT: case SH4_OP_FTRC: case SH4_OP_FCNVSD: case SH4_OP_FCNVDS: case SH4_OP_FIPR:
+	case SH4_OP_FTRV: case SH4_OP_FSCA: case SH4_OP_FSRRA: case SH4_OP_FLDI0: case SH4_OP_FLDI1: case SH4_OP_FLDS:
+	case SH4_OP_FSTS: case SH4_OP_FSCHG: case SH4_OP_FRCHG: case SH4_OP_FMOV: case SH4_OP_FMOVLD: case SH4_OP_FMOVLD0:
+	case SH4_OP_FMOVST: case SH4_OP_FMOVST0:
+		return NO_REG;
+	case SH4_OP_MOV: case SH4_OP_MOVI: case SH4_OP_ADD: case SH4_OP_ADDI: case SH4_OP_ADDC: case SH4_OP_ADDV:
+	case SH4_OP_SUB: case SH4_OP_SUBC: case SH4_OP_SUBV: case SH4_OP_NEG: case SH4_OP_NEGC: case SH4_OP_NOT:
+	case SH4_OP_AND: case SH4_OP_OR: case SH4_OP_XOR: case SH4_OP_DT: case SH4_OP_DIV1: case SH4_OP_MOVT:
+	case SH4_OP_SHLL: case SH4_OP_SHLR: case SH4_OP_SHAL: case SH4_OP_SHAR: case SH4_OP_SHAD: case SH4_OP_SHLD:
+	case SH4_OP_SHLL2: case SH4_OP_SHLL8: case SH4_OP_SHLL16: case SH4_OP_SHLR2: case SH4_OP_SHLR8: case SH4_OP_SHLR16:
+	case SH4_OP_ROTL: case SH4_OP_ROTR: case SH4_OP_ROTCL: case SH4_OP_ROTCR: case SH4_OP_EXTUB: case SH4_OP_EXTUW:
+	case SH4_OP_EXTSB: case SH4_OP_EXTSW: case SH4_OP_SWAPB: case SH4_OP_SWAPW: case SH4_OP_XTRCT: case SH4_OP_STSMACH:
+	case SH4_OP_STSMACL: case SH4_OP_STSPR: case SH4_OP_STSFPUL: case SH4_OP_MOVBL: case SH4_OP_MOVWL: case SH4_OP_MOVLL:
+	case SH4_OP_MOVLL4: case SH4_OP_MOVBL0: case SH4_OP_MOVWL0: case SH4_OP_MOVLL0: case SH4_OP_MOVWPC: case SH4_OP_MOVLPC:
+		return in->n;
+	case SH4_OP_MOVA: case SH4_OP_ANDI: case SH4_OP_ORI: case SH4_OP_XORI: case SH4_OP_MOVBL4: case SH4_OP_MOVWL4:
+	case SH4_OP_MOVBLG: case SH4_OP_MOVWLG: case SH4_OP_MOVLLG:
+		return 0;
+	default:
+		return ANY_REG;
+	}
+}
+
+// For an instruction that moves its address register: that register, and by how much; or NO_REG. (An
+// FMOV moves it by 4 or 8, by FPSCR.SZ: 0 when that isn't known.)
+static int stepOf(const struct Compiler* c, const struct Inst* in, int32_t* by) {
+	int const at = (int) (in - c->insts);
+	int const move = c->szKnown[at] ? c->szSet[at] ? 8 : 4 : 0;
+	switch (in->id) {
+	case SH4_OP_MOVBP: case SH4_OP_MOVWP: case SH4_OP_MOVLP:
+		*by = in->size;
+		return in->m;
+	case SH4_OP_MOVBM: case SH4_OP_MOVWM: case SH4_OP_MOVLM:
+		*by = -(int32_t) in->size;
+		return in->n;
+	case SH4_OP_STCMGBR: case SH4_OP_STSMMACH: case SH4_OP_STSMMACL: case SH4_OP_STSMPR:
+		*by = -4;
+		return in->n;
+	case SH4_OP_LDCMGBR: case SH4_OP_LDSMMACH: case SH4_OP_LDSMMACL: case SH4_OP_LDSMPR:
+		*by = 4;
+		return in->n;
+	case SH4_OP_FMOVLDP:
+		*by = move;
+		return in->m;
+	case SH4_OP_FMOVSTM:
+		*by = -move;
+		return in->n;
+	default:
+		return NO_REG;
+	}
+}
+
+// Whether an address register's load goes to a register too (MOV.x @Rm+,Rn), which may be the same one.
+static bool loadsToo(const struct Inst* in) {
+	return in->id == SH4_OP_MOVBP || in->id == SH4_OP_MOVWP || in->id == SH4_OP_MOVLP;
+}
+
 // What an instruction leaves R0-R15 known to be multiples of (Compiler.align), after any access it
 // made has noted its base. One not listed may change any of them as far as this knows.
 static void alignAfter(struct Compiler* c, const struct Inst* in) {
 	uint8_t* al = c->align;
 	int n = in->n, m = in->m;
-	uint8_t lg = in->size == 4 ? 2 : in->size == 2 ? 1 : 0;
-	switch (in->id) {
-	// R0-R15 as they were
-	case SH4_OP_CMPEQ: case SH4_OP_CMPHS: case SH4_OP_CMPGE: case SH4_OP_CMPHI: case SH4_OP_CMPGT:
-	case SH4_OP_TST: case SH4_OP_CMPPZ: case SH4_OP_CMPPL: case SH4_OP_CMPIM: case SH4_OP_TSTI:
-	case SH4_OP_NOP: case SH4_OP_CLRT: case SH4_OP_SETT:
-	case SH4_OP_MOVBS: case SH4_OP_MOVWS: case SH4_OP_MOVLS: case SH4_OP_MOVCAL:
-	case SH4_OP_MOVBS4: case SH4_OP_MOVWS4: case SH4_OP_MOVLS4:
-	case SH4_OP_MOVBS0: case SH4_OP_MOVWS0: case SH4_OP_MOVLS0:
-	case SH4_OP_MOVBSG: case SH4_OP_MOVWSG: case SH4_OP_MOVLSG:
+	int32_t by;
+	int const base = stepOf(c, in, &by);
+	if (base != NO_REG) {
+		// (an unknown move is by 4 or 8)
+		uint8_t const lg = by ? (uint8_t) __builtin_ctz((uint32_t) by) : 2;
+		al[base] = al[base] < lg ? al[base] : lg;
+		if (loadsToo(in)) {
+			al[n] = 0;
+		}
 		return;
-	case SH4_OP_MOV:
+	}
+	if (in->id == SH4_OP_MOV) {
 		al[n] = al[m];
-		return;
-	case SH4_OP_ADD:
-	case SH4_OP_SUB:
+	} else if (in->id == SH4_OP_ADD || in->id == SH4_OP_SUB) {
 		al[n] = al[n] < al[m] ? al[n] : al[m];
-		return;
-	case SH4_OP_ADDI: {
+	} else if (in->id == SH4_OP_ADDI) {
 		uint8_t k = in->imm ? (uint8_t) __builtin_ctz((uint32_t) in->imm) : 3;
 		al[n] = al[n] < k ? al[n] : k;
-		return;
+	} else {
+		int const reg = writtenReg(in);
+		if (reg == ANY_REG) {
+			memset(al, 0, sizeof(c->align));
+		} else if (reg != NO_REG) {
+			al[reg] = 0;
+		}
 	}
-	// a load's register: anything
-	case SH4_OP_MOVBL: case SH4_OP_MOVWL: case SH4_OP_MOVLL: case SH4_OP_MOVLL4:
-	case SH4_OP_MOVBL0: case SH4_OP_MOVWL0: case SH4_OP_MOVLL0: case SH4_OP_MOVI:
-	case SH4_OP_MOVWPC: case SH4_OP_MOVLPC:
-		al[n] = 0;
-		return;
-	case SH4_OP_MOVBL4: case SH4_OP_MOVWL4: case SH4_OP_MOVBLG: case SH4_OP_MOVWLG: case SH4_OP_MOVLLG:
-		al[0] = 0;
-		return;
-	// the base moved by the size; then the loaded register, which may be the base
-	case SH4_OP_MOVBP: case SH4_OP_MOVWP: case SH4_OP_MOVLP:
-		al[m] = al[m] < lg ? al[m] : lg;
-		al[n] = 0;
-		return;
-	case SH4_OP_MOVBM: case SH4_OP_MOVWM: case SH4_OP_MOVLM:
-		al[n] = al[n] < lg ? al[n] : lg;
-		return;
-	case SH4_OP_STCMGBR: case SH4_OP_STSMMACH: case SH4_OP_STSMMACL: case SH4_OP_STSMPR:
-	case SH4_OP_LDCMGBR: case SH4_OP_LDSMMACH: case SH4_OP_LDSMMACL: case SH4_OP_LDSMPR:
-		al[n] = al[n] < 2 ? al[n] : 2;
-		return;
+}
+
+// The word of RAM an address is in, for the map of what compiled code came from.
+static void codeMapIndex(struct Compiler* c, int rd, int rn) {
+	aUbfx(&c->e, rd, rn, 2, (unsigned) __builtin_popcount(c->dc->ramMask) - 2);
+}
+
+// A store of whole words through the fast map at a register and an offset, as emitMem() and
+// emitFastFpu() compile it: its size, or 0.
+static int storeOf(const struct Compiler* c, int index, int* base, int32_t* offset) {
+	const struct Inst* in = &c->insts[index];
+	int const move = c->szKnown[index] ? c->szSet[index] ? 8 : 4 : 0;
+	*base = in->n;
+	*offset = 0;
+	switch (in->id) {
+	case SH4_OP_MOVLS:
+		return 4;
+	case SH4_OP_MOVLS4:
+		*offset = in->imm;
+		return 4;
+	case SH4_OP_MOVLM:
+	case SH4_OP_STCMGBR:
+	case SH4_OP_STSMMACH:
+	case SH4_OP_STSMMACL:
+	case SH4_OP_STSMPR:
+		*offset = -4;
+		return 4;
+	case SH4_OP_FMOVST:
+		return move;
+	case SH4_OP_FMOVSTM:
+		*offset = -move;
+		return move;
 	default:
-		memset(al, 0, sizeof(c->align));
+		return 0;
+	}
+}
+
+// At a store: when more follow in a straight line off the same register, moved only by known amounts,
+// one check for all their words (up to 8), which they then leave out. Only compiling marks words, and
+// nothing in a block compiles. A misaligned store still finds that out itself, and the memory routine
+// checks its words. Where one of the words has code, the careful copy goes on, which checks each store.
+static void emitRunCheck(struct Compiler* c, int index) {
+	struct Emitter* e = &c->e;
+	int reg, base, stores = 0, last = index;
+	int32_t offset, moved = 0, low = 0, high = 0;
+	if (c->careful || c->covered[index] || !usesFast(c) || !storeOf(c, index, &reg, &offset)) {
 		return;
 	}
+	for (int i = index; i < c->count; ++i) {
+		const struct Inst* in = &c->insts[i];
+		if (in->slot || in->delayed || (in->kind != I_ALU && in->kind != I_MEM && in->kind != I_FPU)) {
+			break;
+		}
+		int const size = storeOf(c, i, &base, &offset);
+		if (size && base == reg) {
+			offset += moved;
+			int32_t const from = stores && low < offset ? low : offset;
+			int32_t const to = stores && high > offset + size ? high : offset + size;
+			if ((offset & 3) || to - from > 32) {
+				break;
+			}
+			low = from;
+			high = to;
+			last = i;
+			++stores;
+		}
+		int32_t by;
+		int const step = stepOf(c, in, &by);
+		if (step != NO_REG) {
+			if ((step == reg && !by) || (loadsToo(in) && in->n == reg)) {
+				break;
+			}
+			moved += step == reg ? by : 0;
+		} else if (in->id == SH4_OP_ADDI) {
+			moved += in->n == reg ? in->imm : 0;
+		} else {
+			int const written = writtenReg(in);
+			if (written == ANY_REG || written == reg) {
+				break;
+			}
+		}
+	}
+	if (stores < 2) {
+		return;
+	}
+	for (int i = index; i <= last; ++i) {
+		if (storeOf(c, i, &base, &offset) && base == reg) {
+			c->covered[i] = true;
+		}
+	}
+	clobberFlags(c);
+	if (!pendingScalar(c)) {
+		flushPending(c);
+	}
+	int const words = (high - low) / 4;
+	aAddImm(e, 0, hostReg[reg], low, 16);
+	codeMapIndex(c, 2, 0);
+	loadField(e, 3, OFF(jitCodeMap), 8);
+	aLdst(e, words > 4 ? L_LDRX : words > 2 ? L_LDR : L_LDRH, 2, 3, 2, L_UXTW);
+	struct Stub* stub = &c->stubs[c->stubCount++];
+	*stub = (struct Stub) { .site = aCbnzX(e, 2, NULL), .pc = c->insts[index].address, .pending = c->pending, .index = index, .run = true };
+	stub->resume = e->p;
 }
 
 // Emits one instruction with what surrounds it: the entry point a careful copy needs before it, the
@@ -2923,6 +3107,7 @@ static void emitInst(struct Compiler* c, int index) {
 	} else if (c->checkpoint[index]) {
 		emitCheck(c, index, ahead(c, index));
 	}
+	emitRunCheck(c, index);
 	emitOne(c, in, index);
 	alignAfter(c, in);
 	if (in->delayed && index + 1 < c->count) {
@@ -3169,6 +3354,11 @@ static bool compileInStretch(struct Jit* jit, struct Block* block, struct Inst* 
 	for (int i = 0; i < c.stubCount; ++i) {
 		struct Stub* stub = &c.stubs[i];
 		patchHere(e, stub->site);
+		if (stub->run) {
+			aUbfx(e, 2, 0, 26, 3);
+			aDpImm(e, A_SUBS_IMM, ZR, 2, 3);
+			aBcond(e, C_NE, stub->resume);
+		}
 		if (stub->pending) {
 			aAddImm(e, R_CYC, R_CYC, stub->pending, 17);
 		}
