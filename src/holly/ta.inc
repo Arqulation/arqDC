@@ -453,6 +453,12 @@ static void taEndList(struct Holly* H, uint32_t pcw) {
 	H->taList = TA_LIST_NONE;
 }
 
+// Four at once, written as vectors: as loops or a channel at a time some compilers make them branches, which
+// the predictor can't guess
+typedef float TaFloats __attribute__((vector_size(16)));
+typedef int32_t TaInts __attribute__((vector_size(16)));
+typedef uint32_t TaWords __attribute__((vector_size(16)));
+
 // The tile a pixel coordinate is in, its integer part taken (-1 left of or above the screen)
 static int taTile(float v) {
 	if (v != v || v <= -1.0f) {
@@ -492,18 +498,24 @@ static bool taBox(const struct Holly* H, const float* x, const float* y, unsigne
 struct TaStripBox {
 	int x0[6], y0[6], x1[6], y1[6];
 };
+// (taTile() of four, but for a NaN: which are)
+static inline TaInts taTiles4(const float* v, int* tiles) {
+	static const TaFloats least = { -1, -1, -1, -1 }, most = { 4096, 4096, 4096, 4096 };
+	TaFloats f;
+	memcpy(&f, v, sizeof(f));
+	TaInts nan = f != f, over = f > least;
+	f = (TaFloats) (((TaInts) f & over) | ((TaInts) least & ~over));
+	TaInts under = f < most;
+	f = (TaFloats) (((TaInts) f & under) | ((TaInts) most & ~under));
+	TaInts t = __builtin_convertvector(f, TaInts) >> 5;
+	memcpy(tiles, &t, sizeof(t));
+	return nan;
+}
 static unsigned taStripBox(const struct Holly* H, unsigned triangles, struct TaStripBox* B) {
-	int x[8], y[8], odd = 0;
-	for (unsigned i = 0; i < 8; ++i) {
-		float a = H->taX[i], b = H->taY[i];
-		odd |= (a != a) | (b != b);
-		a = a > -1.0f ? a : -1.0f;
-		b = b > -1.0f ? b : -1.0f;
-		x[i] = (int) (a < 4096.0f ? a : 4096.0f) >> 5;
-		y[i] = (int) (b < 4096.0f ? b : 4096.0f) >> 5;
-	}
+	int x[8], y[8];
+	TaInts odd = taTiles4(H->taX, x) | taTiles4(H->taX + 4, x + 4) | taTiles4(H->taY, y) | taTiles4(H->taY + 4, y + 4);
 	unsigned on = 0;
-	if (odd) {
+	if (odd[0] | odd[1] | odd[2] | odd[3]) {
 		// a NaN, whose place in the triangle matters to taBox()
 		for (unsigned k = 0; k < triangles; ++k) {
 			int box[4];
@@ -608,32 +620,31 @@ static uint32_t taStore(struct Holly* H, const uint32_t* words, unsigned n) {
 	return ((at - (HOLLY_TPVR(H, PVR_TA_ISP_BASE) & 0xF00000)) >> 2) & 0x1FFFFF;
 }
 
-// A colour's channel from a float: 0 to 1 as 0 to 255, the fraction dropped. Clamped first (a NaN to
-// 0), which gives the same byte and no branch for a colour the predictor can't guess.
-static inline uint32_t taByte(float f) {
-	float c = f > 0 ? f : 0;
-	c = c < 1 ? c : 1;
-	return (uint32_t) (c * 255);
+// A colour from its channels' floats, alpha, red, green and blue: 0 to 1 as 0 to 255, the fraction dropped,
+// clamped first (a NaN to 0)
+static inline uint32_t taColour(TaFloats f) {
+	static const TaFloats one = { 1, 1, 1, 1 };
+	static const TaWords place = { 24, 16, 8, 0 };
+	f = (TaFloats) ((TaInts) f & (f > 0));
+	TaInts under = f < one;
+	f = (TaFloats) (((TaInts) f & under) | ((TaInts) one & ~under));
+	TaWords c = (TaWords) __builtin_convertvector(f * 255, TaInts) << place;
+	return c[0] | c[1] | c[2] | c[3];
 }
 
 // Floating colour, alpha, red, green, blue, packed
 static uint32_t taArgb(const uint32_t* c) {
-	return taByte(taFloat(c[0])) << 24 | taByte(taFloat(c[1])) << 16 | taByte(taFloat(c[2])) << 8 | taByte(taFloat(c[3]));
+	TaFloats f;
+	memcpy(&f, c, sizeof(f));
+	return taColour(f);
 }
 
 // Intensity: the face colour's red, green and blue times the vertex's intensity, its alpha as it is
 static uint32_t taIntensity(const uint32_t face[4], uint32_t intensity) {
-	float f[4], by[4] = { 1, taFloat(intensity), taFloat(intensity), taFloat(intensity) };
-	memcpy(f, face, sizeof(f));
-	int32_t c[4];
-	for (unsigned k = 0; k < 4; ++k) {
-		// (taByte(), the four at once)
-		float v = f[k] * by[k];
-		v = v > 0 ? v : 0;
-		v = v < 1 ? v : 1;
-		c[k] = (int32_t) (v * 255);
-	}
-	return (uint32_t) c[0] << 24 | (uint32_t) c[1] << 16 | (uint32_t) c[2] << 8 | (uint32_t) c[3];
+	float by = taFloat(intensity);
+	TaFloats f;
+	memcpy(&f, face, sizeof(f));
+	return taColour(f * (TaFloats) { 1, by, by, by });
 }
 
 // A polygon's skip, its vertex's words beyond X, Y and Z for one volume (§3.7.8): the base colour, the
@@ -760,19 +771,22 @@ static void taStoreStrip(struct Holly* H) {
 				struct HollyTaRun* M = taRun(H);
 				int item[6];
 				uint8_t tiles[6][4];
+				bool one = all[0] == all[2] && all[1] == all[3];
+				uint32_t every = 0;
 				for (unsigned k = 0; k < triangles; ++k) {
+					every |= (on >> k & 1) << (30 - k);
 					item[k] = on & (1u << k) ? taRunPoly(H, at, k, 0, shadowSkip) : -1;
 					tiles[k][0] = tiles[k][1] = 0xFF;
 					tiles[k][2] = tiles[k][3] = 0;
 				}
 				for (int y = all[1]; y <= all[3]; ++y) {
 					for (int x = all[0]; x <= all[2]; ++x) {
-						uint32_t mask = 0;
-						for (unsigned k = 0; k < triangles; ++k) {
-							if ((on & (1u << k)) && x >= B.x0[k] && x <= B.x1[k] && y >= B.y0[k] && y <= B.y1[k]) {
-								mask |= 1u << (30 - k);
-							}
+						// (all of them in the only tile there is; else no branch for each of them)
+						uint32_t mask = one ? every : 0;
+						for (unsigned k = 0; k < triangles && !one; ++k) {
+							mask |= (uint32_t) ((x >= B.x0[k]) & (x <= B.x1[k]) & (y >= B.y0[k]) & (y <= B.y1[k])) << (30 - k);
 						}
+						mask &= every;
 						if (mask && !taClipped(H, x, y) && taEntry(H, M, y * across + x, mask | shadowSkip | at, false)) {
 							for (unsigned k = 0; k < triangles; ++k) {
 								if (mask & (1u << (30 - k))) {

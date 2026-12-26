@@ -1368,15 +1368,20 @@ static bool coreSceneTriangle(struct Holly* H, struct HollyScene* S, uint32_t p,
 
 // Where a polygon's corners are against its tiles, into out
 static inline void coreSceneOut(const struct HollyScene* S, struct HollyScenePoly* Q) {
+	static const TaInts bits = { HOLLY_SCENE_OUT_RIGHT, HOLLY_SCENE_OUT_BELOW, HOLLY_SCENE_OUT_RIGHT_FAR, HOLLY_SCENE_OUT_BELOW_FAR };
 	float left = Q->tiles[0] ? (float) (Q->tiles[0] * CORE_TILE) : -INFINITY, top = Q->tiles[1] ? (float) (Q->tiles[1] * CORE_TILE) : -INFINITY;
 	float right = (float) ((Q->tiles[2] + 1) * CORE_TILE) - 0.5f, bottom = (float) ((Q->tiles[3] + 1) * CORE_TILE) - 0.5f;
-	uint32_t out = 0;
+	// (as vectors for taColour()'s reason; a corner that isn't a number is out)
+	TaFloats least = { left, top, left, top }, most = { right, bottom, right + 0.4375f, bottom + 0.4375f };
+	TaInts before = { 0 }, after = { 0 };
 	for (unsigned c = 0; c < Q->corners; ++c) {
 		const struct HollySceneVertex* V = &S->vertices[Q->at[c]];
-		out |= (V->x >= left && V->y >= top ? 0u : HOLLY_SCENE_OUT_BEFORE) | (V->x <= right ? 0u : HOLLY_SCENE_OUT_RIGHT) | (V->y <= bottom ? 0u : HOLLY_SCENE_OUT_BELOW) |
-		       (V->x <= right + 0.4375f ? 0u : HOLLY_SCENE_OUT_RIGHT_FAR) | (V->y <= bottom + 0.4375f ? 0u : HOLLY_SCENE_OUT_BELOW_FAR);
+		TaFloats at = { V->x, V->y, V->x, V->y };
+		before |= ~(at >= least);
+		after |= ~(at <= most);
 	}
-	Q->out = out;
+	after &= bits;
+	Q->out = ((before[0] | before[1]) & HOLLY_SCENE_OUT_BEFORE) | after[0] | after[1] | after[2] | after[3];
 }
 
 // The table of the polygons a list has given so far: a polygon's key (plus 1; 0 is a free place) and its
