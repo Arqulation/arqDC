@@ -333,12 +333,15 @@ static void hollyTaInit(struct Holly* H, bool carryOn) {
 // ---- The object lists
 
 // The tiles across and down (TA_GLOB_TILE_CLIP: the last tile's x in bits 0-5, y in 16-19)
-static void taTiles(const struct Holly* H, unsigned* across, unsigned* down) {
-	uint32_t clip = HOLLY_TPVR(H, PVR_TA_GLOB_TILE_CLIP);
+static inline void taTilesOf(uint32_t clip, unsigned* across, unsigned* down) {
 	*across = (clip & 0x3F) + 1;
 	*down = ((clip >> 16) & 0xF) + 1;
 	*across = *across > 40 ? 40 : *across;
 	*down = *down > 15 ? 15 : *down;
+}
+
+static void taTiles(const struct Holly* H, unsigned* across, unsigned* down) {
+	taTilesOf(HOLLY_TPVR(H, PVR_TA_GLOB_TILE_CLIP), across, down);
 }
 
 // A list's object pointer blocks in words (TA_ALLOC_CTRL: two bits a list, 0 for none, then 8, 16 or 32)
@@ -467,9 +470,9 @@ static int taTile(float v) {
 	return v >= 4096.0f ? 128 : (int) v >> 5;
 }
 
-// The tiles (x and y least, x and y most) the box around n points covers, in the global tile clip and
-// in the user clip when that is inside; false for none.
-static bool taBox(const struct Holly* H, const float* x, const float* y, unsigned n, int box[4]) {
+// The tiles (x and y least, x and y most) the box around n points covers, in the global tile clip (as
+// TA_GLOB_TILE_CLIP has it) and in the user clip when its mode is inside; false for none.
+static bool taBoxIn(uint32_t global, unsigned mode, const uint8_t clip[4], const float* x, const float* y, unsigned n, int box[4]) {
 	float x0 = x[0], x1 = x[0], y0 = y[0], y1 = y[0];
 	for (unsigned i = 1; i < n; ++i) {
 		x0 = x[i] < x0 ? x[i] : x0;
@@ -478,18 +481,22 @@ static bool taBox(const struct Holly* H, const float* x, const float* y, unsigne
 		y1 = y[i] > y1 ? y[i] : y1;
 	}
 	unsigned across, down;
-	taTiles(H, &across, &down);
+	taTilesOf(global, &across, &down);
 	box[0] = taTile(x0) < 0 ? 0 : taTile(x0);
 	box[1] = taTile(y0) < 0 ? 0 : taTile(y0);
 	box[2] = taTile(x1) >= (int) across ? (int) across - 1 : taTile(x1);
 	box[3] = taTile(y1) >= (int) down ? (int) down - 1 : taTile(y1);
-	if (H->taClipMode == 2) {
-		box[0] = box[0] < H->taClip[0] ? H->taClip[0] : box[0];
-		box[1] = box[1] < H->taClip[1] ? H->taClip[1] : box[1];
-		box[2] = box[2] > H->taClip[2] ? H->taClip[2] : box[2];
-		box[3] = box[3] > H->taClip[3] ? H->taClip[3] : box[3];
+	if (mode == 2) {
+		box[0] = box[0] < clip[0] ? clip[0] : box[0];
+		box[1] = box[1] < clip[1] ? clip[1] : box[1];
+		box[2] = box[2] > clip[2] ? clip[2] : box[2];
+		box[3] = box[3] > clip[3] ? clip[3] : box[3];
 	}
 	return box[0] <= box[2] && box[1] <= box[3];
+}
+
+static bool taBox(const struct Holly* H, const float* x, const float* y, unsigned n, int box[4]) {
+	return taBoxIn(HOLLY_TPVR(H, PVR_TA_GLOB_TILE_CLIP), H->taClipMode, H->taClip, x, y, n, box);
 }
 
 // taBox() for each of a strip's triangles, their boxes' sides apart: a bit each for those in some tile.
@@ -1004,6 +1011,217 @@ static void hollyTaParameter(struct Holly* H, const uint32_t* block) {
 		return;
 	}
 	// 3 and 6 aren't parameters: the manual names no error for them (docs/OPEN.md 19)
+}
+
+// ---- Where the parameters go, ahead of all of it
+
+// TA_ITP_CURRENT only goes by which polygons are in some tile and by their sizes. The tile accelerator's
+// thread (ta-thread.inc) works it out for the blocks it has been given before it does the rest of their
+// work: games read it at each list's end, and would wait for all of that. What it takes, as struct Holly
+// keeps it, and the registers' copies; itp what TA_ITP_CURRENT will be.
+struct TaPlace {
+	uint32_t itp, base, limit, global;  // (TA_ISP_BASE, TA_ISP_LIMIT and TA_GLOB_TILE_CLIP)
+	uint32_t pcw, isp;
+	uint8_t list, kind, stripLength, clipMode, clip[4], count;
+	bool half;
+	int8_t volume[4];
+	// The strip's vertices, and a bit for each: those in a tile, and those that are a NaN; the edges, in
+	// pixels, a vertex is in some tile between
+	unsigned in, odd;
+	float x[8], y[8], low[2], high[2];
+	uint32_t param[16];
+};
+
+static void taPlaceEdges(struct TaPlace* P) {
+	unsigned across, down;
+	taTilesOf(P->global, &across, &down);
+	unsigned low[2] = { 0, 0 }, high[2] = { across, down };
+	if (P->clipMode == 2) {
+		for (unsigned i = 0; i < 2; ++i) {
+			low[i] = P->clip[i];
+			high[i] = high[i] < P->clip[2 + i] + 1u ? high[i] : P->clip[2 + i] + 1u;
+		}
+	}
+	for (unsigned i = 0; i < 2; ++i) {
+		P->low[i] = 32 * low[i];
+		P->high[i] = 32 * high[i];
+	}
+}
+
+// As the accelerator is, all it was given done
+static void taPlaceFrom(struct TaPlace* P, const struct Holly* H) {
+	P->itp = HOLLY_TPVR(H, PVR_TA_ITP_CURRENT);
+	P->base = HOLLY_TPVR(H, PVR_TA_ISP_BASE);
+	P->limit = HOLLY_TPVR(H, PVR_TA_ISP_LIMIT);
+	P->global = HOLLY_TPVR(H, PVR_TA_GLOB_TILE_CLIP);
+	P->pcw = H->taPcw;
+	P->isp = H->taIsp;
+	P->list = H->taList;
+	P->kind = H->taVertexKind;
+	P->stripLength = H->taStripLength;
+	P->clipMode = H->taClipMode;
+	memcpy(P->clip, H->taClip, sizeof(P->clip));
+	P->count = H->taCount;
+	P->half = H->taHalf;
+	memcpy(P->volume, H->taVolume, sizeof(P->volume));
+	memcpy(P->x, H->taX, sizeof(P->x));
+	memcpy(P->y, H->taY, sizeof(P->y));
+	memcpy(P->param, H->taParam, 32);
+	P->in = P->odd = 0;
+	for (unsigned i = 0; i < P->count; ++i) {
+		P->odd |= (unsigned) (P->x[i] != P->x[i] || P->y[i] != P->y[i]) << i;
+	}
+	taPlaceEdges(P);
+}
+
+static void taPlaceRegister(struct TaPlace* P, uint32_t r, uint32_t v) {
+	switch (r) {
+	case PVR_TA_ISP_BASE: P->base = v; break;
+	case PVR_TA_ISP_LIMIT: P->limit = v; break;
+	case PVR_TA_GLOB_TILE_CLIP:
+		P->global = v;
+		P->in = 0;  // (the strip's vertices so far are looked at again)
+		taPlaceEdges(P);
+		break;
+	}
+}
+
+static void taPlaceStrobe(struct TaPlace* P, uint32_t r) {
+	P->list = TA_LIST_NONE;
+	P->half = false;
+	P->count = 0;
+	P->in = P->odd = 0;
+	P->volume[0] = -1;
+	if (r == PVR_SOFTRESET) {
+		P->stripLength = 1;
+		P->clipMode = 0;
+		taPlaceEdges(P);
+	} else if (r != PVR_TA_LIST_CONT) {
+		P->itp = P->base;
+	}
+}
+
+static inline void taPlaceStore(struct TaPlace* P, unsigned n) {
+	uint32_t at = P->itp & 0xFFFFFC;
+	P->itp = at + 4 * n > (P->limit & 0xFFFFFC) ? P->itp : at + 4 * n;
+}
+
+static void taPlaceVertex(struct TaPlace* P, const uint32_t* p) {
+	unsigned c = P->count++;
+	float x = taFloat(p[1]), y = taFloat(p[2]);
+	P->x[c] = x;
+	P->y[c] = y;
+	P->in |= (unsigned) ((x >= P->low[0]) & (x < P->high[0]) & (y >= P->low[1]) & (y < P->high[1])) << c;
+	P->odd |= (unsigned) ((x != x) | (y != y)) << c;
+	bool end = p[0] & 0x10000000;
+	unsigned n = P->count;
+	if (n != P->stripLength + 2u && !end) {
+		return;
+	}
+	if (n >= 3) {
+		// (a vertex in a tile puts its triangles in it, but for a NaN among them)
+		bool on = P->in && !P->odd;
+		int box[4];
+		for (unsigned k = 0; k < n - 2 && !on; ++k) {
+			on = taBoxIn(P->global, P->clipMode, P->clip, P->x + k, P->y + k, 3, box);
+		}
+		if (on) {
+			bool volumes = P->pcw & 0x40;
+			taPlaceStore(P, (volumes ? 5 : 3) + (3 + taSkip(P->pcw) * (volumes ? 2 : 1)) * n);
+		}
+		P->x[0] = P->x[n - 2];
+		P->x[1] = P->x[n - 1];
+		P->y[0] = P->y[n - 2];
+		P->y[1] = P->y[n - 1];
+		P->in = P->in >> (n - 2);
+		P->odd = P->odd >> (n - 2);
+		P->count = 2;
+	}
+	if (end) {
+		P->count = 0;
+		P->in = P->odd = 0;
+	}
+}
+
+// taSprite()'s and taVolumeTriangle()'s
+static void taPlaceSprite(struct TaPlace* P, const uint32_t* p) {
+	float x[4] = { taFloat(p[1]), taFloat(p[4]), taFloat(p[7]), taFloat(p[10]) };
+	float y[4] = { taFloat(p[2]), taFloat(p[5]), taFloat(p[8]), taFloat(p[11]) };
+	bool textured = P->pcw & 8, offset = textured && (P->pcw & 4);
+	int box[4];
+	if (taBoxIn(P->global, P->clipMode, P->clip, x, y, 4, box)) {
+		taPlaceStore(P, 3 + 4 * (3 + (textured ? 2 + offset : 1)));
+	}
+}
+
+static void taPlaceVolume(struct TaPlace* P, const uint32_t* p) {
+	float x[3] = { taFloat(p[1]), taFloat(p[4]), taFloat(p[7]) }, y[3] = { taFloat(p[2]), taFloat(p[5]), taFloat(p[8]) };
+	int box[4];
+	bool on = taBoxIn(P->global, P->clipMode, P->clip, x, y, 3, box);
+	// (of the volume's box only whether there is one matters)
+	P->volume[0] = on ? 0 : P->volume[0];
+	if (P->isp >> 29) {
+		on = P->volume[0] >= 0;
+		P->volume[0] = -1;
+	}
+	if (on) {
+		taPlaceStore(P, 12);
+	}
+}
+
+// hollyTaParameter() as far as TA_ITP_CURRENT goes
+static inline void taPlaceParameter(struct TaPlace* P, const uint32_t* block) {
+	const uint32_t* p = block;
+	if (P->half) {
+		memcpy(P->param + 8, block, 32);
+		P->half = false;
+		p = P->param;
+	} else if (taLongOf(P->list, P->kind, P->pcw, block[0])) {
+		memcpy(P->param, block, 32);
+		P->half = true;
+		return;
+	}
+	uint32_t pcw = p[0];
+	unsigned type = pcw >> 29;
+	if (type == 7) {
+		if (P->list != TA_LIST_NONE) {
+			switch (P->kind) {
+			case TA_VERTEX_POLYGON: taPlaceVertex(P, p); break;
+			case TA_VERTEX_SPRITE: taPlaceSprite(P, p); break;
+			case TA_VERTEX_VOLUME: taPlaceVolume(P, p); break;
+			}
+		}
+		return;
+	}
+	P->count = 0;
+	P->in = P->odd = 0;
+	if (type == 0) {
+		P->list = TA_LIST_NONE;
+	} else if (type == 1) {
+		P->clip[0] = p[4] & 0x3F;
+		P->clip[1] = p[5] & 0xF;
+		P->clip[2] = p[6] & 0x3F;
+		P->clip[3] = p[7] & 0xF;
+		taPlaceEdges(P);
+	} else if (type == 2 || type == 4 || type == 5) {
+		if (P->list == TA_LIST_NONE) {
+			P->list = (pcw >> 24) & 7;
+			P->volume[0] = -1;
+		}
+		if (type == 2) {
+			return;
+		}
+		static const uint8_t stripLength[4] = { 1, 2, 4, 6 };
+		if (pcw & 0x00800000) {
+			P->stripLength = stripLength[(pcw >> 18) & 3];
+		}
+		P->clipMode = (pcw >> 16) & 3;
+		P->pcw = pcw;
+		P->isp = p[1];
+		P->kind = P->list == TA_LIST_OPAQUE_MODIFIER || P->list == TA_LIST_TRANSLUCENT_MODIFIER ? TA_VERTEX_VOLUME
+		          : type == 5 ? TA_VERTEX_SPRITE : TA_VERTEX_POLYGON;
+		taPlaceEdges(P);
+	}
 }
 
 // ---- The YUV converter

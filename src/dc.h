@@ -59,7 +59,7 @@ struct DCUnmapped {
 // vertex's block but queue it is nothing (1), or to flip half, its parameter being of two blocks (2); 0 when
 // there may be more, or the thread hasn't the state. stop: the count of queued blocks at which one more has
 // to be given, or there may be no room; until then the CPU's side needn't look at what the thread writes.
-enum { DC_TA_QUEUE = 1 << 13, DC_TA_PUBLISH = 1 << 6 };
+enum { DC_TA_QUEUE = 1 << 14, DC_TA_PUBLISH = 1 << 6 };
 struct DcTaQueue {
 	uint32_t (*blocks)[8];
 	uint8_t* kinds;

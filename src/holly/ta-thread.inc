@@ -8,8 +8,10 @@
 // converter's), its registers (a copy, dc->taRegs: a write to one is queued too), its runs and the object
 // lists are the thread's. The CPU's side waits for the thread (dcTaSync()) before anything else looks at
 // or changes those: a state, a write to the video RAM the lists are in; a read of a register the
-// accelerator changes waits only for the blocks (dcTaSettle()). With no blocks to take, the thread makes
-// the polygons of the lists that have ended ahead of their render, some at a time (taAhead()).
+// accelerator changes waits only for the blocks (dcTaSettle()), and one of TA_ITP_CURRENT, which games
+// read at each list's end, only for where the parameters go to have been worked out, which the thread
+// does first for all the blocks it has been given (ta.inc's struct TaPlace). With no blocks to take, the
+// thread makes the polygons of the lists that have ended ahead of their render, some at a time (taAhead()).
 //
 // A render needn't wait either, when the renderer can take its scene later (dcSetRendererLate()): the
 // scene is made on the thread in its turn, and the CPU's side gives the renderer at once what has to be
@@ -18,9 +20,9 @@
 //
 // The interrupt a list's end raises comes when it would without the thread: the CPU's side follows the
 // parameters' control words just enough to know where the lists end. The errors (the parameters or the
-// lists out of room, a strip cut short) come at the next wait instead, always at the same one. The CPU
-// reading the lists or the parameters from the video RAM while they are being made may find them
-// unfinished; that and the errors' times are all that differs.
+// lists out of room, a strip cut short) come at the next wait instead, or at the next render but one,
+// always at the same one. The CPU reading the lists or the parameters from the video RAM while they are
+// being made may find them unfinished; that and the errors' times are all that differs.
 
 #ifndef DC_THREADS
 #if defined(_WIN32) || defined(__EMSCRIPTEN__)
@@ -43,14 +45,50 @@ enum { TA_CYCLES = 4, TA_TEXTURES = 1024, TA_SEEN = 4096 };
 enum { TA_BLOCK, TA_REG, TA_STROBE, TA_SCENE };  // what is queued: 32 bytes, a register, a strobe, a render
 
 // The textures the polygons since a TA_LIST_INIT named (TSP and texture control words), each once (seen:
-// a table of their places plus 1); where their tiles' first blocks are. odd: there may be others.
+// a table of their places plus 1); where their tiles' first blocks are, and where their parameters may be,
+// from the megabyte they count from. odd: there may be others.
 struct TaCycle {
 	uint32_t textures[TA_TEXTURES + 1][2];
 	uint32_t count;
 	uint16_t seen[TA_SEEN];
-	uint32_t low, high;
+	uint32_t low, high, paramLow, paramHigh, paramBase;
 	bool odd;
 };
+
+// Spans of 32-bit path offsets, least and most: those that meet are one
+struct TaSpans {
+	uint32_t at[8][2];
+	unsigned count;
+};
+
+static void taSpanAdd(struct TaSpans* S, uint32_t low, uint32_t high) {
+	if (low > high) {
+		return;
+	}
+	for (unsigned i = 0; i < S->count;) {
+		if (taMeet(low, high, S->at[i][0], S->at[i][1]) || S->count == 8) {
+			low = low < S->at[i][0] ? low : S->at[i][0];
+			high = high > S->at[i][1] ? high : S->at[i][1];
+			--S->count;
+			S->at[i][0] = S->at[S->count][0];
+			S->at[i][1] = S->at[S->count][1];
+			i = 0;
+		} else {
+			++i;
+		}
+	}
+	S->at[S->count][0] = low;
+	S->at[S->count++][1] = high;
+}
+
+static inline bool taSpansHold(const struct TaSpans* S, uint32_t a) {
+	for (unsigned i = 0; i < S->count; ++i) {
+		if (a >= S->at[i][0] && a <= S->at[i][1]) {
+			return true;
+		}
+	}
+	return false;
+}
 
 struct DcTaThread {
 	struct DcTaQueue q;
@@ -61,15 +99,24 @@ struct DcTaThread {
 	uint32_t regs[0x400];
 	// The CPU's side: whether the state is the thread's; the list open, the vertices' kind, the global
 	// parameter and a 64-byte parameter's first half's (with q.half, whether it has come), as ta.inc keeps
-	// them; the 32-bit path offsets the object lists may be between
-	bool feeding;
+	// them; the 32-bit path offsets the object lists may be at. spanDue:
+	// a register they go by was written since, which matters once a list opens; nextLow and nextHigh:
+	// what TA_NEXT_OPB may be between
+	bool feeding, spanDue;
 	uint8_t list, kind;
 	uint32_t pcw, first;
-	uint32_t low, high;
-	// a scene to be made: the blocks queued when it was; the 32-bit path offsets its parameters and its
-	// region array may be between
+	struct TaSpans lists;
+	uint32_t nextLow, nextHigh;
+	// Where the queued blocks' parameters may go
+	struct TaSpans params;
+	// a scene to be made: the blocks queued when it was; the 32-bit path offsets its parameters, its
+	// background's and its region array are at
 	uint64_t scene;
-	uint32_t paramLow, paramHigh, regionLow, regionHigh;
+	struct TaSpans sceneAt;
+	// Whether the thread works out ahead where the parameters go: not for a game that reads TA_NEXT_OPB as
+	// well, which waits for all the work; until that many more reads of TA_ITP_CURRENT without
+	bool placing;
+	unsigned placingAfter;
 	// Where the parameters of the runs made into polygons ahead may be, and the CPU's side's writes there:
 	// so far, and at each of the last renders asked for
 	uint32_t madeLow, madeHigh;
@@ -82,8 +129,13 @@ struct DcTaThread {
 	bool sleeping, waiting, quit;
 	// The thread is making polygons ahead (taAhead()), and the CPU's side wants it not to: it has the state
 	bool making, hold;
-	// The thread's: the errors raised since the last wait (SB_ISTERR's bits)
-	uint32_t errors;
+	// The thread's: the errors raised since the last wait or scene (SB_ISTERR's bits), and those before the
+	// last scenes asked for
+	uint32_t errors, sceneErrors[TA_ASKED];
+	uint8_t apart1[64];
+	// Where the parameters go, worked out for the first placed of the blocks
+	uint64_t placed;
+	struct TaPlace place;
 };
 
 static void dcTaRaise(struct DC* dc, unsigned source) {
@@ -118,6 +170,8 @@ static void taScene(struct DC* dc, const uint32_t* block) {
 	dc->taRuns.written = dc->taThread->asked[to.asked];
 	hollyScene(&dc->holly, &dc->core, S);
 	hollySceneMove(I, S);
+	dc->taThread->sceneErrors[to.asked] |= dc->taThread->errors;
+	dc->taThread->errors = 0;
 	to.ready(to.user, I);
 }
 
@@ -138,6 +192,32 @@ static bool taAhead(struct DC* dc, struct DcTaThread* T, unsigned* runs) {
 	}
 	__atomic_store_n(&T->making, false, __ATOMIC_SEQ_CST);
 	return may;
+}
+
+static void taTold(struct DcTaThread* T) {
+	if (__atomic_load_n(&T->waiting, __ATOMIC_SEQ_CST)) {
+		pthread_mutex_lock(&T->lock);
+		pthread_cond_signal(&T->taken);
+		pthread_mutex_unlock(&T->lock);
+	}
+}
+
+// Where the parameters go worked out for every block given so far
+static inline void taPlaces(struct DcTaThread* T) {
+	uint64_t given = __atomic_load_n(&T->q.published, __ATOMIC_ACQUIRE), placed = T->placed;
+	if (placed == given) {
+		return;
+	}
+	for (; placed != given; ++placed) {
+		const uint32_t* b = T->q.blocks[placed & (TA_QUEUE - 1)];
+		switch (T->kinds[placed & (TA_QUEUE - 1)]) {
+		case TA_BLOCK: taPlaceParameter(&T->place, b); break;
+		case TA_REG: taPlaceRegister(&T->place, b[0], b[1]); break;
+		case TA_STROBE: taPlaceStrobe(&T->place, b[0]); break;
+		}
+	}
+	__atomic_store_n(&T->placed, placed, __ATOMIC_SEQ_CST);
+	taTold(T);
 }
 
 static void* taWork(void* user) {
@@ -172,6 +252,9 @@ static void* taWork(void* user) {
 			continue;
 		}
 		while (done != given) {
+			if (T->placing && (!(done & 63) || T->placed == done)) {
+				taPlaces(T);
+			}
 			const uint32_t* b = blocks[done & (TA_QUEUE - 1)];
 			switch (kinds[done & (TA_QUEUE - 1)]) {
 			case TA_BLOCK:
@@ -192,12 +275,12 @@ static void* taWork(void* user) {
 			}
 			++done;
 			if (!(done & 255) || done == given) {
-				__atomic_store_n(&T->q.done, done, __ATOMIC_SEQ_CST);
-				if (__atomic_load_n(&T->waiting, __ATOMIC_SEQ_CST)) {
-					pthread_mutex_lock(&T->lock);
-					pthread_cond_signal(&T->taken);
-					pthread_mutex_unlock(&T->lock);
+				if (dc->taRuns.check && T->placing && done == T->placed) {
+					++dc->taRuns.placed;
+					dc->taRuns.misplaced += T->place.itp != T->regs[PVR_TA_ITP_CURRENT >> 2] || T->place.count != dc->holly.taCount;
 				}
+				__atomic_store_n(&T->q.done, done, __ATOMIC_SEQ_CST);
+				taTold(T);
 			}
 		}
 	}
@@ -221,33 +304,46 @@ static void taPublish(struct DcTaThread* T) {
 	}
 }
 
-// Until the thread has taken that many blocks
-static void taWait(struct DcTaThread* T, uint64_t blocks) {
+// Until the thread's count (q.done or placed) of blocks is that many
+static void taWaitFor(struct DcTaThread* T, const uint64_t* count, uint64_t blocks) {
 	taPublish(T);
 	for (unsigned spin = 0; spin < 512; ++spin) {
-		if (__atomic_load_n(&T->q.done, __ATOMIC_ACQUIRE) >= blocks) {
+		if (__atomic_load_n(count, __ATOMIC_ACQUIRE) >= blocks) {
 			return;
 		}
 		taPause();
 	}
 	pthread_mutex_lock(&T->lock);
 	__atomic_store_n(&T->waiting, true, __ATOMIC_SEQ_CST);
-	while (__atomic_load_n(&T->q.done, __ATOMIC_SEQ_CST) < blocks) {
+	while (__atomic_load_n(count, __ATOMIC_SEQ_CST) < blocks) {
 		pthread_cond_wait(&T->taken, &T->lock);
 	}
 	__atomic_store_n(&T->waiting, false, __ATOMIC_SEQ_CST);
 	pthread_mutex_unlock(&T->lock);
 }
 
-// The errors the thread has met, once it has taken every block
-static void taErrors(struct DC* dc, struct DcTaThread* T) {
-	uint32_t errors = T->errors;
-	T->errors = 0;
+// Until the thread has taken that many blocks
+static void taWait(struct DcTaThread* T, uint64_t blocks) {
+	taWaitFor(T, &T->q.done, blocks);
+}
+
+static void taRaise(struct DC* dc, uint32_t errors) {
 	for (unsigned i = 0; errors; ++i, errors >>= 1) {
 		if (errors & 1) {
 			hollyRaise(&dc->holly, 0x200 | i);
 		}
 	}
+}
+
+// The errors the thread has met, once it has taken every block
+static void taErrors(struct DC* dc, struct DcTaThread* T) {
+	uint32_t errors = T->errors;
+	T->errors = 0;
+	for (unsigned i = 0; i < TA_ASKED; ++i) {
+		errors |= T->sceneErrors[i];
+		T->sceneErrors[i] = 0;
+	}
+	taRaise(dc, errors);
 }
 
 static void dcTaSync(struct DC* dc) {
@@ -270,32 +366,40 @@ static void dcTaSync(struct DC* dc) {
 	taErrors(dc, T);
 }
 
-// Where the object lists may be by the registers as the CPU's side has them, into the thread's span
+// Where the object lists and the parameters may go by the registers as the CPU's side has them, into the
+// thread's spans and the cycle's
 static void taSpan(struct DC* dc, struct DcTaThread* T) {
 	const struct Holly* H = &dc->holly;
 	uint32_t mask = H->vramMask & ~3u, words = 0;
-	uint32_t base = HOLLY_PVR(H, PVR_TA_OL_BASE) & 0xFFFFFC, next = HOLLY_PVR(H, PVR_TA_NEXT_OPB_INIT) & 0xFFFFFC;
-	uint32_t limit = HOLLY_PVR(H, PVR_TA_OL_LIMIT) & 0xFFFFFC;
+	uint32_t base = HOLLY_PVR(H, PVR_TA_OL_BASE) & 0xFFFFFC, limit = HOLLY_PVR(H, PVR_TA_OL_LIMIT) & 0xFFFFFC;
 	for (unsigned l = 0; l <= TA_LIST_PUNCH_THROUGH; ++l) {
 		unsigned code = (HOLLY_PVR(H, PVR_TA_ALLOC_CTRL) >> (4 * l)) & 3;
 		words += code ? 4u << code : 0;
 	}
 	uint32_t last = base + 4 * words * HOLLY_TILES;
-	uint32_t low = base < next ? base : next, high = last > next ? last : next;
-	low = limit < low ? limit : low;
-	high = (limit > high ? limit : high) + 128;  // (the block a limit lets through)
+	T->nextLow = limit < T->nextLow ? limit : T->nextLow;
+	T->nextHigh = limit > T->nextHigh ? limit : T->nextHigh;
+	uint32_t low = base < T->nextLow ? base : T->nextLow, high = (last > T->nextHigh ? last : T->nextHigh) + 128;  // (the block a limit lets through)
 	if (high > mask) {
 		low = 0;
 		high = mask;
 	}
-	T->low = low < T->low ? low : T->low;
-	T->high = high > T->high ? high : T->high;
+	taSpanAdd(&T->lists, low, high);
 	low = HOLLY_PVR(H, PVR_TA_ISP_BASE) & 0xFFFFFC;
 	high = HOLLY_PVR(H, PVR_TA_ISP_LIMIT) & 0xFFFFFC;
-	T->paramLow = low < T->paramLow ? low : T->paramLow;
-	T->paramHigh = high > T->paramHigh ? high : T->paramHigh;
+	taSpanAdd(&T->params, low, high);
 	T->madeLow = low < T->madeLow ? low : T->madeLow;
 	T->madeHigh = high > T->madeHigh ? high : T->madeHigh;
+	struct TaCycle* C = &T->cycles[T->cycle];
+	if (C->paramLow <= C->paramHigh && C->paramBase != (low & 0xF00000)) {
+		low = 0;  // (from two megabytes: anywhere)
+		high = 0xFFFFFF;
+	} else {
+		C->paramBase = low & 0xF00000;
+	}
+	C->paramLow = low < C->paramLow ? low : C->paramLow;
+	C->paramHigh = high > C->paramHigh ? high : C->paramHigh;
+	T->spanDue = false;
 }
 
 // The state goes to the thread: what the CPU's side follows, and where the object lists may be (the
@@ -307,16 +411,24 @@ static void taFeedBegin(struct DC* dc, struct DcTaThread* T) {
 	T->kind = H->taVertexKind;
 	T->pcw = H->taPcw;
 	T->first = H->taParam[0];
-	T->low = dc->taRuns.low;
-	T->high = dc->taRuns.high;
-	T->paramLow = T->regionLow = ~0u;
-	T->paramHigh = T->regionHigh = 0;
+	T->lists.count = T->params.count = 0;
+	for (unsigned r = 0; r < 10; ++r) {
+		const struct HollyTaRun* M = &dc->taRuns.run[r];
+		if (M->usable) {
+			taSpanAdd(&T->lists, M->low, M->high);
+			taSpanAdd(&T->lists, M->moreLow, M->moreHigh);
+		}
+	}
 	T->madeLow = dc->taRuns.madeLow;
 	T->madeHigh = dc->taRuns.madeHigh;
-	uint32_t next = T->regs[PVR_TA_NEXT_OPB >> 2] & 0xFFFFFC;
-	T->low = next < T->low ? next : T->low;
-	T->high = next + 128 > T->high ? next + 128 : T->high;
+	T->nextLow = T->nextHigh = T->regs[PVR_TA_NEXT_OPB >> 2] & 0xFFFFFC;
 	taSpan(dc, T);
+	// (the thread has no blocks; the next given tell it)
+	T->placing = !T->placingAfter;
+	if (T->placing) {
+		taPlaceFrom(&T->place, H);
+		T->placed = T->q.queued;
+	}
 	T->feeding = true;
 	__atomic_store_n(&T->hold, false, __ATOMIC_SEQ_CST);
 }
@@ -332,6 +444,20 @@ static void dcTaSettle(struct DC* dc) {
 	T->q.plain = 0;
 	taErrors(dc, T);
 	taFeedBegin(dc, T);
+}
+
+static uint32_t dcTaRead(struct DC* dc, uint32_t r) {
+	struct DcTaThread* T = dc->taThread;
+	if (T && r != PVR_TA_ITP_CURRENT) {
+		T->placingAfter = 256;
+	} else if (T && T->feeding && T->placing) {
+		taWaitFor(T, &T->placed, T->q.queued);
+		return T->place.itp;
+	} else if (T && T->placingAfter) {
+		--T->placingAfter;
+	}
+	dcTaSettle(dc);
+	return HOLLY_TPVR(&dc->holly, r);
 }
 
 static void taQueue(struct DcTaThread* T, unsigned kind, const void* block, size_t size) {
@@ -360,7 +486,10 @@ static void dcTaReg(struct DC* dc, uint32_t r, uint32_t v) {
 	}
 	taQueue(T, TA_REG, (const uint32_t[2]) { r, v }, 8);
 	dc->holly.pvr[r >> 2] = v;
-	taSpan(dc, T);
+	T->spanDue = true;
+	if (T->list != TA_LIST_NONE) {
+		taSpan(dc, T);
+	}
 }
 
 // Where the cycle's lists' first blocks are, for a render to find it by
@@ -385,6 +514,8 @@ static void dcTaStrobe(struct DC* dc, uint32_t r) {
 		memset(C->seen, 0, sizeof(C->seen));
 		C->low = ~0u;
 		C->high = 0;
+		C->paramLow = ~0u;
+		C->paramHigh = 0;
 		C->odd = false;
 	}
 	if (T && r != PVR_SOFTRESET) {
@@ -395,6 +526,10 @@ static void dcTaStrobe(struct DC* dc, uint32_t r) {
 		return;
 	}
 	taQueue(T, TA_STROBE, &r, 4);
+	if (r == PVR_TA_LIST_INIT) {
+		T->nextLow = T->nextHigh = HOLLY_PVR(&dc->holly, PVR_TA_NEXT_OPB_INIT) & 0xFFFFFC;
+	}
+	T->spanDue = true;
 	T->list = TA_LIST_NONE;
 	T->q.half = false;
 	T->q.plain = 0;
@@ -473,6 +608,9 @@ static bool dcTaFeed(struct DC* dc, const uint32_t* block) {
 		          : pcw >> 29 == 5 ? TA_VERTEX_SPRITE : TA_VERTEX_POLYGON;
 		break;
 	}
+	if (T->spanDue && T->list != TA_LIST_NONE) {
+		taSpan(dc, T);
+	}
 	T->q.plain = T->list == TA_LIST_NONE ? 0 : taLongOf(T->list, T->kind, T->pcw, 0xE0000000) ? 2 : 1;
 	if (T->q.plain == 2) {
 		T->first = 0xE0000000;  // (compiled code may queue the next first half, a vertex's)
@@ -495,14 +633,29 @@ static inline void taWrote(struct DcTaThread* T, uint32_t a) {
 	W->high[i] = a > W->high[i] ? a : W->high[i];
 }
 
+// Whether the CPU's side writes at a where the parameters of blocks not taken yet may go: not from where
+// the last of them ends on, where games put the background's
+static bool taWritesUnder(struct DC* dc, struct DcTaThread* T, uint32_t a) {
+	if (__atomic_load_n(&T->q.done, __ATOMIC_ACQUIRE) >= T->q.queued || !taSpansHold(&T->params, a)) {
+		return false;
+	}
+	if (!T->placing) {
+		return true;
+	}
+	taWaitFor(T, &T->placed, T->q.queued);
+	uint32_t base = HOLLY_PVR(&dc->holly, PVR_TA_ISP_BASE) & 0xFFFFFC, limit = HOLLY_PVR(&dc->holly, PVR_TA_ISP_LIMIT) & 0xFFFFFC;
+	return a < base || a > limit || a < (T->place.itp & 0xFFFFFC);
+}
+
 // The video RAM's byte at at (a 64-bit path offset) written by the CPU's side: whether the runs must be
 // told, the thread done
 static inline bool dcTaWritten(struct DC* dc, uint32_t at) {
 	struct DcTaThread* T = dc->taThread;
 	if (T->feeding) {
 		uint32_t a = ((at >> 1) & 0x3FFFFC) | ((at & 4) << 20) | (at & 0x800000);
-		if ((a < T->low || a > T->high) &&
-		    (T->scene <= __atomic_load_n(&T->q.done, __ATOMIC_ACQUIRE) || ((a < T->paramLow || a > T->paramHigh) && (a < T->regionLow || a > T->regionHigh)))) {
+		if (!taSpansHold(&T->lists, a) &&
+		    (!taSpansHold(&T->sceneAt, a) || T->scene <= __atomic_load_n(&T->q.done, __ATOMIC_ACQUIRE)) &&
+		    !taWritesUnder(dc, T, a)) {
 			if (a >= T->madeLow && a <= T->madeHigh) {
 				taWrote(T, a);
 			}
@@ -586,8 +739,17 @@ static bool dcTaLate(struct DC* dc) {
 	if (!T->feeding) {
 		taFeedBegin(dc, T);
 	}
-	T->regionLow = first < T->regionLow ? first : T->regionLow;
-	T->regionHigh = region > T->regionHigh ? region : T->regionHigh;
+	// (one scene is to be made at a time: dcSceneInto() waits for the last)
+	uint32_t params = HOLLY_PVR(H, PVR_PARAM_BASE) & 0xF00000;
+	unsigned vertex = 3 + ((tag >> 24) & 7) * ((tag >> 27) & 1 ? 2 : 1);
+	T->sceneAt.count = 0;
+	taSpanAdd(&T->sceneAt, first, region);
+	taSpanAdd(&T->sceneAt, at, at + 4 * (5 + ((tag & 7) + 3) * vertex));
+	if (C->paramBase == params && C->paramHigh != 0xFFFFFF) {
+		taSpanAdd(&T->sceneAt, C->paramLow, C->paramHigh);
+	} else {
+		taSpanAdd(&T->sceneAt, 0, 0xFFFFFF);
+	}
 	dc->late.on = true;
 	dc->late.width = (most[0] + 1) * CORE_TILE;
 	dc->late.height = (most[1] + 1) * CORE_TILE;
@@ -598,6 +760,13 @@ static bool dcTaLate(struct DC* dc) {
 
 void dcSceneInto(struct DC* dc, struct HollyScene* into, void (*ready)(void* user, struct HollyScene* into), void* user) {
 	struct DcTaThread* T = dc->taThread;
+	if (T->scene) {
+		// the errors before the last render, whose scene is made by now, or nearly
+		taWait(T, T->scene);
+		uint32_t* errors = &T->sceneErrors[(T->askedNext + TA_ASKED - 1) % TA_ASKED];
+		taRaise(dc, *errors);
+		*errors = 0;
+	}
 	T->asked[T->askedNext] = T->written;
 	struct TaSceneInto to = { into, ready, user, T->askedNext };
 	T->askedNext = (T->askedNext + 1) % TA_ASKED;
@@ -654,8 +823,8 @@ static void dcTaRaise(struct DC* dc, unsigned source) {
 static void dcTaSync(struct DC* dc) {
 	(void) dc;
 }
-static void dcTaSettle(struct DC* dc) {
-	(void) dc;
+static uint32_t dcTaRead(struct DC* dc, uint32_t r) {
+	return HOLLY_TPVR(&dc->holly, r);
 }
 static bool dcTaFeed(struct DC* dc, const uint32_t* block) {
 	(void) dc;

@@ -788,6 +788,12 @@ int main(int argc, char** argv) {
 			fwrite(sound, 4, n, wav);
 		}
 		if (hashes > 0 && (f + 1) % hashes == 0) {
+			// (a state waits for the tile accelerator's thread, which may still be writing the lists)
+			static void* waited;
+			waited = waited ? waited : malloc(dcStateSize(dc));
+			if (waited) {
+				dcStateSave(dc, waited);
+			}
 			printf("frame %ld: %llu clocks, PC %08X, RAM %016llX, video RAM %016llX\n", f + 1, (unsigned long long) dc->cpu.cycles,
 				(unsigned) dc->cpu.regs.pc, (unsigned long long) hash(dc->ram, (size_t) dc->ramMask + 1),
 				(unsigned long long) hash(dc->holly.vram, (size_t) dc->holly.vramMask + 1));
@@ -999,6 +1005,9 @@ int main(int argc, char** argv) {
 		fprintf(stderr, ", why");
 		for (unsigned i = 0; i < 16; ++i) {
 			fprintf(stderr, " %llu", (unsigned long long) T->why[i]);
+		}
+		if (T->placed) {
+			fprintf(stderr, ", placed %llu, misplaced %llu", (unsigned long long) T->placed, (unsigned long long) T->misplaced);
 		}
 		if (T->differed) {
 			fprintf(stderr, " (first: list %u, walked %u, taken %u, differing at %u)", T->diff[0], T->diff[1], T->diff[2], T->diff[3]);

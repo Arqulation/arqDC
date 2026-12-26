@@ -26,7 +26,8 @@
 //                         and the frame buffer through the tile accelerator's paths, the renderer's pixels
 //   HOLLY_TA_RUNS(H)      the machine's struct HollyTaRuns (holly.h), or NULL to keep none
 //   HOLLY_TA_FEED(H, b)   whether something else takes the FIFO's 32 bytes b (ta-thread.inc);
-//                         HOLLY_TA_SYNC(H) waits for it, HOLLY_TA_RAISE(H, s) is its interrupts,
+//                         HOLLY_TA_READ(H, r) is a register the accelerator changes, once it has
+//                         done all it was given, HOLLY_TA_RAISE(H, s) is its interrupts,
 //                         HOLLY_TA_REG(H, r, v) says a register it or a scene goes by was written,
 //                         HOLLY_TA_STROBE(H, r) one that starts it over, HOLLY_TA_REGS(H) its registers
 // and calls hollyReset() at power-on, hollyEvents() when HOLLY_NOW() reaches H->nextEvent, and
@@ -43,7 +44,7 @@
 #endif
 #ifndef HOLLY_TA_FEED
 #define HOLLY_TA_FEED(H, block) false
-#define HOLLY_TA_SYNC(H) ((void) 0)
+#define HOLLY_TA_READ(H, r) HOLLY_TPVR(H, r)
 #define HOLLY_TA_REG(H, r, v) ((void) 0)
 #define HOLLY_TA_STROBE(H, r) hollyTaStrobe(H, r)
 #define HOLLY_TA_REGS(H) ((H)->pvr)
@@ -746,8 +747,7 @@ static bool hollySbWrite(struct Holly* H, uint32_t r, uint32_t v) {
 // r is the offset from H'005F8000, a word's.
 static bool hollyPvrRead(struct Holly* H, uint32_t r, uint32_t* v) {
 	if (r == PVR_TA_NEXT_OPB || r == PVR_TA_ITP_CURRENT || (r >= PVR_TA_OL_POINTERS && r < PVR_TA_OL_POINTERS + 4 * HOLLY_TILES)) {
-		HOLLY_TA_SYNC(H);
-		*v = HOLLY_TPVR(H, r);
+		*v = HOLLY_TA_READ(H, r);
 		return true;
 	}
 	switch (r) {

@@ -320,6 +320,8 @@ struct HollyTaRuns {
 	uint64_t made;
 	bool walk, check;
 	uint64_t taken[5], walked[5], checked, differed;
+	// (with check, TA_ITP_CURRENT as the thread works it out ahead: compared, and found different)
+	uint64_t placed, misplaced;
 	uint32_t diff[4];
 	// why lists were walked (HOLLY_WHY_*), and why runs were spoiled
 	uint64_t why[16];
