@@ -1806,21 +1806,22 @@ bool gpuShow(struct Gpu* G, struct DC* dc, GfxTexture* target) {
 		return false;
 	}
 	int s = G->scale, to[4] = { 0, 0, (int) width * s, (int) height * s };
-	// a render of the frame buffer the output reads, unless the CPU wrote into it since
+	// a render of the frame buffer the output reads, unless the CPU wrote into it since: in an interlaced
+	// mode either field's, the later one (a game that draws each field on its own has a whole picture in each)
 	uint32_t first, end, first2, end2;
 	dcFramebufferSpan(dc, 0, &first, &end);
 	dcFramebufferSpan(dc, 1, &first2, &end2);
 	bool interlaced = PVR(dc, PVR_SPG_CONTROL) & 0x10;
+	struct Frame* F = NULL;
 	for (unsigned i = 0; i < FRAMES; ++i) {
-		struct Frame* F = &G->frames[i];
-		if (!F->picture || F->address != first) {
-			continue;
+		struct Frame* f = &G->frames[i];
+		if (f->picture && (f->address == first || (interlaced && f->address == first2)) &&
+		    (!F || (int32_t) (f->render - F->render) > 0)) {
+			F = f;
 		}
-		bool written = dcVramWrittenSince(dc, path64(first), path64(end - 1) + 8, F->render);
-		written |= interlaced && dcVramWrittenSince(dc, path64(first2), path64(end2 - 1) + 8, F->render);
-		if (written) {
-			break;
-		}
+	}
+	if (F && !dcVramWrittenSince(dc, path64(first), path64(end - 1) + 8, F->render) &&
+	    !(interlaced && dcVramWrittenSince(dc, path64(first2), path64(end2 - 1) + 8, F->render))) {
 		// the frame buffer's pixels from the render's: halved across, and a line every factor over 0x400
 		int from[4] = { 0, 0, (int) (width * F->across) * s, (int) ((uint64_t) height * F->factor / 0x400) * s };
 		from[2] = from[2] < F->picture->width ? from[2] : F->picture->width;
