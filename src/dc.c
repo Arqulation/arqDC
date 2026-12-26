@@ -84,6 +84,9 @@ static uint32_t dcTaRead(struct DC* dc, uint32_t r);
 static void dcTaRaise(struct DC* dc, unsigned source);
 #define HOLLY_TA_FEED(H, block) (DC_OF_HOLLY(H)->taThread && dcTaFeed(DC_OF_HOLLY(H), block))
 #define HOLLY_TA_READ(H, r) dcTaRead(DC_OF_HOLLY(H), r)
+struct TaLater;
+static inline struct TaLater* dcTaLater(struct DC* dc);
+#define HOLLY_TA_LATER(H) dcTaLater(DC_OF_HOLLY(H))
 #define HOLLY_TA_RAISE(H, source) dcTaRaise(DC_OF_HOLLY(H), source)
 static void dcTaReg(struct DC* dc, uint32_t r, uint32_t v);
 static void dcTaStrobe(struct DC* dc, uint32_t r);

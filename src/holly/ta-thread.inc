@@ -10,8 +10,9 @@
 // or changes those: a state, a write to the video RAM the lists are in; a read of a register the
 // accelerator changes waits only for the blocks (dcTaSettle()), and one of TA_ITP_CURRENT, which games
 // read at each list's end, only for where the parameters go to have been worked out, which the thread
-// does first for all the blocks it has been given (ta.inc's struct TaPlace). With no blocks to take, the
-// thread makes the polygons of the lists that have ended ahead of their render, some at a time (taAhead()).
+// does first for all the blocks it has been given (ta.inc's struct TaPlace). The vertices' words, which no
+// register goes by, it makes and stores last (struct TaLater). With no blocks to take, it makes the
+// polygons of the lists that have ended ahead of their render, some at a time (taAhead()).
 //
 // A render needn't wait either, when the renderer can take its scene later (dcSetRendererLate()): the
 // scene is made on the thread in its turn, and the CPU's side gives the renderer at once what has to be
@@ -136,7 +137,16 @@ struct DcTaThread {
 	// Where the parameters go, worked out for the first placed of the blocks
 	uint64_t placed;
 	struct TaPlace place;
+	uint8_t apart2[64];
+	// The first of the blocks that are done but for their vertices' words, which are put off (ta.inc's struct
+	// TaLater); q.done counts those done with them
+	uint64_t listed;
+	struct TaLater later;
 };
+
+static inline struct TaLater* dcTaLater(struct DC* dc) {
+	return dc->taThread ? &dc->taThread->later : NULL;  // (with a thread, only it takes blocks)
+}
 
 static void dcTaRaise(struct DC* dc, unsigned source) {
 	struct DcTaThread* T = dc->taThread;
@@ -220,6 +230,16 @@ static inline void taPlaces(struct DcTaThread* T) {
 	taTold(T);
 }
 
+// Strips put off stored, up to most of them; none left, the blocks are done with
+static bool taLaterDone(struct DC* dc, struct DcTaThread* T, uint32_t most) {
+	if (!taLaterStore(&dc->holly, &T->later, most)) {
+		return false;
+	}
+	__atomic_store_n(&T->q.done, T->listed, __ATOMIC_SEQ_CST);
+	taTold(T);
+	return true;
+}
+
 static void* taWork(void* user) {
 	struct DC* dc = user;
 	struct DcTaThread* T = dc->taThread;
@@ -230,6 +250,10 @@ static void* taWork(void* user) {
 	const uint8_t* const kinds = T->q.kinds;
 	for (;;) {
 		uint64_t given = __atomic_load_n(&T->q.published, __ATOMIC_ACQUIRE);
+		if (given == done && T->q.done != done) {
+			taLaterDone(dc, T, 64);
+			continue;
+		}
 		if (given == done && taAhead(dc, T, &ahead)) {
 			continue;
 		}
@@ -269,9 +293,19 @@ static void* taWork(void* user) {
 					since = done + 1;
 				}
 				break;
-			case TA_REG: T->regs[b[0] >> 2] = b[1]; break;
-			case TA_STROBE: hollyTaStrobe(&dc->holly, b[0]); break;
-			case TA_SCENE: taScene(dc, b); break;
+			case TA_REG:
+				T->regs[b[0] >> 2] = b[1];
+				T->later.due = true;
+				break;
+			case TA_STROBE:
+				taLaterStore(&dc->holly, &T->later, ~0u);  // (the next parameters may go over these)
+				hollyTaStrobe(&dc->holly, b[0]);
+				T->later.due = true;
+				break;
+			case TA_SCENE:
+				taLaterStore(&dc->holly, &T->later, ~0u);
+				taScene(dc, b);
+				break;
 			}
 			++done;
 			if (!(done & 255) || done == given) {
@@ -279,8 +313,11 @@ static void* taWork(void* user) {
 					++dc->taRuns.placed;
 					dc->taRuns.misplaced += T->place.itp != T->regs[PVR_TA_ITP_CURRENT >> 2] || T->place.count != dc->holly.taCount;
 				}
-				__atomic_store_n(&T->q.done, done, __ATOMIC_SEQ_CST);
+				__atomic_store_n(&T->listed, done, __ATOMIC_SEQ_CST);
 				taTold(T);
+				if (done - T->q.done >= TA_QUEUE / 4) {
+					taLaterDone(dc, T, ~0u);
+				}
 			}
 		}
 	}
@@ -440,7 +477,7 @@ static void dcTaSettle(struct DC* dc) {
 	if (!T || !T->feeding) {
 		return;
 	}
-	taWait(T, T->q.queued);
+	taWaitFor(T, &T->listed, T->q.queued);
 	T->q.plain = 0;
 	taErrors(dc, T);
 	taFeedBegin(dc, T);
@@ -639,12 +676,17 @@ static bool taWritesUnder(struct DC* dc, struct DcTaThread* T, uint32_t a) {
 	if (__atomic_load_n(&T->q.done, __ATOMIC_ACQUIRE) >= T->q.queued || !taSpansHold(&T->params, a)) {
 		return false;
 	}
-	if (!T->placing) {
+	uint32_t itp;
+	if (T->placing) {
+		taWaitFor(T, &T->placed, T->q.queued);
+		itp = T->place.itp & 0xFFFFFC;
+	} else if (__atomic_load_n(&T->listed, __ATOMIC_ACQUIRE) >= T->q.queued) {
+		itp = T->regs[PVR_TA_ITP_CURRENT >> 2] & 0xFFFFFC;
+	} else {
 		return true;
 	}
-	taWaitFor(T, &T->placed, T->q.queued);
 	uint32_t base = HOLLY_PVR(&dc->holly, PVR_TA_ISP_BASE) & 0xFFFFFC, limit = HOLLY_PVR(&dc->holly, PVR_TA_ISP_LIMIT) & 0xFFFFFC;
-	return a < base || a > limit || a < (T->place.itp & 0xFFFFFC);
+	return a < base || a > limit || a < itp;
 }
 
 // The video RAM's byte at at (a 64-bit path offset) written by the CPU's side: whether the runs must be
@@ -800,7 +842,15 @@ bool dcSetTaThread(struct DC* dc, bool on) {
 		pthread_cond_init(&T->given, NULL);
 		pthread_cond_init(&T->taken, NULL);
 		dc->taThread = T;
-		if (T->q.blocks && !pthread_create(&T->thread, NULL, taWork, dc)) {
+		struct TaLater* L = &T->later;
+		L->blocks = (const uint32_t(*)[8]) T->q.blocks;
+		L->mask = TA_QUEUE - 1;
+		L->capacity = TA_QUEUE / 4 + 512;  // (as many blocks as the thread lets wait)
+		L->strips = malloc(L->capacity * sizeof(*L->strips));
+		L->global = malloc(L->capacity * sizeof(*L->global));
+		L->due = L->globalDue = true;
+		memset(L->from, 0xFF, sizeof(L->from));
+		if (T->q.blocks && L->strips && L->global && !pthread_create(&T->thread, NULL, taWork, dc)) {
 			dc->taRegs = T->regs;
 			dcTaRegsTaken(dc);
 			return true;
@@ -811,6 +861,8 @@ bool dcSetTaThread(struct DC* dc, bool on) {
 	pthread_cond_destroy(&T->given);
 	pthread_cond_destroy(&T->taken);
 	free(T->q.blocks);
+	free(T->later.strips);
+	free(T->later.global);
 	free(T);
 	return !on;
 }
@@ -822,6 +874,10 @@ static void dcTaRaise(struct DC* dc, unsigned source) {
 }
 static void dcTaSync(struct DC* dc) {
 	(void) dc;
+}
+static inline struct TaLater* dcTaLater(struct DC* dc) {
+	(void) dc;
+	return NULL;
 }
 static uint32_t dcTaRead(struct DC* dc, uint32_t r) {
 	return HOLLY_TPVR(&dc->holly, r);

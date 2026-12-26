@@ -594,23 +594,11 @@ static void taBoxEntries(struct Holly* H, const int box[4], uint32_t entry, bool
 // Stores a polygon's n words of parameters at TA_ITP_CURRENT: where they went, as an object list gives
 // it (words from the megabyte TA_ISP_BASE is in, as PARAM_BASE gives it to the renderer), or
 // HOLLY_TA_NONE when they would pass TA_ISP_LIMIT.
-static uint32_t taStore(struct Holly* H, const uint32_t* words, unsigned n) {
+static uint32_t taStoreAt(struct Holly* H, unsigned n) {
 	uint32_t at = HOLLY_TPVR(H, PVR_TA_ITP_CURRENT) & 0xFFFFFC;
 	if (at + 4 * n > (HOLLY_TPVR(H, PVR_TA_ISP_LIMIT) & 0xFFFFFC)) {
 		HOLLY_TA_RAISE(H, TA_ERROR_ISP_LIMIT);
 		return HOLLY_TA_NONE;
-	}
-	uint32_t in = at & 0x3FFFFC;
-	if (in + 4 * n <= 0x400000) {
-		// (all in one of the two halves of the 32-bit path: each word 8 bytes on from the last)
-		uint8_t* p = H->vram + hollyVram32(at & (H->vramMask & ~3u));
-		for (unsigned i = 0; i < n; ++i) {
-			memcpy(p + 8 * i, &words[i], 4);
-		}
-	} else {
-		for (unsigned i = 0; i < n; ++i) {
-			taWrite(H, at + 4 * i, words[i]);
-		}
 	}
 	struct HollyTaRun* M = taRun(H);
 	if (M) {
@@ -626,6 +614,58 @@ static uint32_t taStore(struct Holly* H, const uint32_t* words, unsigned n) {
 	++H->taPolygons;
 	return ((at - (HOLLY_TPVR(H, PVR_TA_ISP_BASE) & 0xF00000)) >> 2) & 0x1FFFFF;
 }
+
+static void taStoreWords(struct Holly* H, uint32_t at, const uint32_t* words, unsigned n) {
+	uint32_t in = at & 0x3FFFFC;
+	if (in + 4 * n <= 0x400000) {
+		// (all in one of the two halves of the 32-bit path: each word 8 bytes on from the last)
+		uint8_t* p = H->vram + hollyVram32(at & (H->vramMask & ~3u));
+		for (unsigned i = 0; i < n; ++i) {
+			memcpy(p + 8 * i, &words[i], 4);
+		}
+	} else {
+		for (unsigned i = 0; i < n; ++i) {
+			taWrite(H, at + 4 * i, words[i]);
+		}
+	}
+}
+
+static uint32_t taStore(struct Holly* H, const uint32_t* words, unsigned n) {
+	uint32_t at = HOLLY_TPVR(H, PVR_TA_ITP_CURRENT) & 0xFFFFFC, named = taStoreAt(H, n);
+	if (named != HOLLY_TA_NONE) {
+		taStoreWords(H, at, words, n);
+	}
+	return named;
+}
+
+// ---- The vertices' words, later
+
+// The tile accelerator's thread (ta-thread.inc) puts off what nothing in the registers or the object lists
+// goes by, the vertices' words made and stored, until it has done the rest for all the blocks it was given:
+// a strip's vertices are named by their blocks in its queue, one after another from first, and stored from
+// the 32-bit path offset at on. global: the global parameter's words they go with. from: the blocks of the
+// strip being taken's vertices, TA_READY for those in taVertex.
+enum { TA_READY = 0xFFFFFFFF };
+struct TaLaterStrip {
+	uint32_t at, first;
+	uint16_t global;
+	uint8_t count;
+	bool swap, one;
+};
+struct TaLater {
+	const uint32_t (*blocks)[8];
+	uint32_t mask, from[8];
+	// may: the parameters can't go over the object lists, by the registers when due was last seen
+	bool due, may, globalDue;
+	uint32_t next, count, globals, capacity;
+	struct TaLaterStrip* strips;
+	struct TaLaterGlobal {
+		uint32_t pcw, words[5], face[3][4];
+	}* global;
+};
+#ifndef HOLLY_TA_LATER
+#define HOLLY_TA_LATER(H) ((struct TaLater*) NULL)
+#endif
 
 // A colour from its channels' floats, alpha, red, green and blue: 0 to 1 as 0 to 255, the fraction dropped,
 // clamped first (a NaN to 0)
@@ -662,6 +702,9 @@ static unsigned taSkip(uint32_t pcw) {
 
 // A global parameter: what the vertices after it are.
 static void taGlobal(struct Holly* H, const uint32_t* p) {
+	if (HOLLY_TA_LATER(H)) {
+		HOLLY_TA_LATER(H)->globalDue = true;
+	}
 	static const uint8_t stripLength[4] = { 1, 2, 4, 6 };
 	uint32_t pcw = p[0];
 	if (pcw & 0x00800000) {
@@ -731,6 +774,137 @@ static inline bool taLong(const struct Holly* H, uint32_t pcw) {
 	return taLongOf(H->taList, H->taVertexKind, H->taPcw, pcw);
 }
 
+// A polygon's vertex (vertex types 0-14) as it goes into memory: X, Y and Z, then for each volume the UVs
+// if textured, the base colour and the offset colour if textured with one. face: the volumes' face colours
+// and the face offset colour.
+static inline void taVertexWords(uint32_t pcw, const uint32_t face[3][4], const uint32_t* p, uint32_t v[11]) {
+	bool textured = pcw & 8, offset = textured && (pcw & 4), uv16 = pcw & 1, volumes = pcw & 0x40;
+	unsigned colour = (pcw >> 4) & 3, w = 3;
+	memcpy(v, p + 1, 12);
+	for (unsigned vol = 0; vol <= (unsigned) volumes; ++vol) {
+		unsigned at = 4 + 4 * vol;  // the volume's first word
+		if (textured) {
+			v[w++] = p[at];
+			if (!uv16) {
+				v[w++] = p[at + 1];
+			}
+		}
+		uint32_t base, off = 0;
+		if (volumes && !textured) {
+			base = colour == 0 ? p[4 + vol] : taIntensity(face[vol], p[4 + vol]);  // types 9 and 10
+		} else if (colour == 1) {
+			base = taArgb(textured ? p + 8 : p + 4);  // types 1, 5 and 6
+			off = textured ? taArgb(p + 12) : 0;
+		} else if (colour == 0) {
+			base = p[textured ? at + 2 : 6];  // types 0, 3, 4, 11 and 12
+			off = p[at + 3];
+		} else {
+			base = taIntensity(face[vol], p[textured ? at + 2 : 6]);  // types 2, 7, 8, 13 and 14
+			off = taIntensity(face[2], p[at + 3]);
+		}
+		v[w++] = base;
+		if (offset) {
+			v[w++] = off;
+		}
+	}
+}
+
+// The face colours as taVertexWords() takes them: taFace's two and taFaceOffset
+static inline const uint32_t (*taFaces(const struct Holly* H))[4] {
+	_Static_assert(offsetof(struct Holly, taFaceOffset) == offsetof(struct Holly, taFace) + 32, "one after another");
+	return (const uint32_t(*)[4]) (const void*) H->taFace;
+}
+
+// The strip being taken's vertices into taVertex, their blocks no longer needed
+static void taLaterReady(struct Holly* H, struct TaLater* L) {
+	for (unsigned i = 0; i < H->taCount; ++i) {
+		if (L->from[i] != TA_READY) {
+			taVertexWords(H->taPcw, taFaces(H), L->blocks[L->from[i]], H->taVertex[i]);
+			L->from[i] = TA_READY;
+		}
+	}
+}
+
+// Up to most of the strips put off stored: whether none are left
+static bool taLaterStore(struct Holly* H, struct TaLater* L, uint32_t most) {
+	uint32_t to = L->count - L->next > most ? L->next + most : L->count;
+	for (; L->next < to; ++L->next) {
+		const struct TaLaterStrip* S = &L->strips[L->next];
+		const struct TaLaterGlobal* G = &L->global[S->global];
+		uint32_t pcw = G->pcw;
+		unsigned header = pcw & 0x40 ? 5 : 3, vertexWords = 3 + taSkip(pcw) * (pcw & 0x40 ? 2 : 1);
+		uint8_t* p = H->vram + hollyVram32(S->at & (H->vramMask & ~3u));
+		uint32_t isp = G->words[0] | (S->one ? 1u << 21 : 0);
+		memcpy(p, &isp, 4);
+		for (unsigned i = 1; i < header; ++i) {
+			memcpy(p + 8 * i, &G->words[i], 4);
+		}
+		p += 8 * header;
+		for (unsigned i = 0; i < S->count; ++i) {
+			uint32_t v[11];
+			taVertexWords(pcw, (const uint32_t(*)[4]) G->face, L->blocks[(S->first + (S->swap && i < 2 ? i ^ 1 : i)) & L->mask], v);
+			for (unsigned w = 0; w < vertexWords; ++w) {
+				memcpy(p + 8 * w, &v[w], 4);
+			}
+			p += 8 * vertexWords;
+		}
+	}
+	if (L->next < L->count) {
+		return false;
+	}
+	L->next = L->count = L->globals = 0;
+	L->globalDue = true;
+	taLaterReady(H, L);
+	for (unsigned i = 0; i < 8; ++i) {
+		L->from[i] = TA_READY;  // (a state loaded may have more of them)
+	}
+	return true;
+}
+
+// Whether the parameters' place meets the object lists', where the order they are written in would matter
+static bool taLaterMay(const struct Holly* H) {
+	uint32_t words = 0, base = HOLLY_TPVR(H, PVR_TA_OL_BASE) & 0xFFFFFC, limit = HOLLY_TPVR(H, PVR_TA_OL_LIMIT) & 0xFFFFFC;
+	uint32_t next = HOLLY_TPVR(H, PVR_TA_NEXT_OPB) & 0xFFFFFC, itp = HOLLY_TPVR(H, PVR_TA_ITP_CURRENT) & 0xFFFFFC;
+	for (unsigned l = 0; l <= TA_LIST_PUNCH_THROUGH; ++l) {
+		words += taBlockWords(H, l);
+	}
+	uint32_t last = base + 4 * words * HOLLY_TILES, low = base < next ? base : next, high = last > next ? last : next;
+	low = limit < low ? limit : low;
+	high = (limit > high ? limit : high) + 128;
+	uint32_t end = HOLLY_TPVR(H, PVR_TA_ISP_LIMIT) & 0xFFFFFC;
+	return high <= H->vramMask && end <= H->vramMask && (end <= low || itp >= high);
+}
+
+// The strip put off, if it can be: its n vertices' blocks follow each other, and its words are in one of
+// the 32-bit path's halves
+static bool taLaterPut(struct Holly* H, struct TaLater* L, uint32_t at, unsigned n, unsigned words, bool one, bool swap) {
+	bool may = L->from[0] != TA_READY && L->count < L->capacity && (at & 0x3FFFFC) + 4 * words <= 0x400000;
+	for (unsigned i = 1; i < n; ++i) {
+		may &= L->from[i] == ((L->from[0] + i) & L->mask);
+	}
+	if (L->due) {
+		L->may = taLaterMay(H);
+		L->due = false;
+	}
+	if (!may || !L->may || (L->globalDue && L->globals == L->capacity)) {
+		taLaterReady(H, L);
+		return false;
+	}
+	if (L->globalDue) {
+		struct TaLaterGlobal* G = &L->global[L->globals++];
+		G->pcw = H->taPcw;
+		G->words[0] = H->taIsp;
+		G->words[1] = H->taTsp[0];
+		G->words[2] = H->taTcw[0];
+		G->words[3] = H->taTsp[1];
+		G->words[4] = H->taTcw[1];
+		memcpy(G->face, taFaces(H), sizeof(G->face));
+		L->globalDue = false;
+	}
+	L->strips[L->count++] = (struct TaLaterStrip) { at, L->from[0], (uint16_t) (L->globals - 1), (uint8_t) n, swap, one };
+	return true;
+}
+
 // The strip's vertices taken so far, as one strip of at most six triangles: stored with the global
 // parameters' three words (five with two volumes: the second's TSP and texture words), and entered in
 // the object list of each tile one of its triangles is in, its mask saying which. A strip length of one
@@ -740,6 +914,7 @@ static void taStoreStrip(struct Holly* H) {
 	unsigned n = H->taCount, triangles = n - 2;
 	bool volumes = H->taPcw & 0x40;
 	unsigned skip = taSkip(H->taPcw), vertexWords = 3 + skip * (volumes ? 2 : 1), header = volumes ? 5 : 3;
+	struct TaLater* L = HOLLY_TA_LATER(H);
 	int all[4] = { 64, 64, -1, -1 };
 	struct TaStripBox B;
 	unsigned on = taStripBox(H, triangles, &B);
@@ -752,20 +927,18 @@ static void taStoreStrip(struct Holly* H) {
 		}
 	}
 	if (on) {
-		uint32_t words[5 + 8 * 11];
 		// the ISP's cache is passed by for a polygon in one tile
-		words[0] = H->taIsp | (all[0] == all[2] && all[1] == all[3] ? 1u << 21 : 0);
-		words[1] = H->taTsp[0];
-		words[2] = H->taTcw[0];
-		words[3] = H->taTsp[1];
-		words[4] = H->taTcw[1];
-		bool swap = H->taStripLength == 1 && (H->taTriangles & 1);
-		for (unsigned i = 0; i < n; ++i) {
-			unsigned from = swap && i < 2 ? i ^ 1 : i;
-			// (a whole one's place whatever its words, a copy of a size known: the next goes over the rest)
-			memcpy(words + header + vertexWords * i, H->taVertex[from], sizeof(H->taVertex[from]));
+		bool only = all[0] == all[2] && all[1] == all[3], swap = H->taStripLength == 1 && (H->taTriangles & 1);
+		uint32_t to = HOLLY_TPVR(H, PVR_TA_ITP_CURRENT) & 0xFFFFFC, at = taStoreAt(H, header + vertexWords * n);
+		if (at != HOLLY_TA_NONE && !(L && taLaterPut(H, L, to, n, header + vertexWords * n, only, swap))) {
+			uint32_t words[5 + 8 * 11] = { H->taIsp | (only ? 1u << 21 : 0), H->taTsp[0], H->taTcw[0], H->taTsp[1], H->taTcw[1] };
+			for (unsigned i = 0; i < n; ++i) {
+				unsigned from = swap && i < 2 ? i ^ 1 : i;
+				// (a whole one's place whatever its words, a copy of a size known: the next goes over the rest)
+				memcpy(words + header + vertexWords * i, H->taVertex[from], sizeof(H->taVertex[from]));
+			}
+			taStoreWords(H, to, words, header + vertexWords * n);
 		}
-		uint32_t at = taStore(H, words, header + vertexWords * n);
 		if (at != HOLLY_TA_NONE) {
 			uint32_t shadowSkip = (H->taPcw & 0x80) << 17 | skip << 21;
 			taRunLayout(H, volumes, false);
@@ -811,7 +984,13 @@ static void taStoreStrip(struct Holly* H) {
 	}
 	H->taTriangles += triangles;
 	// the next strip goes on from the last two vertices
-	memmove(H->taVertex[0], H->taVertex[n - 2], sizeof(H->taVertex[0]) * 2);
+	if (!L || L->from[n - 2] == TA_READY || L->from[n - 1] == TA_READY) {
+		memmove(H->taVertex[0], H->taVertex[n - 2], sizeof(H->taVertex[0]) * 2);
+	}
+	if (L) {
+		L->from[0] = L->from[n - 2];
+		L->from[1] = L->from[n - 1];
+	}
 	H->taX[0] = H->taX[n - 2];
 	H->taX[1] = H->taX[n - 1];
 	H->taY[0] = H->taY[n - 2];
@@ -819,40 +998,18 @@ static void taStoreStrip(struct Holly* H) {
 	H->taCount = 2;
 }
 
-// A polygon's vertex (vertex types 0-14), into the strip as it goes into memory: X, Y and Z, then for
-// each volume the UVs if textured, the base colour and the offset colour if textured with one.
+// A polygon's vertex into the strip
 static void taPolygonVertex(struct Holly* H, const uint32_t* p) {
-	uint32_t pcw = H->taPcw, *v = H->taVertex[H->taCount];
-	bool textured = pcw & 8, offset = textured && (pcw & 4), uv16 = pcw & 1, volumes = pcw & 0x40;
-	unsigned colour = (pcw >> 4) & 3, w = 3;
-	memcpy(v, p + 1, 12);
+	struct TaLater* L = HOLLY_TA_LATER(H);
 	H->taX[H->taCount] = taFloat(p[1]);
 	H->taY[H->taCount] = taFloat(p[2]);
-	for (unsigned vol = 0; vol <= (unsigned) volumes; ++vol) {
-		unsigned at = 4 + 4 * vol;  // the volume's first word
-		if (textured) {
-			v[w++] = p[at];
-			if (!uv16) {
-				v[w++] = p[at + 1];
-			}
+	if (L && p != H->taParam) {
+		L->from[H->taCount] = (uint32_t) (p - L->blocks[0]) / 8;
+	} else {
+		if (L) {
+			L->from[H->taCount] = TA_READY;
 		}
-		uint32_t base, off = 0;
-		if (volumes && !textured) {
-			base = colour == 0 ? p[4 + vol] : taIntensity(H->taFace[vol], p[4 + vol]);  // types 9 and 10
-		} else if (colour == 1) {
-			base = taArgb(textured ? p + 8 : p + 4);  // types 1, 5 and 6
-			off = textured ? taArgb(p + 12) : 0;
-		} else if (colour == 0) {
-			base = p[textured ? at + 2 : 6];  // types 0, 3, 4, 11 and 12
-			off = p[at + 3];
-		} else {
-			base = taIntensity(H->taFace[vol], p[textured ? at + 2 : 6]);  // types 2, 7, 8, 13 and 14
-			off = taIntensity(H->taFaceOffset, p[at + 3]);
-		}
-		v[w++] = base;
-		if (offset) {
-			v[w++] = off;
-		}
+		taVertexWords(H->taPcw, taFaces(H), p, H->taVertex[H->taCount]);
 	}
 	++H->taCount;
 	bool end = p[0] & 0x10000000;
