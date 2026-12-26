@@ -72,6 +72,11 @@ static void aDupS(struct Emitter* e, int rd, int rn, unsigned index) {
 	emit32(e, 0x5E040400 | index << 19 | rn << 5 | rd);
 }
 
+// add xd, xn, wm, uxtw
+static void aAddUxtw(struct Emitter* e, int rd, int rn, int rm) {
+	emit32(e, 0x8B204000 | ((uint32_t) rm << 16) | ((uint32_t) rn << 5) | (uint32_t) rd);
+}
+
 static void aZip1S(struct Emitter* e, int rd, int rn, int rm) {
 	emit32(e, 0x0E803800 | rm << 16 | rn << 5 | rd);
 }
@@ -262,19 +267,22 @@ static void emitExitLink(struct Jit* jit, struct Emitter* e) {
 	aB(e, jit->exitRoutine);
 }
 
-// Looks up the block for a key in w0 and jumps to it, or leaves for the run loop to find or compile
-// it.
-static void emitDispatchKey(struct Jit* jit, struct Emitter* e) {
-	aLsrImm(e, 2, 0, 13);
-	aDp(e, A_EOR, 2, 2, 0, S_LSL, 0);
-	aAndBits(e, 2, 2, 0, LOOKUP_BITS);
+// Looks up the block for a key in w0 and jumps to it; returns the branch taken when there is none.
+static uint8_t* emitLookup(struct Emitter* e) {
+	_Static_assert(LOOKUP_BITS == 16 && sizeof(struct LookupEntry) == 16 && offsetof(struct LookupEntry, key) == 0 && offsetof(struct LookupEntry, entry) == 8, "one UXTH and one LDP");
+	aDp(e, A_EOR, 2, 0, 0, S_LSR, 13);
 	loadField(e, 1, OFF(lookup), 8);
-	aDp(e, A_ADD | W64, 1, 1, 2, S_LSL, 4);
-	aLdr(e, 3, 1, 0);
-	aDp(e, A_SUBS, ZR, 3, 0, S_LSL, 0);
+	emit32(e, 0x8B203000 | (2 << 16) | (1 << 5) | 1);  // add x1, x1, w2, uxth #4
+	emit32(e, 0xA9400000 | (3 << 10) | (1 << 5) | 2);  // ldp x2, x3, [x1]
+	aDp(e, A_SUBS, ZR, 2, 0, S_LSL, 0);
 	uint8_t* miss = aBcond(e, C_NE, NULL);
-	aLdrX(e, 3, 1, 8);
 	aBr(e, 3);
+	return miss;
+}
+
+// Jumps to the block for a key in w0, or leaves for the run loop to find or compile it.
+static void emitDispatchKey(struct Jit* jit, struct Emitter* e) {
+	uint8_t* miss = emitLookup(e);
 	patchHere(e, miss);
 	jit->lookupMiss = e->p;
 	storeField(e, 0, OFF(exitPc), 4);
@@ -913,6 +921,9 @@ struct Compiler {
 		uint8_t* after;  // with check: compiled code after the instruction's writing back
 		bool pair;  // an FMOV pair's one access of 8 bytes
 		int reg;  // an FPU load or store's register (fpLoad())
+		// The host registers the address and a store's value are still in, for the way out of line to put
+		// in w0 and w1 (0: they are there)
+		int from, value;
 	} slow[6 * MAX_BLOCK_INSTS];
 	struct SlowAccess* lastSlow;  // the last fast access's way out of line, NULL without room for one
 	int slowCount;
@@ -1548,12 +1559,23 @@ static uint32_t systemField(unsigned id) {
 // there (backendFastPatch()). Uses w2 and x3.
 static void codeMapIndex(struct Compiler* c, int rd, int rn);
 
-static int emitFastAccess(struct Compiler* c, const struct Inst* in, int kind, int dest) {
+// An access's address into w0 and a store's value into w1, from where they are (0: already there).
+static void moveOperands(struct Emitter* e, int from, int value) {
+	if (from) {
+		aMov(e, 0, from);
+	}
+	if (value) {
+		aMov(e, 1, value);
+	}
+}
+
+static int emitFastAccess(struct Compiler* c, const struct Inst* in, int kind, int dest, int from, int value) {
 	struct Emitter* e = &c->e;
 	int const size = accessSize(kind);
 	bool const store = kind >= MEM_STORE32;
 	if (c->slowCount == (int) (sizeof(c->slow) / sizeof(c->slow[0]))) {
 		// (no room for its way out of line: through the routine, with the pending cycles added)
+		moveOperands(e, from, value);
 		if (c->pending) {
 			aAddImm(e, R_CYC, R_CYC, c->pending, 17);
 		}
@@ -1573,20 +1595,22 @@ static int emitFastAccess(struct Compiler* c, const struct Inst* in, int kind, i
 	slow->dest = store ? 0 : dest;
 	slow->check = memStatic(c, in);
 	slow->after = NULL;
+	slow->from = from;
+	slow->value = value;
 	c->lastSlow = slow;
 	if (size > 1 && !c->alignOk) {
-		aLogicImm(e, A_ANDS_IMM, ZR, 0, (uint32_t) (size - 1));
+		aLogicImm(e, A_ANDS_IMM, ZR, from, (uint32_t) (size - 1));
 		slow->sites[slow->siteCount++] = aBcond(e, C_NE, NULL);
 	}
 	if (store && !c->covered[in - c->insts]) {
-		codeMapIndex(c, 2, 0);
+		codeMapIndex(c, 2, from);
 		loadField(e, 3, OFF(jitCodeMap), 8);
 		aLdst(e, L_LDRB, 2, 3, 2, L_UXTW);
 		slow->sites[slow->siteCount++] = aCbnz(e, 2, NULL);
 	}
 	slow->access = e->p;
 	static const uint32_t ops[] = { [MEM_LOAD32] = L_LDR, [MEM_LOADS16] = L_LDRSH, [MEM_LOADS8] = L_LDRSB, [MEM_STORE32] = L_STR, [MEM_STORE16] = L_STRH, [MEM_STORE8] = L_STRB };
-	aLdst(e, ops[kind], store ? 1 : slow->dest, R_FAST, 0, L_UXTW);
+	aLdst(e, ops[kind], store ? (value ? value : 1) : slow->dest, R_FAST, from, L_UXTW);
 	slow->resume = e->p;
 	return slow->dest;
 }
@@ -1637,8 +1661,10 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 		}
 		return;
 	}
-	// The address into w0, a store's value into w1; base: the register the address comes from, and
-	// offset what is added to it (when base is the address's only register).
+	// The address into w0, a store's value into w1, or, for an access through the fast map, left in the
+	// registers they are in: from and value (0: in w0 and w1). base: the register the address comes from,
+	// and offset what is added to it (when base is the address's only register).
+	int from = 0, value = 0;
 	int base = -1;
 	int32_t offset = 0;
 	switch (in->id) {
@@ -1646,13 +1672,13 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 	case SH4_OP_MOVWS:
 	case SH4_OP_MOVLS:
 		base = n;
-		aMov(e, 0, rn);
-		aMov(e, 1, rm);
+		from = rn;
+		value = rm;
 		break;
 	case SH4_OP_MOVCAL:
 		base = n;
-		aMov(e, 0, rn);
-		aMov(e, 1, r0);
+		from = rn;
+		value = r0;
 		break;
 	case SH4_OP_MOVBL:
 	case SH4_OP_MOVWL:
@@ -1661,7 +1687,7 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 	case SH4_OP_MOVWP:
 	case SH4_OP_MOVLP:
 		base = m;
-		aMov(e, 0, rm);
+		from = rm;
 		break;
 	case SH4_OP_MOVBM:
 	case SH4_OP_MOVWM:
@@ -1669,7 +1695,7 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 		base = n;
 		offset = -(int32_t) in->size;
 		aDpImm(e, A_SUB_IMM, 0, rn, (unsigned) in->size);
-		aMov(e, 1, rm);
+		value = rm;
 		break;
 	case SH4_OP_STCMGBR:
 	case SH4_OP_STSMMACH:
@@ -1685,20 +1711,20 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 	case SH4_OP_LDSMMACL:
 	case SH4_OP_LDSMPR:
 		base = n;
-		aMov(e, 0, rn);
+		from = rn;
 		break;
 	case SH4_OP_MOVBS4:
 	case SH4_OP_MOVWS4:
 		base = m;
 		offset = in->imm;
 		aAddImm(e, 0, rm, in->imm, 16);
-		aMov(e, 1, r0);
+		value = r0;
 		break;
 	case SH4_OP_MOVLS4:
 		base = n;
 		offset = in->imm;
 		aAddImm(e, 0, rn, in->imm, 16);
-		aMov(e, 1, rm);
+		value = rm;
 		break;
 	case SH4_OP_MOVBL4:
 	case SH4_OP_MOVWL4:
@@ -1711,7 +1737,7 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 	case SH4_OP_MOVWS0:
 	case SH4_OP_MOVLS0:
 		aDp(e, A_ADD, 0, rn, r0, S_LSL, 0);
-		aMov(e, 1, rm);
+		value = rm;
 		break;
 	case SH4_OP_MOVBL0:
 	case SH4_OP_MOVWL0:
@@ -1723,13 +1749,16 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 	case SH4_OP_MOVLSG:
 		loadField(e, 0, OFF(cpu.regs.gbr), 4);
 		aAddImm(e, 0, 0, in->imm, 16);
-		aMov(e, 1, r0);
+		value = r0;
 		break;
 	default:
 		// MOVBLG, MOVWLG, MOVLLG
 		loadField(e, 0, OFF(cpu.regs.gbr), 4);
 		aAddImm(e, 0, 0, in->imm, 16);
 		break;
+	}
+	if (!fast) {
+		moveOperands(e, from, value);
 	}
 	// A load's result straight into its register where the fast map's access can put it there
 	int into = 0;
@@ -1761,7 +1790,7 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 		// (a delay slot, compiled for each way its branch goes, learns nothing for the other)
 		bool track = !c->careful && base >= 0 && !(offset & (in->size - 1));
 		c->alignOk = track && c->align[base] >= lg;
-		into = emitFastAccess(c, in, kind, dest);
+		into = emitFastAccess(c, in, kind, dest, from, value);
 		c->alignOk = false;
 		if (track && !in->slot && c->align[base] < lg) {
 			c->align[base] = (uint8_t) lg;
@@ -1774,6 +1803,7 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 		slow->kind = kind;
 		slow->siteCount = 0;
 		slow->access = NULL;
+		slow->from = slow->value = 0;
 		slow->pending = c->pending;
 		slow->dest = 0;
 		slow->check = false;
@@ -1900,13 +1930,24 @@ static int pairReg(int n) {
 	return n & 1 ? 16 + (n & 14) : n & 14;
 }
 
+// Two of XF0-XF15, the even one n, to or from the low half of a v register. Uses x16 for the last two
+// pairs, which LDUR and STUR don't reach.
+static void xfPair(struct Emitter* e, bool store, int vt, int n) {
+	uint32_t const op = store ? 0xFC000000 : 0xFC400000;
+	if (XF(n) < 256) {
+		emit32(e, op | ((uint32_t) XF(n) << 12) | (R_DC << 5) | (uint32_t) vt);
+	} else {
+		aAddImmX(e, 16, R_DC, XF(n));
+		emit32(e, op | (16 << 5) | (uint32_t) vt);
+	}
+}
+
 // A pair to and from the low half of a v register: the even register in the lower word.
 static void fpLoadPair(struct Emitter* e, int vt, int reg) {
 	if (reg < 16) {
 		aZip1S(e, vt, HOST_FR(reg), HOST_FR(reg + 1));
 	} else {
-		loadField(e, 1, XF(reg - 16), 8);
-		aFmovDX(e, vt, 1);
+		xfPair(e, false, vt, reg - 16);
 	}
 }
 
@@ -1915,8 +1956,7 @@ static void fpStorePair(struct Emitter* e, int vt, int reg) {
 		aFmovSS(e, HOST_FR(reg), vt);
 		aDupS(e, HOST_FR(reg + 1), vt, 1);
 	} else {
-		aFmovXD(e, 1, vt);
-		storeField(e, 1, XF(reg - 16), 8);
+		xfPair(e, true, vt, reg - 16);
 	}
 }
 
@@ -1941,6 +1981,11 @@ static void fpuAddress(struct Compiler* c, const struct Inst* in, int size) {
 		aDp(e, A_ADD, 0, hostReg[in->n], hostReg[0], S_LSL, 0);
 		break;
 	}
+}
+
+// The host register that is an FPU access's address, or 0 where it has to be worked out (fpuAddress()).
+static int fpuBase(const struct Inst* in) {
+	return in->id == SH4_OP_FMOVLD || in->id == SH4_OP_FMOVLDP ? hostReg[in->m] : in->id == SH4_OP_FMOVST ? hostReg[in->n] : 0;
 }
 
 // One 32-bit FPU load or store through the memory routine: to or from the register (the address in w0,
@@ -1980,33 +2025,37 @@ static bool fpuAligned(struct Compiler* c, const struct Inst* in, int size, bool
 	return aligned;
 }
 
-// An FPU load or store through the fast map, at the address in w0: one register, or a pair in one
-// access of 8 bytes (whose address has been checked). A misaligned address, one the map doesn't hold,
+// An FPU load or store through the fast map, at the address in from: one register, or a pair in one
+// access of 8 bytes (whose address has been checked; FR's straight to and from their two registers). A misaligned address, one the map doesn't hold,
 // or a store to words compiled code came from goes out of line (emitSlowFpu()), one longword after the
 // other. There is always room: an instruction has two such accesses at most, a delay slot four.
-static void emitFastFpu(struct Compiler* c, const struct Inst* in, int reg, bool pair, bool aligned) {
+static void emitFastFpu(struct Compiler* c, const struct Inst* in, int reg, bool pair, bool aligned, int from) {
 	struct Emitter* e = &c->e;
 	struct SlowAccess* slow = &c->slow[c->slowCount++];
-	*slow = (struct SlowAccess) { .in = in, .kind = in->load ? MEM_LOAD32 : MEM_STORE32, .pending = c->pending, .check = memStatic(c, in), .pair = pair, .reg = reg };
+	*slow = (struct SlowAccess) { .in = in, .kind = in->load ? MEM_LOAD32 : MEM_STORE32, .pending = c->pending, .check = memStatic(c, in), .pair = pair, .reg = reg, .from = from };
 	if (!pair && !aligned) {
-		aLogicImm(e, A_ANDS_IMM, ZR, 0, 3);
+		aLogicImm(e, A_ANDS_IMM, ZR, from, 3);
 		slow->sites[slow->siteCount++] = aBcond(e, C_NE, NULL);
 	}
-	if (!in->load) {
-		if (!c->covered[in - c->insts]) {
-			codeMapIndex(c, 2, 0);
-			loadField(e, 3, OFF(jitCodeMap), 8);
-			aLdst(e, pair ? L_LDRH : L_LDRB, 2, 3, 2, L_UXTW);
-			slow->sites[slow->siteCount++] = aCbnz(e, 2, NULL);
-		}
-		if (pair) {
-			fpLoadPair(e, 0, reg);
-		}
+	if (!in->load && !c->covered[in - c->insts]) {
+		codeMapIndex(c, 2, from);
+		loadField(e, 3, OFF(jitCodeMap), 8);
+		aLdst(e, pair ? L_LDRH : L_LDRB, 2, 3, 2, L_UXTW);
+		slow->sites[slow->siteCount++] = aCbnz(e, 2, NULL);
 	}
-	slow->access = e->p;
-	aLdst(e, pair ? (in->load ? L_LDRD : L_STRD) : in->load ? L_LDRS : L_STRS, pair ? 0 : HOST_FR(reg), R_FAST, 0, L_UXTW);
-	if (in->load && pair) {
-		fpStorePair(e, 0, reg);
+	if (pair && reg < 16) {
+		aAddUxtw(e, 16, R_FAST, from);
+		slow->access = e->p;
+		(in->load ? aLdpS : aStpS)(e, HOST_FR(reg), HOST_FR(reg + 1), 16, 0);
+	} else {
+		if (pair && !in->load) {
+			xfPair(e, false, 0, reg - 16);
+		}
+		slow->access = e->p;
+		aLdst(e, pair ? (in->load ? L_LDRD : L_STRD) : in->load ? L_LDRS : L_STRS, pair ? 0 : HOST_FR(reg), R_FAST, from, L_UXTW);
+		if (pair && in->load) {
+			xfPair(e, true, 0, reg - 16);
+		}
 	}
 	fpuWriteBack(c, in, pair ? 8 : 4);
 	slow->after = e->p;
@@ -2475,7 +2524,7 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 	// where the exact CPU counts them.
 	int const post = c->pending;
 	int n = in->n, m = in->m;
-	uint8_t* done[4];
+	uint8_t* done[4] = { NULL };
 	int doneCount = 0;
 	switch (in->id) {
 	case SH4_OP_PREF:
@@ -2554,9 +2603,12 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 		if (in->id == SH4_OP_FMOV) {
 			aFmovSS(e, HOST_FR(n), HOST_FR(m));
 		} else {
-			fpuAddress(c, in, 4);
+			int const from = fast ? fpuBase(in) : 0;
+			if (!from) {
+				fpuAddress(c, in, 4);
+			}
 			if (fast) {
-				emitFastFpu(c, in, in->load ? n : m, false, fpuAligned(c, in, 4, known));
+				emitFastFpu(c, in, in->load ? n : m, false, fpuAligned(c, in, 4, known), from);
 			} else {
 				fpuAccess(c, in, in->load ? n : m, 0);
 				fpuWriteBack(c, in, 4);
@@ -2579,15 +2631,18 @@ static void emitFpu(struct Compiler* c, const struct Inst* in) {
 		} else {
 			// a pair is two longwords, the even register's first; an address that isn't a multiple
 			// of 8 is the exact CPU's address error
-			fpuAddress(c, in, 8);
+			int const from = fast ? fpuBase(in) : 0;
+			if (!from) {
+				fpuAddress(c, in, 8);
+			}
 			if (!fpuAligned(c, in, 8, known)) {
-				aLogicImm(e, A_ANDS_IMM, ZR, 0, 7);
+				aLogicImm(e, A_ANDS_IMM, ZR, from, 7);
 				lateAdd = post - (int) in->clocks;
 				late[lateCount++] = aBcond(e, C_NE, NULL);
 			}
 			int const reg = pairReg(in->load ? n : m);
 			if (fast) {
-				emitFastFpu(c, in, reg, true, true);
+				emitFastFpu(c, in, reg, true, true, from);
 			} else {
 				fpuAccess(c, in, reg, 0);
 				fpuAddress(c, in, 8);
@@ -2756,15 +2811,25 @@ static bool slotWritesT(const struct Inst* slot) {
 	return slot->kind == I_EXEC || slot->id == SH4_OP_FCMPEQ || slot->id == SH4_OP_FCMPGT || flagWrites(slot);
 }
 
-// Saves PR and sets it to the return address, for BSR, BSRF and JSR before their slot.
-static void emitSetPr(struct Compiler* c, const struct Inst* in) {
+// Sets PR to the return address, for BSR, BSRF and JSR before their slot; what it was is kept for a slot
+// that can take an exception (slotFailed()).
+static void emitSetPr(struct Compiler* c, const struct Inst* in, const struct Inst* slot) {
 	struct Emitter* e = &c->e;
-	loadField(e, 16, OFF(cpu.regs.pr), 4);
-	storeField(e, 16, OFF(jitPr), 4);
+	if (slot->kind != I_ALU) {
+		loadField(e, 16, OFF(cpu.regs.pr), 4);
+		storeField(e, 16, OFF(jitPr), 4);
+	}
 	storeFieldImm(e, OFF(cpu.regs.pr), in->address + 4, 4);
 }
 
 static void emitIndirect(struct Compiler* c, bool user);
+
+// Whether a slot's compiled code can't change PR.
+static bool slotKeepsPr(const struct Inst* slot) {
+	return (slot->kind == I_ALU || slot->kind == I_MEM || slot->kind == I_FPU) && slot->id != SH4_OP_LDSPR && slot->id != SH4_OP_LDSMPR;
+}
+
+static bool slotKeepsReg(const struct Compiler* c, const struct Inst* slot, int reg);
 
 // The branches: a known target is a linked jump, a register's goes through the lookup. A delayed
 // branch reads what it needs first, then runs its slot, then goes; BSR, BSRF and JSR set PR before
@@ -2816,7 +2881,7 @@ static void emitBranch(struct Compiler* c, const struct Inst* in, int index) {
 	case SH4_OP_BRA:
 	case SH4_OP_BSR:
 		if (in->id == SH4_OP_BSR) {
-			emitSetPr(c, in);
+			emitSetPr(c, in, &c->insts[index + 1]);
 		}
 		emitSlot(c, index + 1);
 		clobberFlags(c);
@@ -2825,27 +2890,34 @@ static void emitBranch(struct Compiler* c, const struct Inst* in, int index) {
 		emitLinkTo(c, in->target);
 		return;
 	default: {
-		// BRAF, BSRF, JMP, JSR, RTS
-		switch (in->id) {
-		case SH4_OP_BRAF:
-		case SH4_OP_BSRF:
-			aAddImm(e, 16, hostReg[in->n], (int32_t) (in->address + 4), 17);
-			break;
-		case SH4_OP_RTS:
-			loadField(e, 16, OFF(cpu.regs.pr), 4);
-			break;
-		default:
-			aMov(e, 16, hostReg[in->n]);
-			break;
+		// BRAF, BSRF, JMP, JSR, RTS. The target is read after the slot where that leaves it as it is, and
+		// otherwise kept from before.
+		const struct Inst* slot = &c->insts[index + 1];
+		bool const relative = in->id == SH4_OP_BRAF || in->id == SH4_OP_BSRF;
+		bool const after = in->id == SH4_OP_RTS ? slotKeepsPr(slot) : !relative && slotKeepsReg(c, slot, in->n);
+		if (!after) {
+			if (relative) {
+				aAddImm(e, 16, hostReg[in->n], (int32_t) (in->address + 4), 17);
+			} else if (in->id == SH4_OP_RTS) {
+				loadField(e, 16, OFF(cpu.regs.pr), 4);
+			} else {
+				aMov(e, 16, hostReg[in->n]);
+			}
+			storeField(e, 16, OFF(jitTarget), 4);
 		}
-		storeField(e, 16, OFF(jitTarget), 4);
 		if (in->id == SH4_OP_BSRF || in->id == SH4_OP_JSR) {
-			emitSetPr(c, in);
+			emitSetPr(c, in, slot);
 		}
 		emitSlot(c, index + 1);
 		clobberFlags(c);
 		flushPending(c);
-		loadField(e, 0, OFF(jitTarget), 4);
+		if (!after) {
+			loadField(e, 0, OFF(jitTarget), 4);
+		} else if (in->id == SH4_OP_RTS) {
+			loadField(e, 0, OFF(cpu.regs.pr), 4);
+		} else {
+			aMov(e, 0, hostReg[in->n]);
+		}
 		emitIndirect(c, user);
 		return;
 	}
@@ -2956,6 +3028,20 @@ static int stepOf(const struct Compiler* c, const struct Inst* in, int32_t* by) 
 // Whether an address register's load goes to a register too (MOV.x @Rm+,Rn), which may be the same one.
 static bool loadsToo(const struct Inst* in) {
 	return in->id == SH4_OP_MOVBP || in->id == SH4_OP_MOVWP || in->id == SH4_OP_MOVLP;
+}
+
+// Whether a slot's compiled code can't change one of R0-R15.
+static bool slotKeepsReg(const struct Compiler* c, const struct Inst* slot, int reg) {
+	if (slot->kind != I_ALU && slot->kind != I_MEM && slot->kind != I_FPU) {
+		return false;
+	}
+	int32_t by;
+	int const step = stepOf(c, slot, &by);
+	if (step != NO_REG) {
+		return step != reg && !(loadsToo(slot) && slot->n == reg);
+	}
+	int const written = writtenReg(slot);
+	return written != ANY_REG && written != reg;
 }
 
 // What an instruction leaves R0-R15 known to be multiples of (Compiler.align), after any access it
@@ -3210,28 +3296,17 @@ static void emitIdleHead(struct Compiler* c) {
 // (an odd address, or in user mode one above H'7FFFFFFF) goes to the shared ones.
 static void emitIndirect(struct Compiler* c, bool user) {
 	struct Emitter* e = &c->e;
-	uint8_t* plain;
+	uint8_t* odd;
 	if (user) {
 		aLogicImm(e, A_ANDS_IMM, ZR, 0, 0x80000001u);
-		plain = aBcond(e, C_EQ, NULL);
-		aB(e, c->jit->dispatchUser);
-		patchHere(e, plain);
+		odd = aBcond(e, C_NE, NULL);
 		aLogicImm(e, A_ORR_IMM, 0, 0, 1);
 	} else {
-		plain = aTbz(e, 0, 0, NULL);
-		aB(e, c->jit->dispatchPrivileged);
-		patchHere(e, plain);
+		odd = aTbnz(e, 0, 0, NULL);
 	}
-	aLsrImm(e, 2, 0, 13);
-	aDp(e, A_EOR, 2, 2, 0, S_LSL, 0);
-	aAndBits(e, 2, 2, 0, LOOKUP_BITS);
-	loadField(e, 1, OFF(lookup), 8);
-	aDp(e, A_ADD | W64, 1, 1, 2, S_LSL, 4);
-	aLdr(e, 3, 1, 0);
-	aDp(e, A_SUBS, ZR, 3, 0, S_LSL, 0);
-	uint8_t* miss = aBcond(e, C_NE, NULL);
-	aLdrX(e, 3, 1, 8);
-	aBr(e, 3);
+	uint8_t* miss = emitLookup(e);
+	patchHere(e, odd);
+	aB(e, user ? c->jit->dispatchUser : c->jit->dispatchPrivileged);
 	patchHere(e, miss);
 	aB(e, c->jit->lookupMiss);
 }
@@ -3369,6 +3444,7 @@ static bool compileInStretch(struct Jit* jit, struct Block* block, struct Inst* 
 		for (int s = 0; s < slow->siteCount; ++s) {
 			patchHere(e, slow->sites[s]);
 		}
+		moveOperands(e, slow->from, slow->value);
 		uint8_t* queued = emitQueueStore(&c, slow);
 		if (slow->pending) {
 			aAddImm(e, R_CYC, R_CYC, slow->pending, 17);
