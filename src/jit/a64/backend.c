@@ -3236,9 +3236,43 @@ static void emitIndirect(struct Compiler* c, bool user) {
 	aB(e, c->jit->lookupMiss);
 }
 
+// A longword or a pair stored through the fast map may be a store queue's, which the map can't hold: games
+// make the tile accelerator's vertices there. So its way out of line looks for one first (H'E0000000-
+// H'E3FFFFFF, aligned; w0 = the address, w1 = the value but for the FPU's), and stores it as the memory
+// routine would. Returns the branch taken then, for the caller to bring to where the access is over and the
+// pending cycles are as they were, or NULL where no such way was made. Uses w1, w2 and x3.
+static uint8_t* emitQueueStore(struct Compiler* c, const struct SlowAccess* slow) {
+	struct Emitter* e = &c->e;
+	const struct Inst* in = slow->in;
+	bool const fpu = in->kind == I_FPU, pair = fpu && slow->pair;
+	if (!slow->access || in->load || (!fpu && slow->kind != MEM_STORE32) || memRoutine(c, MEM_STORE32) != c->jit->memRoutines[MEM_STORE32]) {
+		return NULL;
+	}
+	aLogicImm(e, A_EOR_IMM, 2, 0, 0xE0000000);
+	aLogicImm(e, A_ANDS_IMM, ZR, 2, pair ? 0xFC000007 : 0xFC000003);
+	uint8_t* other = aBcond(e, C_NE, NULL);
+	aLogicImm(e, A_AND_IMM, 2, 2, 0x3C);
+	fieldAddress(e, 3, OFF(cpu.sq));
+	if (pair) {
+		aDp(e, A_ADD | W64, 3, 3, 2, S_LSL, 0);
+		for (int half = 0; half < 2; ++half) {
+			fpLoad(e, 1, slow->reg + half);
+			aStr(e, 1, 3, 4 * (unsigned) half);
+		}
+	} else {
+		if (fpu) {
+			fpLoad(e, 1, slow->reg);
+		}
+		aLdst(e, L_STR, 1, 3, 2, L_UXTW);
+	}
+	uint8_t* done = aB(e, NULL);
+	patchHere(e, other);
+	return done;
+}
+
 // An FPU load or store's way out of line (the pending cycles added): through the memory routine, a pair
-// as two longwords, the even register's first.
-static void emitSlowFpu(struct Compiler* c, const struct SlowAccess* slow) {
+// as two longwords, the even register's first. queued: emitQueueStore()'s branch.
+static void emitSlowFpu(struct Compiler* c, const struct SlowAccess* slow, uint8_t* queued) {
 	struct Emitter* e = &c->e;
 	const struct Inst* in = slow->in;
 	int const size = slow->pair ? 8 : 4;
@@ -3250,6 +3284,9 @@ static void emitSlowFpu(struct Compiler* c, const struct SlowAccess* slow) {
 	}
 	if (slow->pending) {
 		aAddImm(e, R_CYC, R_CYC, -slow->pending, 17);
+	}
+	if (queued) {
+		patchHere(e, queued);
 	}
 	fpuWriteBack(c, in, size);
 	if (slow->check) {
@@ -3332,11 +3369,12 @@ static bool compileInStretch(struct Jit* jit, struct Block* block, struct Inst* 
 		for (int s = 0; s < slow->siteCount; ++s) {
 			patchHere(e, slow->sites[s]);
 		}
+		uint8_t* queued = emitQueueStore(&c, slow);
 		if (slow->pending) {
 			aAddImm(e, R_CYC, R_CYC, slow->pending, 17);
 		}
 		if (in->kind == I_FPU) {
-			emitSlowFpu(&c, slow);
+			emitSlowFpu(&c, slow, queued);
 			continue;
 		}
 		aBl(e, memRoutine(&c, slow->kind));
@@ -3346,6 +3384,9 @@ static bool compileInStretch(struct Jit* jit, struct Block* block, struct Inst* 
 		}
 		if (slow->dest) {
 			aMov(e, slow->dest, 0);
+		}
+		if (queued) {
+			patchHere(e, queued);
 		}
 		if (slow->check) {
 			// the rest of the instruction, then the check before the next
