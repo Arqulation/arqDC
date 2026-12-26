@@ -1720,7 +1720,7 @@ static bool coreMadeWritten(const struct HollyTaWrites* W, const struct HollyTaR
 // A run's polygons as they were made since it ended (what is left of them made now), if the render would
 // make the same: nothing they were made from has changed. The render's first list takes them as they are;
 // the others' are copied.
-static bool coreSceneMade(struct Holly* H, struct HollyCore* C, struct HollyScene* S, struct HollyTaRun* M) {
+static bool coreSceneMade(struct Holly* H, struct HollyCore* C, struct HollyScene* S, struct HollyTaRun* M, unsigned list) {
 	struct HollyTaRuns* R = HOLLY_TA_RUNS(H);
 	if (!M->madeOk || M->madeBase != (HOLLY_TPVR(H, PVR_PARAM_BASE) & 0xF00000) || coreMadeWritten(&R->written, M) ||
 	    (R->current >= 0 && taRunMeetsParams(&R->run[R->current], M))) {
@@ -1732,6 +1732,16 @@ static bool coreSceneMade(struct Holly* H, struct HollyCore* C, struct HollyScen
 	}
 	struct HollyScene* T = &M->made;
 	uint32_t n = T->count - 1, vertices = T->vertexCount - 4;
+	// The run may be of another list the region array names again as this one: modifier volumes are then
+	// the same but for their list, polygons aren't
+	if (n && T->polys[1].list != list) {
+		if (list != HOLLY_SCENE_OPAQUE_MODIFIER && list != HOLLY_SCENE_TRANSLUCENT_MODIFIER) {
+			return false;
+		}
+		for (uint32_t i = 1; i <= n; ++i) {
+			T->polys[i].list = (uint8_t) list;
+		}
+	}
 	if (S->count == 1 && S->vertexCount == 4) {
 		T->polys[0] = S->polys[0];
 		memcpy(T->vertices, S->vertices, 4 * sizeof(*T->vertices));
@@ -1864,7 +1874,7 @@ static bool coreSceneTaken(struct Holly* H, struct HollyCore* C, struct HollySce
 	}
 	uint32_t start = S->count;
 	S->first[list] = start;
-	if (coreSceneMade(H, C, S, M)) {
+	if (coreSceneMade(H, C, S, M, list)) {
 		++R->made;
 	} else {
 		coreSceneRun(H, C, S, M, list, HOLLY_TPVR(H, PVR_PARAM_BASE) & 0xF00000, 0, M->count);
