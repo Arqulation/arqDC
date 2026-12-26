@@ -3,12 +3,12 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE  // REG_RIP
 #include "jit-internal.h"
+#include "../pages.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include <sys/mman.h>
 
 #if defined(__linux__) && (defined(__aarch64__) || defined(__x86_64__))
 #include <signal.h>
@@ -3119,8 +3119,8 @@ static void fastFree(struct Jit* jit) {
 
 // A fast map with RAM and the boot ROM in the segments (512 MB each) from first to last, or NULL.
 static uint8_t* fastMap(struct DC* dc, uint32_t first, uint32_t last) {
-	uint8_t* map = mmap(NULL, (size_t) 1 << 32, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-	if (map == MAP_FAILED) {
+	uint8_t* map = mapAligned((size_t) 1 << 32, PROT_NONE);
+	if (!map) {
 		return NULL;
 	}
 	off_t const ram = (off_t) (dc->memOffset + offsetof(struct DC, ram));
@@ -3131,6 +3131,9 @@ static uint8_t* fastMap(struct DC* dc, uint32_t first, uint32_t last) {
 		uint32_t size = dc->ramMask + 1;
 		for (uint32_t mirror = 0; mirror < (64u << 20) / size && ok; ++mirror) {
 			ok = mmap(at + 0x0C000000 + mirror * size, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, dc->memFd, ram) != MAP_FAILED;
+			if (ok) {
+				askLargePages(at + 0x0C000000 + mirror * size, size);
+			}
 		}
 		ok = ok && mmap(at, DC_BIOS_SIZE, PROT_READ, MAP_SHARED | MAP_FIXED, dc->memFd, bios) != MAP_FAILED;
 	}
@@ -3190,12 +3193,13 @@ bool jitInit(struct DC* dc) {
 	if (debug.codeMb >= 4 && (size_t) debug.codeMb << 20 < jit->codeSize) {
 		jit->codeSize = (size_t) debug.codeMb << 20;
 	}
-	jit->code = mmap(NULL, jit->codeSize, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-	if (jit->code == MAP_FAILED) {
+	jit->code = mapAligned(jit->codeSize, PROT_READ | PROT_WRITE | PROT_EXEC);
+	if (!jit->code) {
 		free(jit);
 		dc->jit = NULL;
 		return false;
 	}
+	askLargePages(jit->code, jit->codeSize);
 	jit->codeEnd = jit->code + jit->codeSize;
 	jit->markCap = (int) (jit->codeSize >> 20) * MARKS_PER_MIB;
 	jit->marks = calloc((size_t) jit->markCap, sizeof(*jit->marks));
@@ -3266,7 +3270,7 @@ void jitDeinit(struct DC* dc) {
 	free(jit->slots);
 	free(jit->evicted);
 	free(jit->evictPages);
-	if (jit->code && jit->code != MAP_FAILED) {
+	if (jit->code) {
 		munmap(jit->code, jit->codeSize);
 	}
 #if JIT_FASTMEM

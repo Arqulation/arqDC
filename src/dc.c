@@ -883,32 +883,38 @@ static uint64_t dcMapleDma(struct DC* dc) {
 #include "sh4/sh4.inc"
 
 #if defined(__linux__) && (defined(__aarch64__) || defined(__x86_64__))
-#include <sys/mman.h>
+#include "pages.h"
+
 #include <sys/syscall.h>
 #include <unistd.h>
 #define DC_SHARED 1
 #endif
 
-// The machine's struct, zeroed. On Linux it is in shared memory, placed so that RAM starts on a 64 KB
-// boundary of the file, for the recompiler to map RAM and the boot ROM into its fast map as well
+// The machine's struct, zeroed. On Linux it is in shared memory, placed so that RAM starts on a large
+// page of the file, for the recompiler to map RAM and the boot ROM into its fast map as well
 // (ARQDC_FASTMEM=0: on the heap, with no fast map).
 static struct DC* dcAlloc(void) {
 #if DC_SHARED
 	_Static_assert(offsetof(struct DC, ram) % _Alignof(struct DC) == 0, "RAM can start on a page");
-	enum { PAGE = 1 << 16 };
+	size_t const PAGE = LARGE_PAGE;
 	const char* fast = getenv("ARQDC_FASTMEM");
 	int fd = fast && !strcmp(fast, "0") ? -1 : (int) syscall(SYS_memfd_create, "arq_dc", 1u /* MFD_CLOEXEC */);
 	if (fd >= 0) {
 		size_t offset = (PAGE - offsetof(struct DC, ram) % PAGE) % PAGE;
 		size_t size = (offset + sizeof(struct DC) + PAGE - 1) & ~(size_t) (PAGE - 1);
-		void* map = ftruncate(fd, (off_t) size) ? MAP_FAILED : mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+		uint8_t* const at = ftruncate(fd, (off_t) size) ? NULL : mapAligned(size, PROT_NONE);
+		void* map = at ? mmap(at, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) : MAP_FAILED;
 		if (map != MAP_FAILED) {
+			askLargePages(map, size);
 			struct DC* dc = (struct DC*) ((uint8_t*) map + offset);
 			dc->memFd = fd;
 			dc->memOffset = offset;
 			dc->memMap = map;
 			dc->memSize = size;
 			return dc;
+		}
+		if (at) {
+			munmap(at, size);
 		}
 		close(fd);
 	}
