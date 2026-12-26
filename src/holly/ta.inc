@@ -486,6 +486,68 @@ static bool taBox(const struct Holly* H, const float* x, const float* y, unsigne
 	return box[0] <= box[2] && box[1] <= box[3];
 }
 
+// taBox() for each of a strip's triangles, their boxes' sides apart: a bit each for those in some tile.
+// A vertex's tile is worked out once, not for each of its triangles, and always for the most there can be
+// (so that the compiler can do several at once).
+struct TaStripBox {
+	int x0[6], y0[6], x1[6], y1[6];
+};
+static unsigned taStripBox(const struct Holly* H, unsigned triangles, struct TaStripBox* B) {
+	int x[8], y[8], odd = 0;
+	for (unsigned i = 0; i < 8; ++i) {
+		float a = H->taX[i], b = H->taY[i];
+		odd |= (a != a) | (b != b);
+		a = a > -1.0f ? a : -1.0f;
+		b = b > -1.0f ? b : -1.0f;
+		x[i] = (int) (a < 4096.0f ? a : 4096.0f) >> 5;
+		y[i] = (int) (b < 4096.0f ? b : 4096.0f) >> 5;
+	}
+	unsigned on = 0;
+	if (odd) {
+		// a NaN, whose place in the triangle matters to taBox()
+		for (unsigned k = 0; k < triangles; ++k) {
+			int box[4];
+			on |= (unsigned) taBox(H, H->taX + k, H->taY + k, 3, box) << k;
+			B->x0[k] = box[0];
+			B->y0[k] = box[1];
+			B->x1[k] = box[2];
+			B->y1[k] = box[3];
+		}
+		return on;
+	}
+	unsigned across, down;
+	taTiles(H, &across, &down);
+	int low[2] = { 0, 0 }, high[2] = { (int) across - 1, (int) down - 1 };
+	if (H->taClipMode == 2) {
+		low[0] = H->taClip[0];
+		low[1] = H->taClip[1];
+		high[0] = high[0] < H->taClip[2] ? high[0] : H->taClip[2];
+		high[1] = high[1] < H->taClip[3] ? high[1] : H->taClip[3];
+	}
+	int in[6];
+	for (unsigned k = 0; k < 6; ++k) {
+		int x0 = x[k] < x[k + 1] ? x[k] : x[k + 1], x1 = x[k] > x[k + 1] ? x[k] : x[k + 1];
+		int y0 = y[k] < y[k + 1] ? y[k] : y[k + 1], y1 = y[k] > y[k + 1] ? y[k] : y[k + 1];
+		x0 = x0 < x[k + 2] ? x0 : x[k + 2];
+		x1 = x1 > x[k + 2] ? x1 : x[k + 2];
+		y0 = y0 < y[k + 2] ? y0 : y[k + 2];
+		y1 = y1 > y[k + 2] ? y1 : y[k + 2];
+		x0 = x0 > low[0] ? x0 : low[0];
+		y0 = y0 > low[1] ? y0 : low[1];
+		x1 = x1 < high[0] ? x1 : high[0];
+		y1 = y1 < high[1] ? y1 : high[1];
+		B->x0[k] = x0;
+		B->y0[k] = y0;
+		B->x1[k] = x1;
+		B->y1[k] = y1;
+		in[k] = (x0 <= x1) & (y0 <= y1);
+	}
+	for (unsigned k = 0; k < triangles; ++k) {
+		on |= (unsigned) in[k] << k;
+	}
+	return on;
+}
+
 // A tile the user clip leaves out when it is outside
 static bool taClipped(const struct Holly* H, int x, int y) {
 	return H->taClipMode == 3 && x >= H->taClip[0] && x <= H->taClip[2] && y >= H->taClip[1] && y <= H->taClip[3];
@@ -561,8 +623,17 @@ static uint32_t taArgb(const uint32_t* c) {
 
 // Intensity: the face colour's red, green and blue times the vertex's intensity, its alpha as it is
 static uint32_t taIntensity(const uint32_t face[4], uint32_t intensity) {
-	float i = taFloat(intensity);
-	return taByte(taFloat(face[0])) << 24 | taByte(taFloat(face[1]) * i) << 16 | taByte(taFloat(face[2]) * i) << 8 | taByte(taFloat(face[3]) * i);
+	float f[4], by[4] = { 1, taFloat(intensity), taFloat(intensity), taFloat(intensity) };
+	memcpy(f, face, sizeof(f));
+	int32_t c[4];
+	for (unsigned k = 0; k < 4; ++k) {
+		// (taByte(), the four at once)
+		float v = f[k] * by[k];
+		v = v > 0 ? v : 0;
+		v = v < 1 ? v : 1;
+		c[k] = (int32_t) (v * 255);
+	}
+	return (uint32_t) c[0] << 24 | (uint32_t) c[1] << 16 | (uint32_t) c[2] << 8 | (uint32_t) c[3];
 }
 
 // A polygon's skip, its vertex's words beyond X, Y and Z for one volume (§3.7.8): the base colour, the
@@ -651,19 +722,18 @@ static void taStoreStrip(struct Holly* H) {
 	unsigned n = H->taCount, triangles = n - 2;
 	bool volumes = H->taPcw & 0x40;
 	unsigned skip = taSkip(H->taPcw), vertexWords = 3 + skip * (volumes ? 2 : 1), header = volumes ? 5 : 3;
-	int box[6][4], all[4] = { 64, 64, -1, -1 };
-	bool on[6], any = false;
+	int all[4] = { 64, 64, -1, -1 };
+	struct TaStripBox B;
+	unsigned on = taStripBox(H, triangles, &B);
 	for (unsigned k = 0; k < triangles; ++k) {
-		on[k] = taBox(H, H->taX + k, H->taY + k, 3, box[k]);
-		if (on[k]) {
-			any = true;
-			all[0] = box[k][0] < all[0] ? box[k][0] : all[0];
-			all[1] = box[k][1] < all[1] ? box[k][1] : all[1];
-			all[2] = box[k][2] > all[2] ? box[k][2] : all[2];
-			all[3] = box[k][3] > all[3] ? box[k][3] : all[3];
+		if (on & (1u << k)) {
+			all[0] = B.x0[k] < all[0] ? B.x0[k] : all[0];
+			all[1] = B.y0[k] < all[1] ? B.y0[k] : all[1];
+			all[2] = B.x1[k] > all[2] ? B.x1[k] : all[2];
+			all[3] = B.y1[k] > all[3] ? B.y1[k] : all[3];
 		}
 	}
-	if (any) {
+	if (on) {
 		uint32_t words[5 + 8 * 11];
 		// the ISP's cache is passed by for a polygon in one tile
 		words[0] = H->taIsp | (all[0] == all[2] && all[1] == all[3] ? 1u << 21 : 0);
@@ -674,7 +744,8 @@ static void taStoreStrip(struct Holly* H) {
 		bool swap = H->taStripLength == 1 && (H->taTriangles & 1);
 		for (unsigned i = 0; i < n; ++i) {
 			unsigned from = swap && i < 2 ? i ^ 1 : i;
-			memcpy(words + header + vertexWords * i, H->taVertex[from], 4 * vertexWords);
+			// (a whole one's place whatever its words, a copy of a size known: the next goes over the rest)
+			memcpy(words + header + vertexWords * i, H->taVertex[from], sizeof(H->taVertex[from]));
 		}
 		uint32_t at = taStore(H, words, header + vertexWords * n);
 		if (at != HOLLY_TA_NONE) {
@@ -682,7 +753,7 @@ static void taStoreStrip(struct Holly* H) {
 			taRunLayout(H, volumes, false);
 			if (H->taStripLength == 1) {
 				uint32_t entry = 0x80000000 | shadowSkip | at;
-				taBoxEntries(H, box[0], entry, true, taRunPoly(H, at, 0, 1, entry));
+				taBoxEntries(H, all, entry, true, taRunPoly(H, at, 0, 1, entry));
 			} else {
 				unsigned across, down;
 				taTiles(H, &across, &down);
@@ -690,7 +761,7 @@ static void taStoreStrip(struct Holly* H) {
 				int item[6];
 				uint8_t tiles[6][4];
 				for (unsigned k = 0; k < triangles; ++k) {
-					item[k] = on[k] ? taRunPoly(H, at, k, 0, shadowSkip) : -1;
+					item[k] = on & (1u << k) ? taRunPoly(H, at, k, 0, shadowSkip) : -1;
 					tiles[k][0] = tiles[k][1] = 0xFF;
 					tiles[k][2] = tiles[k][3] = 0;
 				}
@@ -698,7 +769,7 @@ static void taStoreStrip(struct Holly* H) {
 					for (int x = all[0]; x <= all[2]; ++x) {
 						uint32_t mask = 0;
 						for (unsigned k = 0; k < triangles; ++k) {
-							if (on[k] && x >= box[k][0] && x <= box[k][2] && y >= box[k][1] && y <= box[k][3]) {
+							if ((on & (1u << k)) && x >= B.x0[k] && x <= B.x1[k] && y >= B.y0[k] && y <= B.y1[k]) {
 								mask |= 1u << (30 - k);
 							}
 						}
