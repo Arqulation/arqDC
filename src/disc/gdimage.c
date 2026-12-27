@@ -259,6 +259,21 @@ static bool takeHunk(struct GdImage* g, int64_t hunk) {
 	return ok;
 }
 
+// The machine will read from a hunk soon: the thread goes there, unless it is on its way already
+static void expectHunk(struct GdImage* g, int64_t hunk) {
+	struct Ahead* A = &g->ahead;
+	if (!A->on || hunk == g->hunkNumber) {
+		return;
+	}
+	pthread_mutex_lock(&A->lock);
+	if (hunk != A->asked + 1) {
+		A->asked = hunk - 1;
+		A->ahead = 1;
+		pthread_cond_signal(&A->wanted);
+	}
+	pthread_mutex_unlock(&A->lock);
+}
+
 static bool readChd(struct GdImage* g, int64_t frame, uint8_t* data, size_t size) {
 	int64_t hunk = frame / g->hunkFrames;
 	if (hunk != g->hunkNumber) {
@@ -971,6 +986,9 @@ const struct GDROMToc* gdImageToc(const struct GdImage* g) {
 }
 
 bool gdImageRead(struct GdImage* g, uint32_t fad, uint8_t* sector) {
+	if (!sector && !g->chd) {
+		return true;
+	}
 	if (g->cd) {
 		if (fad < GDROM_FAD_START || fad >= g->cdFrames) {
 			memset(sector, 0, 2352);
@@ -987,6 +1005,12 @@ bool gdImageRead(struct GdImage* g, uint32_t fad, uint8_t* sector) {
 			t = &g->tracks[i];
 			break;
 		}
+	}
+	if (!sector) {
+		if (t) {
+			expectHunk(g, (t->offset + (fad - t->fad)) / g->hunkFrames);
+		}
+		return t != NULL;
 	}
 	memset(sector, 0, 2352);
 	if (!t) {

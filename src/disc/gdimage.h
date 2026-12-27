@@ -32,5 +32,6 @@ void gdImageClose(struct GdImage* image);
 const struct GDROMToc* gdImageToc(const struct GdImage* image);
 // The sector at a frame address: its 2352 bytes as on the disc, a data sector's with its sync and
 // header (made for an image that keeps only the user data), an audio sector's samples little-endian.
-// False, and zeros, where the image has no sector.
+// False, and zeros, where the image has no sector. Without a sector to fill (NULL): reads from there
+// are coming, and a .chd's thread can start on them.
 bool gdImageRead(struct GdImage* image, uint32_t fad, uint8_t* sector);

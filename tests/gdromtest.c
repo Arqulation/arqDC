@@ -25,6 +25,7 @@ static unsigned dmas;
 #define GDROM_INTRQ(G, asserted) (intrq = (asserted))
 static bool fakeRead(uint32_t fad, uint8_t* sector);
 #define GDROM_READ(G, fad, sector) fakeRead(fad, sector)
+#define GDROM_EXPECT(G, fad) (void) 0
 #define GDROM_DMA(G) (++dmas)
 #include "gdrom/gdrom.inc"
 

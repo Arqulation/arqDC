@@ -8,6 +8,7 @@
 //   GDROM_SCHEDULE(G)           G->nextEvent changed: the machine calls gdromEvents() at that clock
 //   GDROM_INTRQ(G, asserted)    the drive's interrupt line (Holly's SB_ISTEXT bit 0)
 //   GDROM_READ(G, fad, sector)  the disc's sector at a frame address, its 2352 bytes; false where it has none
+//   GDROM_EXPECT(G, fad)        a read from a frame address has been asked for, and starts after the seek
 //   GDROM_DMA(G)                data for a DMA read is in the buffer: the GD-DMA takes what it can with
 //                               gdromDmaTake()
 //   GDROM_PACKET(G)             (optional) a packet taken, in G->packet: for a trace
@@ -556,6 +557,7 @@ static void gdromStartRead(struct GDROM* G) {
 	G->bufferStart = G->bufferEnd = 0;
 	G->blockCount = 0;
 	G->phase = GDROM_PHASE_BUSY;
+	GDROM_EXPECT(G, start);
 	gdromTask(G, GDROM_TASK_READ, GDROM_NOW(G) + gdromSeekTime(G->head, start) + gdromSectorTime(G, start));
 }
 

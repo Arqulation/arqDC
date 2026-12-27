@@ -196,6 +196,7 @@ static void dcArmRegStored(struct AICA* A) {
 #define GDROM_SCHEDULE(G) dcSchedule(DC_OF_GDROM(G))
 #define GDROM_INTRQ(G, asserted) hollyExternal(&DC_OF_GDROM(G)->holly, HOLLY_INT_GDROM, asserted)
 #define GDROM_READ(G, fad, sector) dcDiscRead(DC_OF_GDROM(G), fad, sector)
+#define GDROM_EXPECT(G, fad) dcDiscRead(DC_OF_GDROM(G), fad, NULL)
 #define GDROM_DMA(G) dcGdDma(DC_OF_GDROM(G))
 #define GDROM_PACKET(G) (DC_OF_GDROM(G)->packetTrace ? DC_OF_GDROM(G)->packetTrace(DC_OF_GDROM(G), (G)->packet) : (void) 0)
 static inline bool dcDiscRead(struct DC* dc, uint32_t fad, uint8_t* sector) {

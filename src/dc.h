@@ -178,6 +178,7 @@ struct DC {
 	} late;
 	bool (*renderer)(void* user, struct DC* dc);
 	void* rendererUser;
+	// (called with no sector to fill when a read is about to start there: gdImageRead())
 	bool (*discRead)(void* user, uint32_t fad, uint8_t* sector);
 	void* discUser;
 	// Told of each packet command the drive takes, for a runner to show
