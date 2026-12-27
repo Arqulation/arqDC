@@ -12,8 +12,6 @@
 #include <string.h>
 #include <time.h>
 
-#include "fill.frag.h"
-#include "fill.vert.h"
 #include "linear_pvr.vert.h"
 #include "linear_volume.frag.h"
 #include "v0_pvr.frag.h"
@@ -152,7 +150,7 @@ struct Frame {
 	uint64_t used;
 };
 
-enum { DRAW_POLYGONS, DRAW_VOLUMES, DRAW_FILL };
+enum { DRAW_POLYGONS, DRAW_VOLUMES };
 
 // pvr.frag's variants, by variantOf()
 enum { GPU_VARIANTS = 24 };
@@ -271,8 +269,8 @@ struct Gpu {
 	// The render's whole area, the scissor of a polygon inside its tiles (draws())
 	int whole[4];
 	// the polygons' programs by variant() (the unused ones NULL), exact and with Fast shading, the modifier
-	// volumes' and the fill's
-	GfxProgram *polygons[GPU_VARIANTS], *fastPolygons[GPU_VARIANTS], *volumes, *fill;
+	// volumes'
+	GfxProgram *polygons[GPU_VARIANTS], *fastPolygons[GPU_VARIANTS], *volumes;
 	// the depth from the corners, in 32-bit float depth (pvr.glsl's ARQ_DC_LINEAR_DEPTH)
 	bool linearDepth, floatDepth;
 	GfxTexture *blank, *picture;
@@ -454,14 +452,12 @@ static bool begin(struct Gpu* G, char* error, size_t errorSize) {
 	bool programs = polygonPrograms(device, G->linearDepth, G->polygons, G->fastPolygons);
 	G->volumes = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = vertex, .fragment = G->linearDepth ? (struct GfxCode) GFX_CODE(linear_volume_frag) : (struct GfxCode) GFX_CODE(volume_frag),
 	                                                              .constantBytes = sizeof(struct Constants), .name = "arqDC modifier volumes" });
-	G->fill = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(fill_vert), .fragment = GFX_CODE(fill_frag),
-	                                                           .name = "arqDC stencil" });
 	G->palette = calloc(1, sizeof(*G->palette));
 	if (G->palette) {
 		G->palette->gfx = makeTexture(G, 1024, 3, GFX_FORMAT_BGRA8, GFX_TEXTURE_SAMPLED);
 	}
 	G->blank = makeTexture(G, 1, 1, GFX_FORMAT_BGRA8, GFX_TEXTURE_SAMPLED);
-	if (!programs || !G->volumes || !G->fill || !G->palette || !G->palette->gfx || !G->blank) {
+	if (!programs || !G->volumes || !G->palette || !G->palette->gfx || !G->blank) {
 		snprintf(error, errorSize, "%s", gfxError(device));
 		return false;
 	}
@@ -505,9 +501,9 @@ static void end(struct Gpu* G) {
 	if (G->blank) {
 		gfxDestroyTexture(D, G->blank);
 	}
-	GfxProgram* programs[2 + 2 * GPU_VARIANTS] = { G->volumes, G->fill };
-	memcpy(&programs[2], G->polygons, sizeof(G->polygons));
-	memcpy(&programs[2 + GPU_VARIANTS], G->fastPolygons, sizeof(G->fastPolygons));
+	GfxProgram* programs[1 + 2 * GPU_VARIANTS] = { G->volumes };
+	memcpy(&programs[1], G->polygons, sizeof(G->polygons));
+	memcpy(&programs[1 + GPU_VARIANTS], G->fastPolygons, sizeof(G->fastPolygons));
 	for (unsigned i = 0; i < sizeof(programs) / sizeof(programs[0]); ++i) {
 		if (programs[i]) {
 			gfxDestroyProgram(D, programs[i]);
@@ -943,7 +939,7 @@ static void batch(struct Gpu* G, uint8_t kind, uint8_t pass, uint8_t reference, 
                   const int scissor[4], const struct GfxState* state, uint32_t first, uint32_t n) {
 	if (G->batchCount) {
 		struct Batch* B = &G->batches[G->batchCount - 1];
-		if (B->kind == kind && kind != DRAW_FILL && B->pass == pass && B->reference == reference && B->variant == variant && B->sampling == sampling && B->texture == texture &&
+		if (B->kind == kind && B->pass == pass && B->reference == reference && B->variant == variant && B->sampling == sampling && B->texture == texture &&
 		    B->first + B->count == first && !memcmp(B->scissor, scissor, sizeof(B->scissor)) && !memcmp(&B->state, state, sizeof(*state))) {
 			B->count += n;
 			return;
@@ -1197,11 +1193,8 @@ struct VolumeGroup {
 // A group's draws: each plane's volumes count the insides against the depth in a stencil bit of their
 // own, then area 1 is set (or cleared, for exclusion) where any of the bits is, and the bits cleared
 static void volumeGroup(struct Gpu* G, const struct HollyScene* S, struct VolumeGroup* V, const int* scissor, int scale) {
-	struct GfxState inside = G->base, fill = { 0 };
-	// (fill.vert takes no corners: they stay as they are for the draws around it, since a change of them
-	// costs the driver)
-	memcpy(fill.attributes, G->base.attributes, sizeof(fill.attributes));
-	fill.stride = G->base.stride;
+	struct GfxState inside = G->base, fill = G->base;
+	fill.depthTest = false;
 	inside.depthCompare = GFX_GREATER_EQUAL;
 	inside.noWrite = GFX_NO_RED | GFX_NO_GREEN | GFX_NO_BLUE | GFX_NO_ALPHA;
 	inside.stencil = true;
@@ -1231,7 +1224,15 @@ static void volumeGroup(struct Gpu* G, const struct HollyScene* S, struct Volume
 		fill.stencilRead = bits;
 		fill.stencilWrite = S_AREA | bits;
 		fill.stencilPass = GFX_REPLACE;
-		batch(G, DRAW_FILL, 0, V->instruction == 1 ? S_AREA : 0, 0, 0, NULL, area, &fill, 0, 3);
+		// the triangle over the whole render that run() puts after the scene's corners: with the volumes'
+		// own program, since a change of program costs the driver more than the triangle
+		uint32_t start = G->indexCount, *at = moreIndices(G, 3);
+		if (at) {
+			at[0] = S->vertexCount;
+			at[1] = S->vertexCount + 1;
+			at[2] = S->vertexCount + 2;
+			batch(G, DRAW_VOLUMES, 0, V->instruction == 1 ? S_AREA : 0, 0, 0, NULL, area, &fill, start, 3);
+		}
 	}
 	V->count = V->planes = 0;
 	V->tiles[0] = V->tiles[1] = 255;
@@ -1505,11 +1506,6 @@ static void drawPass(struct Gpu* G, const struct Job* J, int width, int height, 
 		if (B->state.stencil) {
 			gfxStencilReference(D, B->reference);
 		}
-		if (B->kind == DRAW_FILL) {
-			gfxUse(D, G->fill, &B->state);
-			gfxDraw(D, 3, 0);
-			continue;
-		}
 		gfxUse(D, B->kind == DRAW_VOLUMES ? G->volumes : (G->fastShading ? G->fastPolygons : G->polygons)[B->variant], &B->state);
 		if (!sent || k.pass != B->pass) {
 			k.pass = B->pass;
@@ -1571,12 +1567,17 @@ static void run(struct Gpu* G, struct Job* J) {
 	// what the draws read, made and sent before the pass: the vertices and the registers
 	draws(G, S, scale);
 	GfxRef vertices = { 0 }, indices = { 0 }, uniforms = { 0 };
-	void* v = G->indexCount ? gfxStream(D, S->vertexCount * sizeof(*S->vertices), 16, &vertices) : NULL;
+	struct HollySceneVertex* v = G->indexCount ? gfxStream(D, (S->vertexCount + 3) * sizeof(*S->vertices), 16, &vertices) : NULL;
 	void* at = G->indexCount ? gfxStream(D, G->indexCount * sizeof(*G->indices), 16, &indices) : NULL;
 	struct Registers* R = gfxStream(D, sizeof(struct Registers), 256, &uniforms);
 	bool made = J->target && J->target->gfx && J->depth && J->depth->gfx && R && ((v && at) || !G->indexCount);
 	if (v && at) {
 		memcpy(v, S->vertices, S->vertexCount * sizeof(*S->vertices));
+		// (volumeGroup()'s fill)
+		float x = (float) S->width, y = (float) S->height;
+		v[S->vertexCount] = (struct HollySceneVertex) { .x = -x, .y = -y, .z = 1 };
+		v[S->vertexCount + 1] = (struct HollySceneVertex) { .x = 5 * x, .y = -y, .z = 1 };
+		v[S->vertexCount + 2] = (struct HollySceneVertex) { .x = -x, .y = 5 * y, .z = 1 };
 		memcpy(at, G->indices, G->indexCount * sizeof(*G->indices));
 	}
 	if (R) {
