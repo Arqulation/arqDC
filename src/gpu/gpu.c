@@ -1079,7 +1079,7 @@ static void specialize(struct Gpu* G, struct GfxState* state, uint8_t* variantAt
 	// 1 (F_SHADOW and F_VOLUMES) or only for a depth the fragment program writes (F_BACKGROUND)
 	flags &= (pass == 1 ? F_SHADOW | F_VOLUMES : 0u) | F_PUNCH_THROUGH | (G->linearDepth ? 0u : F_BACKGROUND);
 	state->specs[0] = words;
-	state->specs[1] = mip ? 0x80000000u : 0;
+	state->specs[1] = mip || *sampling ? 0x80000000u : 0;
 	state->specs[2] = 1u | (textured && (isp & (1u << 24)) ? 2u : 0) | flags << 4 | (pass == 1 ? 0x100u : 0) | (textured && G->fastFiltering ? 0x200u : 0);
 	struct GfxLayout const layout = targetLayout(G);
 	GfxProgram* program = G->fastShading ? G->fastPolygons[variant] : G->polygons[variant];

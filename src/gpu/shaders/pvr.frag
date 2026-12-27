@@ -261,7 +261,13 @@ void main() {
 		}
 #endif
 		tsp = (tsp & ~said) | SPEC_TSP;
-		tcw = (tcw & ~TCW_SPECIAL) | SPEC_TCW;
+		uint is = SPEC_TCW;
+#if V_FAST
+		if ((SPEC_TCW & 0x80000000u) != 0u && ((tcw & 0x80000000u) == 0u || (((tcw >> 27) & 7u) < 5u && (tcw & 0x04000000u) != 0u))) {
+			is = 0u;  // the program for mipmaps draws textures without them, too
+		}
+#endif
+		tcw = (tcw & ~TCW_SPECIAL) | is;
 	}
 	bool textured = V_TEXTURED != 0, offset = textured && (isp & (1u << 24)) != 0u;
 	float z = gl_FragCoord.w;  // (the ISP's, which the depth takes; the TSP's below)
