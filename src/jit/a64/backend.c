@@ -1558,6 +1558,27 @@ static uint32_t systemField(unsigned id) {
 // in the cold code; so does an address the map doesn't hold, whose access faults and is made a branch
 // there (backendFastPatch()). Uses w2 and x3.
 static void codeMapIndex(struct Compiler* c, int rd, int rn);
+static int storeOf(const struct Compiler* c, int index, int* base, int32_t* offset);
+
+// Whether a store of a longword or a pair is compiled as a store queue's (emitQueueInline()): where its
+// address register points at them as the block is compiled, which is when it first runs. A guess, which only
+// the time taken goes by.
+static bool expectsQueue(struct Compiler* c, const struct Inst* in) {
+	int base;
+	int32_t offset;
+	return !c->careful && storeOf(c, (int) (in - c->insts), &base, &offset) && c->dc->cpu.regs.r[base] >> 26 == 0xE0000000u >> 26 && memRoutine(c, MEM_STORE32) == c->jit->memRoutines[MEM_STORE32];
+}
+
+// A store queue's address (the fast map can't hold them) in from: x3 = the queues, w2 = where in them. An
+// address that isn't one, or is misaligned, leaves for the memory routine.
+static void emitQueueInline(struct Compiler* c, struct SlowAccess* slow, int from, bool pair) {
+	struct Emitter* e = &c->e;
+	aLogicImm(e, A_EOR_IMM, 2, from, 0xE0000000);
+	aLogicImm(e, A_ANDS_IMM, ZR, 2, pair ? 0xFC000007 : 0xFC000003);
+	slow->sites[slow->siteCount++] = aBcond(e, C_NE, NULL);
+	aLogicImm(e, A_AND_IMM, 2, 2, 0x3C);
+	fieldAddress(e, 3, OFF(cpu.sq));
+}
 
 // An access's address into w0 and a store's value into w1, from where they are (0: already there).
 static void moveOperands(struct Emitter* e, int from, int value) {
@@ -1598,6 +1619,13 @@ static int emitFastAccess(struct Compiler* c, const struct Inst* in, int kind, i
 	slow->from = from;
 	slow->value = value;
 	c->lastSlow = slow;
+	if (kind == MEM_STORE32 && expectsQueue(c, in)) {
+		slow->access = NULL;
+		emitQueueInline(c, slow, from, false);
+		aLdst(e, L_STR, value ? value : 1, 3, 2, L_UXTW);
+		slow->resume = e->p;
+		return 0;
+	}
 	if (size > 1 && !c->alignOk) {
 		aLogicImm(e, A_ANDS_IMM, ZR, from, (uint32_t) (size - 1));
 		slow->sites[slow->siteCount++] = aBcond(e, C_NE, NULL);
@@ -2033,6 +2061,21 @@ static void emitFastFpu(struct Compiler* c, const struct Inst* in, int reg, bool
 	struct Emitter* e = &c->e;
 	struct SlowAccess* slow = &c->slow[c->slowCount++];
 	*slow = (struct SlowAccess) { .in = in, .kind = in->load ? MEM_LOAD32 : MEM_STORE32, .pending = c->pending, .check = memStatic(c, in), .pair = pair, .reg = reg, .from = from };
+	if (expectsQueue(c, in)) {
+		emitQueueInline(c, slow, from, pair);
+		if (pair && reg < 16) {
+			aDp(e, A_ADD | W64, 3, 3, 2, S_LSL, 0);
+			aStpS(e, HOST_FR(reg), HOST_FR(reg + 1), 3, 0);
+		} else {
+			if (pair) {
+				xfPair(e, false, 0, reg - 16);
+			}
+			aLdst(e, pair ? L_STRD : L_STRS, pair ? 0 : HOST_FR(reg), 3, 2, L_UXTW);
+		}
+		fpuWriteBack(c, in, pair ? 8 : 4);
+		slow->after = e->p;
+		return;
+	}
 	if (!pair && !aligned) {
 		aLogicImm(e, A_ANDS_IMM, ZR, from, 3);
 		slow->sites[slow->siteCount++] = aBcond(e, C_NE, NULL);
@@ -3120,7 +3163,7 @@ static void emitRunCheck(struct Compiler* c, int index) {
 	struct Emitter* e = &c->e;
 	int reg, base, stores = 0, last = index;
 	int32_t offset, moved = 0, low = 0, high = 0;
-	if (c->careful || c->covered[index] || !usesFast(c) || !storeOf(c, index, &reg, &offset)) {
+	if (c->careful || c->covered[index] || !usesFast(c) || !storeOf(c, index, &reg, &offset) || expectsQueue(c, &c->insts[index])) {
 		return;
 	}
 	for (int i = index; i < c->count; ++i) {
