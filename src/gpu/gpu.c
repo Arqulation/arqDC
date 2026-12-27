@@ -1198,6 +1198,10 @@ struct VolumeGroup {
 // own, then area 1 is set (or cleared, for exclusion) where any of the bits is, and the bits cleared
 static void volumeGroup(struct Gpu* G, const struct HollyScene* S, struct VolumeGroup* V, const int* scissor, int scale) {
 	struct GfxState inside = G->base, fill = { 0 };
+	// (fill.vert takes no corners: they stay as they are for the draws around it, since a change of them
+	// costs the driver)
+	memcpy(fill.attributes, G->base.attributes, sizeof(fill.attributes));
+	fill.stride = G->base.stride;
 	inside.depthCompare = GFX_GREATER_EQUAL;
 	inside.noWrite = GFX_NO_RED | GFX_NO_GREEN | GFX_NO_BLUE | GFX_NO_ALPHA;
 	inside.stencil = true;
@@ -1480,6 +1484,10 @@ static void drawPass(struct Gpu* G, const struct Job* J, int width, int height, 
 	// (they change only with the pass, and are sent only then: the GL device streams them again for
 	// each draw they are sent for)
 	bool sent = false;
+	// every draw's corners and their order, and the scissor set last
+	gfxBindVertices(D, vertices);
+	gfxBindIndices(D, indices, true);
+	int scissor[4] = { -1, -1, -1, -1 };
 	for (uint32_t i = 0; i < G->batchCount; ++i) {
 		const struct Batch* B = &G->batches[i];
 		int x0 = B->scissor[0] < width ? B->scissor[0] : width, y0 = B->scissor[1] < height ? B->scissor[1] : height;
@@ -1489,7 +1497,11 @@ static void drawPass(struct Gpu* G, const struct Job* J, int width, int height, 
 		if (x1 <= x0 || y1 <= y0) {
 			continue;
 		}
-		gfxScissor(D, x0, y0, x1 - x0, y1 - y0);
+		int const to[4] = { x0, y0, x1 - x0, y1 - y0 };
+		if (memcmp(scissor, to, sizeof(scissor))) {
+			memcpy(scissor, to, sizeof(scissor));
+			gfxScissor(D, to[0], to[1], to[2], to[3]);
+		}
 		if (B->state.stencil) {
 			gfxStencilReference(D, B->reference);
 		}
@@ -1518,8 +1530,6 @@ static void drawPass(struct Gpu* G, const struct Job* J, int width, int height, 
 			gfxBindTexture(D, 1, G->palette->gfx, (struct GfxSampler) { 0 });
 			gfxBindBuffer(D, 2, uniforms, sizeof(struct Registers));
 		}
-		gfxBindVertices(D, vertices);
-		gfxBindIndices(D, indices, true);
 		gfxDrawIndexed(D, (int) B->count, (int) B->first, 0);
 	}
 	gfxEndPass(D);
