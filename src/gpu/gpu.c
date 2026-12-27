@@ -1045,9 +1045,11 @@ static uint8_t variantOf(uint32_t isp, uint32_t tsp, uint32_t tcw) {
 // The draw's specialization (pvr.frag's SPEC_TSP, SPEC_TCW and SPEC_MORE) for a polygon's words, flags
 // and pass, kept for its program once that is built for it: until then the draw takes the general
 // program, which shades the same, while the driver builds the special one beside the emulation.
-// sampling: 0, or 1 and the TSP's clamp and flip bits for the GPU's sampler to go by.
-static void specialize(struct Gpu* G, struct GfxState* state, uint8_t variant, uint32_t isp, uint32_t tsp, uint32_t tcw, uint32_t flags,
+// sampling: 0, or 1, 2 for a filter other than point sampling and the TSP's clamp and flip bits, for the
+// GPU's sampler to go by; variant: changed where one program does for two.
+static void specialize(struct Gpu* G, struct GfxState* state, uint8_t* variantAt, uint32_t isp, uint32_t tsp, uint32_t tcw, uint32_t flags,
                        unsigned pass, uint32_t* sampling) {
+	uint8_t variant = *variantAt;
 	bool textured = isp & (1u << 25);
 	// (an untextured polygon's: Use Alpha, colour clamp and fog)
 	uint32_t words = tsp & (textured ? 0x00FFE0C0u : 0x00F00000u);
@@ -1065,8 +1067,12 @@ static void specialize(struct Gpu* G, struct GfxState* state, uint8_t variant, u
 	words &= mip && (tsp & (1u << 14)) ? ~0u : ~0x00006000u;
 	*sampling = 0;
 	if (G->fastShading && textured && !mip && !(variant >> 3)) {
-		// the wrapping, where the GPU's sampler does it (gpuRender()),
-		*sampling = 1u | (words & 0x00078000u);
+		// the wrapping and the filter, where the GPU's sampler does them (drawPass()),
+		*sampling = 1u | (variant & 2u) | (words & 0x00078000u);
+		words &= ~0x00078000u;
+		variant |= 2;
+	} else if (G->fastShading && mip) {
+		// the wrapping with mipmaps, which Fast shading takes from the polygon's words,
 		words &= ~0x00078000u;
 	}
 	// all of the texture control word but whether there are mipmaps, and the flags that count only in area
@@ -1085,7 +1091,9 @@ static void specialize(struct Gpu* G, struct GfxState* state, uint8_t variant, u
 	if (!ready) {
 		state->specs[0] = state->specs[1] = state->specs[2] = 0;
 		*sampling = 0;
+		return;
 	}
+	*variantAt = variant;
 }
 
 // The draw state of a polygon's words into G->shade
@@ -1137,7 +1145,7 @@ static void shadeFor(struct Gpu* G, const struct HollyScenePoly* P, unsigned pas
 		variant &= (uint8_t) ~4u;
 	}
 	uint32_t sampling;
-	specialize(G, &state, variant, isp, tsp, P->tcw[vol], flags, pass, &sampling);
+	specialize(G, &state, &variant, isp, tsp, P->tcw[vol], flags, pass, &sampling);
 	G->shade = (struct Shade) { true, P->list, P->shadow, P->volumes, (uint8_t) pass, reference, variant, isp, tsp, P->tcw[vol], sampling, texture, state };
 }
 
@@ -1502,7 +1510,7 @@ static void drawPass(struct Gpu* G, const struct Job* J, int width, int height, 
 				// Fast shading's specialized programs sample a texture without mipmaps through the GPU's own
 				// wrapping (pvr.frag's fastFiltered()): its clamp and flip bits, and its filter
 				uint32_t tsp = B->sampling;
-				sampler.filter = B->variant & 2 ? GFX_LINEAR : GFX_NEAREST;
+				sampler.filter = B->sampling & 2 ? GFX_LINEAR : GFX_NEAREST;
 				sampler.wrapU = tsp & (1u << 16) ? GFX_CLAMP : tsp & (1u << 18) ? GFX_MIRROR : GFX_REPEAT;
 				sampler.wrapV = tsp & (1u << 15) ? GFX_CLAMP : tsp & (1u << 17) ? GFX_MIRROR : GFX_REPEAT;
 			}

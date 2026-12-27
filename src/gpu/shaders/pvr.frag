@@ -37,7 +37,7 @@ const uint F_PUNCH_THROUGH = 1u, F_SHADOW = 2u, F_VOLUMES = 4u, F_BACKGROUND = 8
 // Each is what the polygon's words or the pass would say anyway, so a specialized program shades as the
 // general one does.
 const uint S_ON = 1u, S_OFFSET = 2u, S_AREA = 0x100u, S_FAST = 0x200u;
-const uint TSP_SPECIAL = 0x00FFE0C0u, TCW_SPECIAL = 0xFE000000u;
+const uint TSP_SPECIAL = 0x00FFE0C0u, TCW_SPECIAL = 0xFE000000u, TSP_WRAPS = 0x00078000u;
 #ifndef V_FAST
 #define V_FAST 0
 #endif
@@ -99,6 +99,8 @@ uint packed(uvec4 c) {
 
 // The texture being sampled: its words, its level 0's size, the level, and its bump parameters
 uint tcw, tsp, w, h, level, bump;
+// Whether the polygon's own words filter it, where a specialized program doesn't say (fastFiltered())
+bool smoothed;
 
 // A texel of the level's channels (as stored() gives them): from the palette, or a bump map's alpha
 uvec4 texel(uint u, uint v) {
@@ -210,9 +212,9 @@ vec4 fastFiltered(float u, float v, bool bilinear, bool mip) {
 	}
 	if (V_KIND == 0 && (SPEC_MORE & S_ON) != 0u && !mip) {
 		// a specialized program's texture without mipmaps is its level 0 alone, and gpu.c's sampler wraps
-		// and filters it as the TSP says: the GPU does it all
+		// and filters it as the TSP says: the GPU does it all (one program for both filters)
 		vec2 size = vec2(float(w), float(h)), f = vec2(u, v) * size;
-		f += !bilinear ? 1.0 / 1024.0 : (r.misc.w & 4u) != 0u ? 0.0 : 0.5;
+		f += !smoothed ? 1.0 / 1024.0 : (r.misc.w & 4u) != 0u ? 0.0 : 0.5;
 		return textureLod(tex, f / size, 0.0).bgra;
 	}
 	uint lw = max(w >> level, 1u), lh = max(h >> level, 1u);
@@ -249,8 +251,16 @@ void main() {
 	bool vol = area && volumes;
 	tsp = vol ? vWords.w : vWords.y;
 	tcw = vol ? vMore.x : vWords.z;
+	smoothed = ((tsp >> 13) & 3u) != 0u;
 	if (special) {
-		tsp = (tsp & ~TSP_SPECIAL) | SPEC_TSP;
+		// (Fast shading's programs for mipmaps leave the wrapping to the polygon's words)
+		uint said = TSP_SPECIAL;
+#if V_FAST
+		if ((SPEC_TCW & 0x80000000u) != 0u) {
+			said = TSP_SPECIAL & ~TSP_WRAPS;
+		}
+#endif
+		tsp = (tsp & ~said) | SPEC_TSP;
 		tcw = (tcw & ~TCW_SPECIAL) | SPEC_TCW;
 	}
 	bool textured = V_TEXTURED != 0, offset = textured && (isp & (1u << 24)) != 0u;
