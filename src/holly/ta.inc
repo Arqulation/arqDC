@@ -241,23 +241,31 @@ static inline void hollyTaRunsDrop(struct HollyTaRuns* R) {
 	taRunsSpan(R);
 }
 
-// A polygon (or a strip's triangle) the run takes: its index in the run's, or -1 when the run isn't
-// usable. Its tiles come with taRunTiles().
-static int taRunPoly(struct Holly* H, uint32_t at, unsigned k, unsigned form, uint32_t entry) {
-	struct HollyTaRun* M = taRun(H);
+// Room for that many more polygons in the run: false when it isn't usable
+static bool taRunRoom(struct Holly* H, struct HollyTaRun* M, uint32_t more) {
 	if (!M || !M->usable) {
-		return -1;
+		return false;
 	}
-	if (M->count == M->capacity) {
+	if (M->count + more > M->capacity) {
 		uint32_t capacity = M->capacity ? 2 * M->capacity : 4096;
 		struct HollyTaPoly* polys = realloc(M->polys, capacity * sizeof(*polys));
 		if (!polys) {
 			M->usable = false;
 			++HOLLY_TA_RUNS(H)->why[HOLLY_WHY_MEMORY];
-			return -1;
+			return false;
 		}
 		M->polys = polys;
 		M->capacity = capacity;
+	}
+	return true;
+}
+
+// A polygon the run takes: its index in the run's, or -1 when the run isn't
+// usable. Its tiles come with taRunTiles().
+static int taRunPoly(struct Holly* H, uint32_t at, unsigned k, unsigned form, uint32_t entry) {
+	struct HollyTaRun* M = taRun(H);
+	if (!taRunRoom(H, M, 1)) {
+		return -1;
 	}
 	struct HollyTaPoly* P = &M->polys[M->count];
 	P->at = at;
@@ -910,6 +918,23 @@ static bool taLaterPut(struct Holly* H, struct TaLater* L, uint32_t at, unsigned
 // the object list of each tile one of its triangles is in, its mask saying which. A strip length of one
 // makes single triangles, entered as triangle arrays; the odd ones' first two vertices swap so that each
 // faces the way the strip's first does.
+// A strip's triangles (a bit each of on) into the run, each with its box of tiles: the first's item, the
+// others' following, or -1
+static int taRunStrip(struct Holly* H, struct HollyTaRun* M, uint32_t at, unsigned on, uint32_t entry, const struct TaStripBox* B) {
+	if (!taRunRoom(H, M, 6)) {
+		return -1;
+	}
+	struct HollyTaPoly* P = &M->polys[M->count];
+	int first = (int) M->count;
+	for (; on; on &= on - 1, ++P) {
+		unsigned k = (unsigned) __builtin_ctz(on);
+		*P = (struct HollyTaPoly) { .at = at, .k = (uint8_t) k, .bits = (entry >> 21) & 15,
+			.tiles = { (uint8_t) B->x0[k], (uint8_t) B->y0[k], (uint8_t) B->x1[k], (uint8_t) B->y1[k] } };
+	}
+	M->count = (uint32_t) (P - M->polys);
+	return first;
+}
+
 static void taStoreStrip(struct Holly* H) {
 	unsigned n = H->taCount, triangles = n - 2;
 	bool volumes = H->taPcw & 0x40;
@@ -949,35 +974,48 @@ static void taStoreStrip(struct Holly* H) {
 				unsigned across, down;
 				taTiles(H, &across, &down);
 				struct HollyTaRun* M = taRun(H);
-				int item[6];
-				uint8_t tiles[6][4];
-				bool one = all[0] == all[2] && all[1] == all[3];
-				uint32_t every = 0;
-				for (unsigned k = 0; k < triangles; ++k) {
-					every |= (on >> k & 1) << (30 - k);
-					item[k] = on & (1u << k) ? taRunPoly(H, at, k, 0, shadowSkip) : -1;
-					tiles[k][0] = tiles[k][1] = 0xFF;
-					tiles[k][2] = tiles[k][3] = 0;
+				// each column's and row's triangles, so that a tile's are those of both; and the tiles that took them
+				uint32_t columns[40], rows[15];
+				uint64_t took[15];
+				bool refused = false;
+				int item = taRunStrip(H, M, at, on, shadowSkip, &B);
+				memset(columns + all[0], 0, sizeof(columns[0]) * (size_t) (all[2] - all[0] + 1));
+				memset(rows + all[1], 0, sizeof(rows[0]) * (size_t) (all[3] - all[1] + 1));
+				for (unsigned left = on; left; left &= left - 1) {
+					unsigned k = (unsigned) __builtin_ctz(left);
+					for (int x = B.x0[k]; x <= B.x1[k]; ++x) {
+						columns[x] |= 1u << (30 - k);
+					}
+					for (int y = B.y0[k]; y <= B.y1[k]; ++y) {
+						rows[y] |= 1u << (30 - k);
+					}
 				}
 				for (int y = all[1]; y <= all[3]; ++y) {
+					took[y] = 0;
 					for (int x = all[0]; x <= all[2]; ++x) {
-						// (all of them in the only tile there is; else no branch for each of them)
-						uint32_t mask = one ? every : 0;
-						for (unsigned k = 0; k < triangles && !one; ++k) {
-							mask |= (uint32_t) ((x >= B.x0[k]) & (x <= B.x1[k]) & (y >= B.y0[k]) & (y <= B.y1[k])) << (30 - k);
+						uint32_t mask = columns[x] & rows[y];
+						if (!mask) {
+							continue;
 						}
-						mask &= every;
-						if (mask && !taClipped(H, x, y) && taEntry(H, M, y * across + x, mask | shadowSkip | at, false)) {
-							for (unsigned k = 0; k < triangles; ++k) {
-								if (mask & (1u << (30 - k))) {
-									taTileInto(tiles[k], x, y);
-								}
-							}
+						if (!taClipped(H, x, y) && taEntry(H, M, y * across + x, mask | shadowSkip | at, false)) {
+							took[y] |= 1ull << x;
+						} else {
+							refused = true;
 						}
 					}
 				}
-				for (unsigned k = 0; k < triangles; ++k) {
-					taRunTiles(M, item[k], tiles[k]);
+				for (unsigned left = refused && item >= 0 ? on : 0; left; left &= left - 1, ++item) {
+					// (not in every tile of its box)
+					uint32_t bit = 1u << (30 - __builtin_ctz(left));
+					uint8_t tiles[4] = { 0xFF, 0xFF, 0, 0 };
+					for (int y = all[1]; y <= all[3]; ++y) {
+						for (int x = all[0]; x <= all[2]; ++x) {
+							if ((columns[x] & rows[y] & bit) && (took[y] >> x & 1)) {
+								taTileInto(tiles, x, y);
+							}
+						}
+					}
+					taRunTiles(M, item, tiles);
 				}
 			}
 		}
