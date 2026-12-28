@@ -1038,6 +1038,14 @@ static uint8_t variantOf(uint32_t isp, uint32_t tsp, uint32_t tcw) {
 	return (uint8_t) ((textured ? 1 : 0) | (textured && ((tsp >> 13) & 3) ? 2 : 0) | (fogged ? 4 : 0) | kind << 3);
 }
 
+// The passes of translucent polygons that the hardware sorts, pixel by pixel. Where a pixel lets nothing
+// through from behind, an alpha of 1 or a blend that takes only the source, only the nearest such counts
+// and the depth buffer finds it: those pixels first, with their depth (PASS_SOLID), then the others in
+// front of them (PASS_SHEER) in the polygons' order.
+enum { PASS_SOLID = 2, PASS_SHEER = 3, PASS_WHOLE = 4 };  // (PASS_WHOLE: a polygon all of such pixels)
+// The TSP instruction's blend, source factor and destination factor
+enum { SHOWN_ALONE = 1 << 3 | 0, BY_ALPHA = 4 << 3 | 5 };
+
 // The draw's specialization (pvr.frag's SPEC_TSP, SPEC_TCW and SPEC_MORE) for a polygon's words, flags
 // and pass, kept for its program once that is built for it: until then the draw takes the general
 // program, which shades the same, while the driver builds the special one beside the emulation.
@@ -1076,7 +1084,8 @@ static void specialize(struct Gpu* G, struct GfxState* state, uint8_t* variantAt
 	flags &= (pass == 1 ? F_SHADOW | F_VOLUMES : 0u) | F_PUNCH_THROUGH | (G->linearDepth ? 0u : F_BACKGROUND);
 	state->specs[0] = words;
 	state->specs[1] = mip || *sampling ? 0x80000000u : 0;
-	state->specs[2] = 1u | (textured && (isp & (1u << 24)) ? 2u : 0) | flags << 4 | (pass == 1 ? 0x100u : 0) | (textured && G->fastFiltering ? 0x200u : 0);
+	state->specs[2] = 1u | (textured && (isp & (1u << 24)) ? 2u : 0) | flags << 4 | (pass == 1 ? 0x100u : 0) | (textured && G->fastFiltering ? 0x200u : 0) |
+	                  (pass == PASS_SOLID || pass == PASS_SHEER ? (pass - 1) << 10 : 0);
 	struct GfxLayout const layout = targetLayout(G);
 	GfxProgram* program = G->fastShading ? G->fastPolygons[variant] : G->polygons[variant];
 	bool ready = gfxPrepared(G->device, program, state, &layout);
@@ -1094,7 +1103,7 @@ static void specialize(struct Gpu* G, struct GfxState* state, uint8_t* variantAt
 
 // The draw state of a polygon's words into G->shade
 static void shadeFor(struct Gpu* G, const struct HollyScenePoly* P, unsigned pass, bool stencil, bool preSort, uint32_t flags) {
-	unsigned list = P->list, vol = pass && P->volumes;
+	unsigned list = P->list, vol = pass == 1 && P->volumes;
 	uint32_t isp = P->isp, tsp = P->tsp[vol];
 	struct GfxState state = G->base;
 	bool translucent = list == HOLLY_SCENE_TRANSLUCENT;
@@ -1102,7 +1111,9 @@ static void shadeFor(struct Gpu* G, const struct HollyScenePoly* P, unsigned pas
 	                     : translucent && !preSort ? GFX_GREATER_EQUAL : (uint8_t) (isp >> 29);
 	state.depthWrite = list == HOLLY_SCENE_BACKGROUND || (!(isp & (1u << 26)) && !(translucent && !preSort));
 	uint8_t reference = 0;
-	if (translucent) {
+	if (pass == PASS_SOLID || pass == PASS_WHOLE) {
+		state.depthWrite = true;
+	} else if (translucent) {
 		state.blend = true;
 		state.colorSrc = state.alphaSrc = sourceFactor[tsp >> 29];
 		state.colorDst = state.alphaDst = destinationFactor[(tsp >> 26) & 7];
@@ -1147,7 +1158,7 @@ static void shadeFor(struct Gpu* G, const struct HollyScenePoly* P, unsigned pas
 
 static void polygon(struct Gpu* G, const struct HollyScene* S, const struct HollyScenePoly* P, unsigned pass, bool stencil, bool preSort,
                     int scale) {
-	unsigned list = P->list, vol = pass && P->volumes;
+	unsigned list = P->list, vol = pass == 1 && P->volumes;
 	uint32_t flags = (list == HOLLY_SCENE_PUNCH_THROUGH ? F_PUNCH_THROUGH : 0) | (P->shadow ? F_SHADOW : 0) | (P->volumes ? F_VOLUMES : 0) |
 	                 (list == HOLLY_SCENE_BACKGROUND ? F_BACKGROUND : 0);
 	const struct Shade* H = &G->shade;
@@ -1321,6 +1332,45 @@ static int byDepth(const void* a, const void* b) {
 	return x < y ? -1 : x > y ? 1 : i < j ? -1 : i > j;
 }
 
+// Which pixels a sorted translucent polygon may have, as pvr.frag works their alpha out: those that let
+// nothing through (PART_SOLID), and the others (PART_SHEER). One that is all at one depth, as flat
+// pictures are, stays whole: the order of the polygons is exact for it, and of those at the same depth
+// the one that came first is behind, which the depth buffer couldn't tell.
+enum { PART_SOLID = 1, PART_SHEER = 2 };
+static unsigned partsOf(const struct HollyScene* S, const struct HollyScenePoly* P) {
+	uint32_t tsp = P->tsp[0], blend = tsp >> 26;
+	bool flat = true;
+	for (unsigned k = 1; k < P->corners; ++k) {
+		flat = flat && S->vertices[P->at[k]].z == S->vertices[P->at[0]].z;
+	}
+	if (flat) {
+		return PART_SHEER;
+	}
+	if (blend != BY_ALPHA) {
+		return blend == SHOWN_ALONE ? PART_SOLID : PART_SHEER;
+	}
+	if (((tsp >> 22) & 3) == 3 || (tsp & (1u << 21))) {
+		return PART_SOLID | PART_SHEER;  // (the fog's alpha, or a clamped one)
+	}
+	bool textured = P->isp & (1u << 25);
+	unsigned format = (P->tcw[0] >> 27) & 7, instruction = (tsp >> 6) & 3;
+	// the texture's: 1 where it isn't used or its format has none, unless tri-linear filtering scales it
+	bool full = !textured || instruction == 2 || (tsp & (1u << 19)) || ((format == 1 || format == 3) && ((tsp >> 13) & 3) < 2);
+	if ((!textured || instruction >= 2) && (tsp & (1u << 20))) {
+		uint32_t least = 255, most = 0;
+		for (unsigned k = 0; k < P->corners; ++k) {
+			uint32_t alpha = S->vertices[P->at[k]].colours[0] >> 24;
+			least = alpha < least ? alpha : least;
+			most = alpha > most ? alpha : most;
+		}
+		if (most < 250) {
+			return PART_SHEER;  // (well under, for what the interpolation rounds)
+		}
+		full = full && least == 255;
+	}
+	return full ? PART_SOLID : PART_SOLID | PART_SHEER;
+}
+
 // The scene's draws, in order: indices into G->indices and draws into G->batches
 static void draws(struct Gpu* G, const struct HollyScene* S, int scale) {
 	const uint32_t* first = S->first;
@@ -1364,13 +1414,24 @@ static void draws(struct Gpu* G, const struct HollyScene* S, int scale) {
 		for (unsigned c = 0; c < P->corners; ++c) {
 			z += S->vertices[P->at[c]].z;
 		}
-		G->order[i] = i;
 		G->depths[i] = z / P->corners;
 	}
-	sortDepths = G->depths;
-	qsort(G->order, n, sizeof(*G->order), byDepth);
+	uint32_t left = 0;
 	for (uint32_t i = 0; i < n; ++i) {
-		polygon(G, S, &S->polys[first[HOLLY_SCENE_TRANSLUCENT] + G->order[i]], 0, false, false, scale);
+		const struct HollyScenePoly* P = &S->polys[first[HOLLY_SCENE_TRANSLUCENT] + i];
+		unsigned parts = partsOf(S, P);
+		if (parts & PART_SOLID) {
+			polygon(G, S, P, parts & PART_SHEER ? PASS_SOLID : PASS_WHOLE, false, false, scale);
+		}
+		if (parts & PART_SHEER) {
+			G->order[left++] = i;
+		}
+	}
+	sortDepths = G->depths;
+	qsort(G->order, left, sizeof(*G->order), byDepth);
+	for (uint32_t i = 0; i < left; ++i) {
+		const struct HollyScenePoly* P = &S->polys[first[HOLLY_SCENE_TRANSLUCENT] + G->order[i]];
+		polygon(G, S, P, partsOf(S, P) & PART_SOLID ? PASS_SHEER : 0, false, false, scale);
 	}
 }
 

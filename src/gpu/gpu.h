@@ -7,15 +7,16 @@
 // HollyScene: every tile's polygons once, set up as the CPU's renderer sets them up), and gpu.c draws
 // it: the background, the opaque and punch-through lists with their depth compares, the opaque modifier
 // volumes in the stencil (each volume's insides counted against the depth, then area 1 drawn again with
-// the second parameters or the shadow's intensity), and the translucent list, sorted a polygon at a time
-// from the back or as it came. The shaders shade a pixel as core.inc does. A render into the frame
-// buffer is kept on the GPU, and shown when the video output reads that frame buffer; a render to a
-// texture (FB_W_SOF1 by the 64-bit path) is drawn at the console's resolution and read back into video
-// RAM, where the textures it makes are read from. Textures are made from video RAM as it stores them
-// and kept until the video RAM they came from is written.
+// the second parameters or the shadow's intensity), and the translucent list, as it came or sorted: the
+// pixels that let nothing through by the depth buffer, the others a polygon at a time from the back.
+// The shaders shade a pixel as core.inc does. A render into the frame buffer is kept on the GPU, and
+// shown when the video output reads that frame buffer; a render to a texture (FB_W_SOF1 by the 64-bit
+// path) is drawn at the console's resolution and read back into video RAM, where the textures it makes
+// are read from. Textures are made from video RAM as it stores them and kept until the video RAM they
+// came from is written.
 //
-// Left for later (docs/PLAN.md): the translucent modifier volumes, the translucent list sorted for each
-// pixel (here it's each polygon), the secondary accumulation buffer, region arrays that draw a tile in
+// Left for later (docs/PLAN.md): the translucent modifier volumes, see-through pixels sorted one by one
+// (here it's by polygon), the secondary accumulation buffer, region arrays that draw a tile in
 // more than one pass, and the shown frame buffer written back to video RAM for the CPU to read.
 
 #pragma once

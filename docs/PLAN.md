@@ -85,13 +85,16 @@ beside it that holds the other CRCs.
   tile's polygons once, set up by the software renderer's own code. Its shaders shade a pixel as
   `core.inc` does, with the same 8-bit arithmetic (texture modes, offset colour, fog table, colour clamp,
   bump maps, mipmaps with tri-linear's two passes). The depth buffer holds Z by its logarithm, so a 24-bit
-  one is as fine far off as near. It is made for small GPUs: translucent polygons sorted per polygon
-  on the CPU, the opaque modifier volumes through the stencil buffer (insides counted, then area 1 drawn
+  one is as fine far off as near. It is made for small GPUs: of the translucent polygons
+  that the hardware sorts, the pixels that let nothing through are drawn first, with their depth, and the
+  see-through ones after them, sorted per polygon on the CPU (one all at one depth stays whole, in its
+  order); the opaque modifier volumes through the stencil buffer (insides counted, then area 1 drawn
   again with the second parameters or the shadow's intensity), textures made from VRAM as it stores them
   and made again when that VRAM is written (4 KB pages, counted by render). A render into the frame
   buffer stays on the GPU and is shown when the output reads that frame buffer; a render to a texture is
   drawn at 1x and read back into VRAM. Still to do: the translucent modifier volumes, per-pixel sorting
-  (an option for desktop GPUs), the secondary accumulation buffer, region arrays that draw a tile in
+  of see-through pixels (an option for desktop GPUs), the secondary accumulation buffer, region arrays
+  that draw a tile in
   several passes, and the shown frame buffer copied back for games that read it.
 - **Threads**: in RetroArch the GPU is ours only inside `retro_run`, so the emulation runs on a worker
   thread and `retro_run` draws the lists it hands over; the CPU waits for the renderer only when it

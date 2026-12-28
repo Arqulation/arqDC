@@ -36,7 +36,7 @@ const uint F_PUNCH_THROUGH = 1u, F_SHADOW = 2u, F_VOLUMES = 4u, F_BACKGROUND = 8
 // area 1's and whether filtering is fast, as constants the compiler folds the program's choices with.
 // Each is what the polygon's words or the pass would say anyway, so a specialized program shades as the
 // general one does.
-const uint S_ON = 1u, S_OFFSET = 2u, S_AREA = 0x100u, S_FAST = 0x200u;
+const uint S_ON = 1u, S_OFFSET = 2u, S_AREA = 0x100u, S_FAST = 0x200u, S_PART = 10u;
 const uint TSP_SPECIAL = 0x00FFE0C0u, TCW_SPECIAL = 0xFE000000u, TSP_WRAPS = 0x00078000u;
 #ifndef V_FAST
 #define V_FAST 0
@@ -243,6 +243,13 @@ vec4 fastFiltered(float u, float v, bool bilinear, bool mip) {
 	return mix(mix(fastTexel(u0, v0, mip), fastTexel(u1, v0, mip), wu), mix(fastTexel(u0, v1, mip), fastTexel(u1, v1, mip), wu), wv);
 }
 
+// A sorted translucent polygon drawn in two parts (gpu.c's PASS_SOLID and PASS_SHEER): whether a pixel of
+// this alpha belongs to the other one
+bool otherPart(uint alpha) {
+	uint part = (SPEC_MORE & S_ON) != 0u ? SPEC_MORE >> S_PART : c.pass > 1u ? c.pass - 1u : 0u;
+	return part == 1u ? alpha != 255u : part == 2u && alpha == 255u;
+}
+
 void main() {
 	bool special = (SPEC_MORE & S_ON) != 0u;
 	uint flags = special ? (SPEC_MORE >> 4) & 15u : vMore.y;
@@ -355,6 +362,9 @@ void main() {
 			}
 			fc.w = 1.0;
 		}
+		if (otherPart(uint(fc.w * 255.0 + 0.5))) {
+			discard;
+		}
 		o = fc.zyxw;
 #ifndef ARQ_DC_LINEAR_DEPTH
 		gl_FragDepth = (flags & F_BACKGROUND) != 0u ? depthOf(c.background) : depthOf(gl_FragCoord.w);
@@ -432,6 +442,9 @@ void main() {
 			discard;
 		}
 		colour.w = 255u;  // drawn with an alpha of 1
+	}
+	if (otherPart(colour.w)) {
+		discard;
 	}
 	o = vec4(colour.zyxw) / 255.0;
 #ifndef ARQ_DC_LINEAR_DEPTH

@@ -121,8 +121,9 @@ Some of arqGBA's mechanisms have nothing to do on the Dreamcast and are left out
 GLES 3.0, at 1 to 8 times the console's resolution. The machine hands it each render as a scene, every
 tile's polygons once and set up by the software renderer's own code, and its shaders shade each pixel
 as the software renderer does. The opaque modifier volumes go through the stencil buffer, and the
-translucent polygons are sorted one polygon at a time on the CPU when the hardware would sort them. A
-render into the frame buffer is kept on the GPU and shown when the video output reads that frame
+translucent polygons that the hardware would sort are drawn in two steps: first the pixels that let
+nothing through, which the depth buffer sorts, then the see-through ones, a polygon at a time from the
+back. A render into the frame buffer is kept on the GPU and shown when the video output reads that frame
 buffer; a render to a texture is read back into video RAM, where the textures it makes come from.
 Textures are made from video RAM as it stores them and made again when that video RAM is written.
 Its renders match the software renderer's pixel for pixel; the picture shown differs on purpose: it
