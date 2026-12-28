@@ -142,6 +142,13 @@ The AICA's is Sega's "AICA (FQ8005) Sound-block User's Manual" Ver. 1.00 (July 1
 transcription of which is on Sega Retro (segaretro.org, `AICA_E.pdf`): the register map, the timers,
 the interrupts, ARMRST, L and M (`docs/OPEN.md` 17 for where KallistiOS's drivers say otherwise).
 
+## screentest
+
+Whether the frame buffer the output reads was written since a render, which the GPU renderer asks before
+it shows its own picture of it: nothing written, a render to a texture that starts in the 4 KB page the
+screen ends in, writes into the screen, progressive and interlaced. It needs nothing outside the
+repository.
+
 ## gdromtest
 
 The GD-ROM drive against Sega's SPI specification, with a made-up GD-ROM: the ATA registers (the

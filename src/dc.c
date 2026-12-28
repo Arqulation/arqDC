@@ -1991,7 +1991,7 @@ void dcFramebufferSpan(const struct DC* dc, unsigned field, uint32_t* first, uin
 	uint32_t size = HOLLY_PVR(H, PVR_FB_R_SIZE);
 	uint32_t words = (size & 0x3FF) + 1, lines = ((size >> 10) & 0x3FF) + 1, skip = ((size >> 20) & 0x3FF);
 	*first = HOLLY_PVR(H, field ? PVR_FB_R_SOF2 : PVR_FB_R_SOF1) & H->vramMask;
-	*end = *first + lines * (words + (skip ? skip - 1 : 0)) * 4;
+	*end = *first + ((lines - 1) * (words + (skip ? skip - 1 : 0)) + words) * 4;  // (no skip after the last)
 }
 
 // ---- A renderer of the frontend's
@@ -2040,6 +2040,33 @@ bool dcVramWrittenSince(const struct DC* dc, uint32_t first, uint32_t end, uint3
 	}
 	for (uint32_t page = first >> 12; page <= (end - 1) >> 12; ++page) {
 		if ((int32_t) (dc->core.written[page & (dc->holly.vramMask >> 12)] - render) >= 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// Where a 32-bit path offset's word is by the 64-bit path, near enough to say which pages a span takes:
+// in each 8 MB, the offsets below 4 MB are the even words, twice as far, and those above the odd ones
+// (a NAOMI's 16 MB are two such)
+static uint32_t path64(uint32_t a) {
+	return (a & 0xFF800000u) | ((a & 0x3FFFFFu) << 1);
+}
+
+// Only the 4 KB pages that are all the frame buffer's count: the ones it begins and ends in are shared, and
+// KallistiOS's first texture begins in the last, so a render to it would lose the screen's picture
+bool dcFramebufferWrittenSince(const struct DC* dc, uint32_t render) {
+	bool interlaced = HOLLY_PVR(&dc->holly, PVR_SPG_CONTROL) & 0x10;
+	for (unsigned field = 0; field <= (interlaced ? 1u : 0u); ++field) {
+		uint32_t first, end;
+		dcFramebufferSpan(dc, field, &first, &end);
+		uint32_t from = path64(first), to = path64(end - 1) + 8;
+		uint32_t whole = (from + 0xFFF) & ~0xFFFu, wholeEnd = to & ~0xFFFu;
+		if (whole < wholeEnd) {  // (else too short to have a page of its own)
+			from = whole;
+			to = wholeEnd;
+		}
+		if (dcVramWrittenSince(dc, from, to, render)) {
 			return true;
 		}
 	}

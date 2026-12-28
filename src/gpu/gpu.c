@@ -1831,13 +1831,6 @@ bool gpuRender(void* user, struct DC* dc) {
 
 // ---- The picture
 
-// Where a 32-bit path offset's word is by the 64-bit path, near enough to say which pages a span takes:
-// in each 8 MB, the offsets below 4 MB are the even words, twice as far, and those above the odd ones
-// (a NAOMI's 16 MB are two such)
-static uint32_t path64(uint32_t a) {
-	return (a & 0xFF800000u) | ((a & 0x3FFFFFu) << 1);
-}
-
 // A picture drawn on the other context: from there once its job is done and its fence passed, with a fence
 // for the next job that draws over it
 static bool showPicture(struct Gpu* G, struct Picture* P, GfxTexture* target, const int to[4], const int from[4]) {
@@ -1888,9 +1881,9 @@ bool gpuShow(struct Gpu* G, struct DC* dc, GfxTexture* target) {
 	int s = G->scale, to[4] = { 0, 0, (int) width * s, (int) height * s };
 	// a render of the frame buffer the output reads, unless the CPU wrote into it since: in an interlaced
 	// mode either field's, the later one (a game that draws each field on its own has a whole picture in each)
-	uint32_t first, end, first2, end2;
+	uint32_t first, first2, end;
 	dcFramebufferSpan(dc, 0, &first, &end);
-	dcFramebufferSpan(dc, 1, &first2, &end2);
+	dcFramebufferSpan(dc, 1, &first2, &end);
 	bool interlaced = PVR(dc, PVR_SPG_CONTROL) & 0x10;
 	struct Frame* F = NULL;
 	for (unsigned i = 0; i < FRAMES; ++i) {
@@ -1900,8 +1893,7 @@ bool gpuShow(struct Gpu* G, struct DC* dc, GfxTexture* target) {
 			F = f;
 		}
 	}
-	if (F && !dcVramWrittenSince(dc, path64(first), path64(end - 1) + 8, F->render) &&
-	    !(interlaced && dcVramWrittenSince(dc, path64(first2), path64(end2 - 1) + 8, F->render))) {
+	if (F && !dcFramebufferWrittenSince(dc, F->render)) {
 		// the frame buffer's pixels from the render's: halved across, and a line every factor over 0x400
 		int from[4] = { 0, 0, (int) (width * F->across) * s, (int) ((uint64_t) height * F->factor / 0x400) * s };
 		from[2] = from[2] < F->picture->width ? from[2] : F->picture->width;
