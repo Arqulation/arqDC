@@ -469,6 +469,9 @@ static void taEndList(struct Holly* H, uint32_t pcw) {
 typedef float TaFloats __attribute__((vector_size(16)));
 typedef int32_t TaInts __attribute__((vector_size(16)));
 typedef uint32_t TaWords __attribute__((vector_size(16)));
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 // The tile a pixel coordinate is in, its integer part taken (-1 left of or above the screen)
 static int taTile(float v) {
@@ -678,6 +681,13 @@ struct TaLater {
 // A colour from its channels' floats, alpha, red, green and blue: 0 to 1 as 0 to 255, the fraction dropped,
 // clamped first (a NaN to 0)
 static inline uint32_t taColour(TaFloats f) {
+#if defined(__aarch64__) && defined(__ARM_NEON) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+	// (the same in a shorter chain, each step of which waits for the last: the conversion makes what is
+	// below 0, or a NaN, 0)
+	uint32x4_t c = vcvtq_u32_f32(vmulq_n_f32(vminq_f32((float32x4_t) f, vdupq_n_f32(1)), 255));
+	uint8x8_t bytes = vmovn_u16(vcombine_u16(vmovn_u32(c), vdup_n_u16(0)));
+	return vget_lane_u32(vreinterpret_u32_u8(vrev32_u8(bytes)), 0);
+#else
 	static const TaFloats one = { 1, 1, 1, 1 };
 	static const TaWords place = { 24, 16, 8, 0 };
 	f = (TaFloats) ((TaInts) f & (f > 0));
@@ -685,6 +695,7 @@ static inline uint32_t taColour(TaFloats f) {
 	f = (TaFloats) (((TaInts) f & under) | ((TaInts) one & ~under));
 	TaWords c = (TaWords) __builtin_convertvector(f * 255, TaInts) << place;
 	return c[0] | c[1] | c[2] | c[3];
+#endif
 }
 
 // Floating colour, alpha, red, green, blue, packed
@@ -699,7 +710,9 @@ static uint32_t taIntensity(const uint32_t face[4], uint32_t intensity) {
 	float by = taFloat(intensity);
 	TaFloats f;
 	memcpy(&f, face, sizeof(f));
-	return taColour(f * (TaFloats) { 1, by, by, by });
+	TaFloats lit = f * (TaFloats) { by, by, by, by };
+	lit[0] = f[0];
+	return taColour(lit);
 }
 
 // A polygon's skip, its vertex's words beyond X, Y and Z for one volume (§3.7.8): the base colour, the
