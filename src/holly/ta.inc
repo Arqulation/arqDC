@@ -851,6 +851,13 @@ static bool taLaterStore(struct Holly* H, struct TaLater* L, uint32_t most) {
 	uint32_t to = L->count - L->next > most ? L->next + most : L->count;
 	for (; L->next < to; ++L->next) {
 		const struct TaLaterStrip* S = &L->strips[L->next];
+		if (L->next + 4 < to) {
+			// (a strip's place soon to be written: some four to six cache lines, few of them there)
+			const uint8_t* soon = H->vram + hollyVram32(S[4].at & (H->vramMask & ~3u));
+			for (unsigned line = 0; line < 384; line += 64) {
+				__builtin_prefetch(soon + line, 1);
+			}
+		}
 		const struct TaLaterGlobal* G = &L->global[S->global];
 		uint32_t pcw = G->pcw;
 		unsigned header = pcw & 0x40 ? 5 : 3, vertexWords = 3 + taSkip(pcw) * (pcw & 0x40 ? 2 : 1);
