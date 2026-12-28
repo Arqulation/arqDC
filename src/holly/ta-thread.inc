@@ -218,8 +218,11 @@ static inline void taPlaces(struct DcTaThread* T) {
 	if (placed == given) {
 		return;
 	}
+	// (the blocks' place from the thread's own copy: the queue's line is the CPU's side's, which writes it
+	// for every block)
+	const uint32_t (*const blocks)[8] = T->later.blocks;
 	for (; placed != given; ++placed) {
-		const uint32_t* b = T->q.blocks[placed & (TA_QUEUE - 1)];
+		const uint32_t* b = blocks[placed & (TA_QUEUE - 1)];
 		switch (T->kinds[placed & (TA_QUEUE - 1)]) {
 		case TA_BLOCK: taPlaceParameter(&T->place, b); break;
 		case TA_REG: taPlaceRegister(&T->place, b[0], b[1]); break;
@@ -276,7 +279,7 @@ static void* taWork(void* user) {
 			continue;
 		}
 		while (done != given) {
-			if (T->placing && (!(done & 63) || T->placed == done)) {
+			if ((!(done & 63) || T->placed == done) && T->placing) {
 				taPlaces(T);
 			}
 			const uint32_t* b = blocks[done & (TA_QUEUE - 1)];
