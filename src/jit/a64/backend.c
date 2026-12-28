@@ -925,6 +925,7 @@ struct Compiler {
 		// in w0 and w1 (0: they are there)
 		int from, value;
 	} slow[6 * MAX_BLOCK_INSTS];
+	uint8_t* idleHead;  // emitIdleHead()'s way out, or NULL
 	struct SlowAccess* lastSlow;  // the last fast access's way out of line, NULL without room for one
 	int slowCount;
 	// An FPU instruction's other ways, in the cold code: the exact CPU's (sh4Execute(), which counts
@@ -1509,25 +1510,18 @@ static void emitAlu(struct Compiler* c, const struct Inst* in, int index) {
 	case SH4_OP_SHLD: {
 		// Left by Rm's low 5 bits when Rm >= 0; right by 32 - those bits otherwise, all the way when
 		// they are 0.
-		bool arithmetic = in->id == SH4_OP_SHAD;
-		aMov(e, 16, rm);
-		uint8_t* right = aTbnz(e, 16, 31, NULL);
-		aDp(e, A_LSLV, rn, rn, 16, S_LSL, 0);
-		uint8_t* done = aB(e, NULL);
-		patchHere(e, right);
-		aDp(e, A_SUB, 16, ZR, 16, S_LSL, 0);
-		aAndBits(e, 16, 16, 0, 5);
-		uint8_t* all = aCbz(e, 16, NULL);
-		aDp(e, arithmetic ? A_ASRV : A_LSRV, rn, rn, 16, S_LSL, 0);
-		uint8_t* done2 = aB(e, NULL);
-		patchHere(e, all);
-		if (arithmetic) {
-			aAsrImm(e, rn, rn, 31);
+		// Without a branch: in 64 bits, left by the low 5, and the upper half is what the right shift gives.
+		aAndBits(e, 16, rm, 0, 5);
+		aLsrImm(e, 1, rm, 26);
+		aLogicImm(e, A_AND_IMM, 1, 1, 0x20);
+		if (in->id == SH4_OP_SHAD) {
+			aSxtw(e, 2, rn);
 		} else {
-			aMov(e, rn, ZR);
+			aMov(e, 2, rn);
 		}
-		patchHere(e, done);
-		patchHere(e, done2);
+		aDp(e, A_LSLV | W64, 2, 2, 16, S_LSL, 0);
+		aDp(e, A_LSRV | W64, 2, 2, 1, S_LSL, 0);
+		aMov(e, rn, 2);
 		return;
 	}
 	default:
@@ -2266,17 +2260,13 @@ static bool fpuNative(struct Compiler* c, const struct Inst* in, uint8_t** fail,
 		fail[(*failCount)++] = aBcond(e, C_NE, NULL);
 	}
 	if (in->id == SH4_OP_FTRC) {
-		// FRm toward zero into FPUL, the cause cleared. Out of range (from -2^31 to just under 2^31) or a
-		// NaN is invalid: the helper's. A zero or a denormalized number gives 0, as FCVTZS does.
+		// FRm toward zero into FPUL, the cause cleared. From 2^31 up either way (-2^31 itself is fine, but
+		// rare) and for a NaN it is the helper's. A zero or a denormalized number gives 0, as FCVTZS does.
 		fpLoad(e, 0, n);
-		logicConst(e, A_AND_IMM, A_AND, 1, 0, 0x7FFFFFFF);
-		aLsrImm(e, 2, 0, 31);
-		aMovImm(e, 3, 0x4EFFFFFF);
-		aDp(e, A_ADD, 3, 3, 2, S_LSL, 0);  // H'4F000000 itself is allowed when negative
-		aDp(e, A_SUBS, ZR, 1, 3, S_LSL, 0);
-		fail[(*failCount)++] = aBcond(e, C_HI, NULL);
-		aFmovSW(e, 0, 0);
-		aFcvtzsWS(e, 0, 0);
+		aUbfx(e, 1, 0, 23, 8);
+		aDpImm(e, A_SUBS_IMM, ZR, 1, 127 + 31);
+		fail[(*failCount)++] = aBcond(e, C_HS, NULL);
+		aFcvtzsWS(e, 0, HOST_FR(n));
 		storeField(e, 0, OFF(cpu.regs.fpul), 4);
 		loadField(e, 0, OFF(cpu.regs.fpscr), 4);
 		logicConst(e, A_AND_IMM, A_AND, 0, 0, ~(0x3Fu << SH4_FPSCR_CAUSE_SHIFT));
@@ -3327,11 +3317,7 @@ static void emitIdleHead(struct Compiler* c) {
 	loadField(e, 0, OFF(eventRuns), 4);
 	loadField(e, 1, OFF(idleHeadRuns), 4);
 	aDp(e, A_SUBS, ZR, 0, 1, S_LSL, 0);
-	uint8_t* same = aBcond(e, C_EQ, NULL);
-	storeFieldImm(e, OFF(exitPc), blockKey(c->insts[0].address, c->block->user), 4);
-	storeFieldImm(e, OFF(exitReason), EXIT_LOOKUP, 4);
-	aB(e, c->jit->exitRoutine);
-	patchHere(e, same);
+	c->idleHead = aBcond(e, C_NE, NULL);
 }
 
 // An indirect branch to the address in w0: emitDispatchPc() and emitDispatchKey() at the branch's
@@ -3518,6 +3504,12 @@ static bool compileInStretch(struct Jit* jit, struct Block* block, struct Inst* 
 	}
 	for (int i = 0; i < c.fpuSlowCount; ++i) {
 		emitFpuSlow(&c, &c.fpuSlow[i]);
+	}
+	if (c.idleHead) {
+		patchHere(e, c.idleHead);
+		storeFieldImm(e, OFF(exitPc), blockKey(insts[0].address, block->user), 4);
+		storeFieldImm(e, OFF(exitReason), EXIT_LOOKUP, 4);
+		aB(e, jit->exitRoutine);
 	}
 	for (int i = 0; i < c.stubCount; ++i) {
 		struct Stub* stub = &c.stubs[i];
