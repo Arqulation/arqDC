@@ -2846,6 +2846,8 @@ static bool slotWritesT(const struct Inst* slot) {
 
 // Sets PR to the return address, for BSR, BSRF and JSR before their slot; what it was is kept for a slot
 // that can take an exception (slotFailed()).
+// (It also asks for the lookup table's entry the return will need: the table is large and the entries in use
+// far apart, so that the return would wait for memory.)
 static void emitSetPr(struct Compiler* c, const struct Inst* in, const struct Inst* slot) {
 	struct Emitter* e = &c->e;
 	if (slot->kind != I_ALU) {
@@ -2853,9 +2855,13 @@ static void emitSetPr(struct Compiler* c, const struct Inst* in, const struct In
 		storeField(e, 16, OFF(jitPr), 4);
 	}
 	storeFieldImm(e, OFF(cpu.regs.pr), in->address + 4, 4);
+	loadField(e, 1, OFF(lookup), 8);
+	aMovImm(e, 16, lookupHash(blockKey(in->address + 4, c->block->user)) * (uint32_t) sizeof(struct LookupEntry));
+	emit32(e, 0xF8A04800 | (16 << 16) | (1 << 5));  // prfm pldl1keep, [x1, w16, uxtw]
 }
 
 static void emitIndirect(struct Compiler* c, bool user);
+static bool expectedTarget(const struct Compiler* c, int index, int reg, uint32_t* pc);
 
 // Whether a slot's compiled code can't change PR.
 static bool slotKeepsPr(const struct Inst* slot) {
@@ -2950,6 +2956,14 @@ static void emitBranch(struct Compiler* c, const struct Inst* in, int index) {
 			loadField(e, 0, OFF(cpu.regs.pr), 4);
 		} else {
 			aMov(e, 0, hostReg[in->n]);
+		}
+		uint32_t expected;
+		if ((in->id == SH4_OP_JSR || in->id == SH4_OP_JMP) && expectedTarget(c, index, in->n, &expected)) {
+			aMovImm(e, 1, expected);
+			aDp(e, A_SUBS, ZR, 0, 1, S_LSL, 0);
+			uint8_t* other = aBcond(e, C_NE, NULL);
+			emitLinkTo(c, expected);
+			patchHere(e, other);
 		}
 		emitIndirect(c, user);
 		return;
@@ -3075,6 +3089,26 @@ static bool slotKeepsReg(const struct Compiler* c, const struct Inst* slot, int 
 	}
 	int const written = writtenReg(slot);
 	return written != ANY_REG && written != reg;
+}
+
+// The address JMP or JSR at index most likely goes to: its register was loaded with a constant from beside
+// the code, which holds this now. (The game may change it, so the jump checks.)
+static bool expectedTarget(const struct Compiler* c, int index, int reg, uint32_t* pc) {
+	for (int i = index - 1; i >= 0 && !c->careful; --i) {
+		const struct Inst* in = &c->insts[i];
+		int32_t offset;
+		if (in->id == SH4_OP_MOVLPC && in->n == reg) {
+			if (!jitPlainRead(c->dc, in->target, 4, &offset)) {
+				return false;
+			}
+			memcpy(pc, (const uint8_t*) c->dc + offset, 4);
+			return !(*pc & 1) && !(c->block->user && *pc >= 0x80000000);
+		}
+		if (!slotKeepsReg(c, in, reg)) {
+			return false;
+		}
+	}
+	return false;
 }
 
 // What an instruction leaves R0-R15 known to be multiples of (Compiler.align), after any access it
