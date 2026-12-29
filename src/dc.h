@@ -224,6 +224,11 @@ bool dcLoadEeprom(struct DC* dc, int which, const uint8_t* data, size_t size);
 uint8_t* dcEeprom(struct DC* dc, int which, bool* changed);
 // The boot ROM (2 MB) and the flash (128 KB). False when the size is wrong.
 bool dcLoadBios(struct DC* dc, const uint8_t* data, size_t size);
+// Without them: arqDC's own boot ROM (src/bios), which starts the disc and answers the games' calls but
+// has no menu, and a flash as a new console might have it, with only what games read (settings and
+// region; dcSetRegion() sets the region it is for).
+void dcOwnBios(struct DC* dc);
+void dcNewFlash(struct DC* dc);
 bool dcLoadFlash(struct DC* dc, const uint8_t* data, size_t size);
 // The console's region and TV standard, as the flash's system area holds them: its first 5
 // characters, "00000" for Japan, "00110" for the USA and "00211" for Europe, the last one the

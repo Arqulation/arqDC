@@ -142,8 +142,8 @@ gives it each render as a job with copies of what it needs, so the picture is th
 
 ## The BIOS
 
-The core reads `dc/dc_boot.bin` (the Dreamcast's 2 MB boot ROM, needed) and `dc/dc_flash.bin` (its
-128 KB flash, optional) from the frontend's system folder (on ROCKNIX `/storage/roms/bios`), or the
+The core reads `dc/dc_boot.bin` (the Dreamcast's 2 MB boot ROM) and `dc/dc_flash.bin` (its 128 KB flash)
+from the frontend's system folder (on ROCKNIX `/storage/roms/bios`), or the
 same names in the system folder itself when they aren't in its `dc` folder. What the console then writes to the flash
 (its settings: the date, the language, the sound) is kept in the saves folder, `arqDC/dc_flash.bin`,
 and read from there in place of the system folder's from then on; the system folder's file is never
@@ -152,6 +152,14 @@ the date last set (measured: 20 days after it, nothing; 24 days after, it saves 
 new one; 30 days after, it asks), so the real date set once holds while the core is started now and
 then. dcrun reads the same two files from the folder it is given, or the flash from `--flash <file>`,
 which it writes back when the console has changed it:
+
+Both are optional. Without `dc_boot.bin` arqDC uses a boot ROM of its own (`src/bios`), with a new flash:
+it starts the disc straight away, with no logo, menu, date screen or VMU file manager of its own, and
+answers the services games call, the font among them. Its characters are drawn from Noto Sans Mono CJK JP,
+so text in the console's font looks a little different, and the console's 32x32 VMU icons are blank.
+A `dc_boot.bin` is always used when there is one, and is still what games run most faithfully with.
+`tools/mkbios.sh` builds the ROM (it needs an SH-4 compiler) and `tools/mkfont.py` the font (Pillow and
+the font's file); both results are kept in `src/bios`, so building arqDC needs neither.
 
 The console's region and TV standard are in the flash too. A console starts only the discs made for its
 region (the disc's IP.BIN says which), and shows its standard's video. The core's System options set
@@ -235,9 +243,10 @@ Architecture" manual (segaretro.org), as do Holly's system block's registers (§
 drive Sega's "GD-ROM Protocol SPI (Sega Packet Interface) Specifications" (segaretro.org). How the
 system block is used comes from KallistiOS's drivers (BSD-3-Clause) and the community's notes, with
 Flycast and MAME read as places to look; the
-AICA from Sega's AICA manual (`tests/README.md`) and KallistiOS's sound drivers. The one exception is
+AICA from Sega's AICA manual (`tests/README.md`) and KallistiOS's sound drivers. One exception is
 `src/sh4/sh4fipr.h`, the values of FIPR, FTRV, FSCA and FSRRA, which follows Stefanos Kornilios Mitsis
 Poiitidis's bit-exact models of the chip (`sh4_fpu_approx.h`, https://gist.github.com/skmp/4bd7b38149fc455978b5104201573236) and is MIT,
-under their notice (in the file). The Arqulators submodule is
+under their notice (in the file). `src/bios/font.inc`, the font of arqDC's own boot ROM, is made from Noto Sans
+Mono CJK JP and stays under the SIL Open Font License 1.1 (`src/bios/font-OFL.txt`). The Arqulators submodule is
 GPL-2.0-or-later, with the licenses of its own third-party parts in its `LICENSES` folder. The
 SingleStepTests set the tests use is MIT and is not part of this repository.

@@ -26,6 +26,9 @@ target_include_directories(arq_dc PUBLIC src arqulators/cpu/z80)
 # The AICA's ARM is Arqulators' ARM core
 find_package(Threads REQUIRED)
 target_link_libraries(arq_dc PUBLIC m arqulators-arm Threads::Threads)
+# (its own boot ROM's font is kept deflated)
+target_link_libraries(arq_dc PRIVATE miniz)
+target_include_directories(arq_dc PRIVATE arqulators/deps/libchdr/deps/miniz-3.1.1)
 target_compile_options(arq_dc PRIVATE -O3)
 # The SH-4 recompiler (src/jit), laid out as arqGBA's, with Arqulators' code generators. Hosts without a
 # backend run the interpreter alone.
@@ -131,6 +134,9 @@ target_compile_options(gdromtest PRIVATE -Wno-unused-function)
 # gdimagetest: the disc image reader, with a .gdi it writes in the build folder
 add_executable(gdimagetest tests/gdimagetest.c)
 target_link_libraries(gdimagetest arq_dc_disc)
+# biostest: arqDC's own boot ROM and its font
+add_executable(biostest tests/biostest.c)
+target_link_libraries(biostest arq_dc arq_dc_disc)
 enable_testing()
 add_test(NAME sh4test COMMAND sh4test)
 add_test(NAME hollytest COMMAND hollytest)
@@ -139,6 +145,7 @@ add_test(NAME aicatest COMMAND aicatest)
 add_test(NAME mapletest COMMAND mapletest)
 add_test(NAME flashtest COMMAND flashtest)
 add_test(NAME gdromtest COMMAND gdromtest)
+add_test(NAME biostest COMMAND biostest)
 add_test(NAME gdimagetest COMMAND gdimagetest ${CMAKE_CURRENT_BINARY_DIR}/gdimagetest-disc)
 set(ARQ_DC_SST "" CACHE PATH "The SingleStepTests SH-4 set's folder, for ctest")
 if(ARQ_DC_SST)

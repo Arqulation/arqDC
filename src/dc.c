@@ -8,6 +8,7 @@
 #include "dc.h"
 #include "board/romset.h"
 #include "jit/jit.h"
+#include "miniz.h"
 
 #include <math.h>
 #include <stddef.h>
@@ -1117,6 +1118,57 @@ bool dcLoadFlash(struct DC* dc, const uint8_t* data, size_t size) {
 	return true;
 }
 
+static const char dcRegionCodes[3][DC_FLASH_REGION_CODE + 1] = { "00000", "00110", "00211" };
+static uint16_t dcUserBlockCrc(const uint8_t* b);
+
+static const uint8_t dcOwnRom[] = {
+#include "bios/bios.inc"
+};
+
+// its font, deflated (tools/mkfont.py), at the place the ROM's font service gives
+enum { DC_OWN_FONT = 0x100020, DC_OWN_FONT_SIZE = 288 * 36 + 7078 * 72 };
+static const uint8_t dcOwnFont[] = {
+#include "bios/font.inc"
+};
+
+void dcOwnBios(struct DC* dc) {
+	memset(dc->bios, 0, DC_BIOS_SIZE);
+	memcpy(dc->bios, dcOwnRom, sizeof(dcOwnRom));
+	tinfl_decompress_mem_to_mem(dc->bios + DC_OWN_FONT, DC_OWN_FONT_SIZE, dcOwnFont, sizeof(dcOwnFont), 0);
+	if (dc->jit) {
+		jitFlush(dc);
+	}
+}
+
+void dcNewFlash(struct DC* dc) {
+	enum { SETTINGS = 0x1C000 };
+	static const uint32_t parts[] = { 0x00000, 0x10000, SETTINGS };
+	uint8_t* f = dc->flash;
+	memset(f, 0xFF, DC_FLASH_SIZE);
+	// each partition that keeps blocks says so in its first
+	for (int i = 0; i < 3; ++i) {
+		memcpy(f + parts[i], "KATANA_FLASH____", 16);
+		f[parts[i] + 16] = (uint8_t) (4 - i);
+		f[parts[i] + 17] = 0;
+	}
+	// the region, the TV standard and the console's number
+	memset(f + DC_FLASH_SYSTEM, ' ', 0x100);
+	memcpy(f + DC_FLASH_SYSTEM, dcRegionCodes[DC_REGION_USA], DC_FLASH_REGION_CODE);
+	static const uint8_t number[8] = { 0x61, 0x72, 0x71, 0x44, 0x43, 0x00, 0x00, 0x01 };
+	memcpy(f + DC_FLASH_SYSTEM + 0x56, number, 8);
+	// one block of settings (ID 5): the date it was set, English, stereo, and discs start by themselves
+	uint8_t* b = f + SETTINGS + 64;
+	b[0] = 5, b[1] = 0;
+	for (int i = 0; i < 4; ++i) {
+		b[2 + i] = (uint8_t) (dc->aica.rtc >> 8 * i);
+	}
+	b[7] = 1, b[8] = 0, b[9] = 0;
+	uint16_t crc = dcUserBlockCrc(b);
+	b[62] = (uint8_t) crc, b[63] = (uint8_t) (crc >> 8);
+	f[SETTINGS + 0x3FC0] = 0x7F;
+	dc->flashChip.changed = false;
+}
+
 // Power-on, or SB_SFRES's reset (which keeps the RAM)
 static void dcResetParts(struct DC* dc) {
 	dc->resetPending = false;
@@ -1379,7 +1431,6 @@ bool dcStateLoad(struct DC* dc, const void* data, size_t size) {
 
 // ---- The console's region
 
-static const char dcRegionCodes[3][DC_FLASH_REGION_CODE + 1] = { "00000", "00110", "00211" };
 
 int dcRegion(const struct DC* dc, int* tv) {
 	const uint8_t* code = dc->flash + DC_FLASH_SYSTEM;

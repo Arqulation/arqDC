@@ -24,8 +24,8 @@
 #include "gpu/gpu.h"
 #endif
 
-// The libretro core. For now it boots the Dreamcast's BIOS from the system folder (dc/dc_boot.bin,
-// and dc/dc_flash.bin if it is there, or those files in the system folder itself) and runs the machine a frame at a time, with the devices the
+// The libretro core. It boots the Dreamcast's BIOS from the system folder (dc/dc_boot.bin, and
+// dc/dc_flash.bin if it is there, or those files in the system folder itself), or arqDC's own, and runs the machine a frame at a time, with the devices the
 // frontend chose in the ports (controls.c) and the VMUs and vibration packs the options put in their
 // sockets (vmu.c keeps the VMUs' files), with the disc it was given in the drive (src/disc/gdimage.h's
 // kinds; none: the BIOS's own screens). The picture is the framebuffer as it stands in video RAM, which
@@ -738,12 +738,13 @@ bool retro_load_game(const struct retro_game_info* game) {
 	} else {
 		uint8_t* bios = systemFile("dc_boot.bin", &size);
 		if (!bios || !dcLoadBios(dc, bios, size)) {
-			arqLoadError(environ_cb, log_cb, "arqDC", bios ? "dc_boot.bin isn't 2 MB"
-			             : "dc_boot.bin, the Dreamcast's BIOS, isn't in the system folder's dc folder or in the system folder itself");
-			free(bios);
-			dcDestroy(dc);
-			dc = NULL;
-			return false;
+			if (log_cb) {
+				log_cb(bios ? RETRO_LOG_WARN : RETRO_LOG_INFO, "arqDC: %s; arqDC's own BIOS is used\n",
+				       bios ? "dc_boot.bin isn't 2 MB" : "no dc_boot.bin in the system folder");
+			}
+			dcOwnBios(dc);
+			dcSetClock(dc, dcLocalTime(time(NULL)));  // (the date the new flash says was set)
+			dcNewFlash(dc);
 		}
 		free(bios);
 	}
