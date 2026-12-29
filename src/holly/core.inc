@@ -961,7 +961,9 @@ static void coreWritePixel(struct Holly* H, uint32_t a, bool path64, uint32_t co
 		uint32_t at = (a + i) & H->vramMask;
 		at = path64 ? at : hollyVram32(at);
 		H->vram[at] = (uint8_t) (v >> (8 * i));
-		HOLLY_VRAM_WRITTEN(H, at);
+		if (!i || !(at & 3)) {
+			HOLLY_VRAM_WRITTEN(H, at);
+		}
 	}
 }
 
