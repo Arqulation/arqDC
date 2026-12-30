@@ -102,6 +102,7 @@ static void dcGdDma(struct DC* dc);
 static uint64_t dcG2Dma(struct DC* dc, unsigned channel);
 #include "holly/holly.inc"
 #include "holly/ta-thread.inc"
+#include "holly/core-thread.inc"
 
 // The video RAM's byte at at (a 64-bit path offset) written: the textures a renderer on the GPU made from
 // its page go, and so does a tile accelerator's run whose lists it is in
@@ -1074,6 +1075,7 @@ void dcDestroy(struct DC* dc) {
 		aicaDspJitDestroy(dc->dspJit);
 		free(dc->elanRam);
 		free(dc->holly.vramB);
+		renderThreadsEnd(dc);
 		free(dc->core.polys);
 		free(dc->core.screen);
 		free(dc->scene.polys);
@@ -2064,7 +2066,9 @@ static void dcRender(struct DC* dc) {
 			return;
 		}
 	}
-	hollyRender(&dc->holly, &dc->core);
+	if (!dcRenderTiles(dc)) {
+		hollyRender(&dc->holly, &dc->core);
+	}
 }
 
 void dcSetRenderer(struct DC* dc, bool (*draw)(void* user, struct DC* dc), void* user) {

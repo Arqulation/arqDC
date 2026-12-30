@@ -775,6 +775,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 	dcSetLeanFloat(dc, !modeIs("Exact"));
 	dcSetTaThread(dc, modeIs("Fast") && !getenv("ARQDC_NOTATHREAD"));
 	dcSetSoundThread(dc, modeIs("Fast") && !getenv("ARQDC_NOSOUNDTHREAD"));
+	dcSetRenderThreads(dc, modeIs("Fast") && !getenv("ARQDC_NORENDERTHREADS") ? 2 : 0);  // (the software renderer's tiles)
 	if (!optionIs(environ_cb, "arq_dc_cpu", "Interpreter") && !dcSetRecompiler(dc, true) && log_cb) {
 		log_cb(RETRO_LOG_INFO, "arqDC: no recompiler for this CPU; the interpreter runs the games\n");
 	}

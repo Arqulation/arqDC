@@ -632,6 +632,9 @@ int main(int argc, char** argv) {
 	if (jit && !dcSetRecompiler(dc, true)) {
 		fprintf(stderr, "dcrun: the recompiler can't run on this host; the interpreter runs everything\n");
 	}
+	if (getenv("DCRENDER")) {
+		dcSetRenderThreads(dc, (unsigned) atoi(getenv("DCRENDER")));
+	}
 	if (clock) {
 		dcSetClock(dc, strcmp(clock, "now") ? (uint32_t) strtoul(clock, NULL, 0) : dcLocalTime(time(NULL)));
 		dcStampSettings(dc);

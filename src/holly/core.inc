@@ -172,6 +172,15 @@ static bool coreCulled(const struct Holly* H, uint32_t isp, double det, bool rev
 // each vertex vertexWords long, corners of them (3, or 4 for a quad) at index. reverse: an odd triangle
 // of a strip, which faces the other way. Culled and degenerate polygons aren't set up. The polygon's
 // place in C->polys, or -1.
+static void hollyTextureSpan(const struct Holly* H, uint32_t tcw, uint32_t tsp, uint32_t* first, uint32_t* end);
+
+// With the tiles on threads (hollyRenderTiles()): whether a tile reads video RAM from first to before end (a
+// 32-bit path offset; wide: a 64-bit one) that the render's tiles write
+static inline void coreWatch(struct HollyCore* C, uint32_t first, uint32_t end, bool wide) {
+	const uint32_t* written = C->watched[wide];
+	C->tied = C->tied || (first < written[1] && end > written[0]);
+}
+
 static int coreSetup(struct Holly* H, struct HollyCore* C, uint32_t p, unsigned header, unsigned vertexWords, const unsigned* index, unsigned corners, bool reverse, bool shadow, bool volumes, unsigned list, bool background) {
 	struct HollyCorePoly* P = coreNew(C);
 	if (!P) {
@@ -187,6 +196,16 @@ static int coreSetup(struct Holly* H, struct HollyCore* C, uint32_t p, unsigned 
 	P->volumes = volumes;
 	P->corners = corners;
 	P->cover = 0;
+	if (C->watch) {
+		coreWatch(C, p, p + 4 * (header + vertexWords * (index[corners - 1] + 1)), false);
+		// (the secondary accumulation buffer is kept from tile to tile)
+		C->tied = C->tied || ((P->tsp[0] | P->tsp[1]) & 0x03000000);
+		for (unsigned vol = 0; vol <= (unsigned) volumes && (P->isp & (1u << 25)); ++vol) {
+			uint32_t first, end;
+			hollyTextureSpan(H, P->tcw[vol], P->tsp[vol], &first, &end);
+			coreWatch(C, first, end, true);
+		}
+	}
 	double x[4], y[4], z[3];
 	for (unsigned i = 0; i < corners; ++i) {
 		uint32_t v = p + 4 * (header + vertexWords * index[i]);
@@ -308,6 +327,9 @@ static void coreList(struct Holly* H, struct HollyCore* C, uint32_t pointer, uns
 	for (; C->budget; --C->budget) {
 		uint32_t e = taRead(H, a);
 		unsigned kind = e >> 29;
+		if (C->watch) {
+			coreWatch(C, a, a + 4, false);
+		}
 		if (kind == 7) {
 			// a link to the next block, or the list's end
 			if (e & 0x10000000) {
@@ -1090,86 +1112,128 @@ static void hollyRegions(const struct Holly* H, struct HollyCore* C) {
 	}
 }
 
-static void hollyRender(struct Holly* H, struct HollyCore* C) {
-	uint32_t region = HOLLY_PVR(H, PVR_REGION_BASE) & 0xFFFFFC, scaler = HOLLY_PVR(H, PVR_SCALER_CTL);
+// What the walk of the region array gives for a tile: its entry's control word (its bits 28 and 30 set for one
+// the render leaves alone) and its five lists' pointers
+struct CoreEntry {
+	uint32_t control, list[5];
+};
+
+// The next entry, at *region: false when the render may read no more
+static bool coreEntryNext(const struct Holly* H, struct HollyCore* C, uint32_t* region, struct CoreEntry* E) {
+	if (C->budget < CORE_PIXELS) {
+		return false;
+	}
+	C->budget -= CORE_PIXELS;
 	bool type2 = HOLLY_PVR(H, PVR_FPU_PARAM_CFG) & (1u << 21);
-	bool scaled = (scaler & 0xFFFF) != 0x400 || (scaler & 0x20000);
-	uint32_t half = HOLLY_PVR(H, PVR_HALF_OFFSET), backDepth = HOLLY_PVR(H, PVR_ISP_BACKGND_D) & ~15u;
-	if (scaled && !C->screen) {
+	E->control = taRegion(H, *region);
+	bool others = taRegionOthers(C, *region, E->control);
+	for (unsigned i = 0; i < 5; ++i) {
+		E->list[i] = !others && (i < 4 || type2) ? taRegion(H, *region + 4 + 4 * i) : 0x80000000;
+	}
+	E->control |= others ? 0x50000000 : 0;  // (no depth clear, no flush)
+	*region += type2 ? 24 : 20;
+	return true;
+}
+
+static struct CoreTile coreTileOf(const struct Holly* H, const struct CoreEntry* E) {
+	uint32_t half = HOLLY_PVR(H, PVR_HALF_OFFSET);
+	return (struct CoreTile) { (E->control >> 2) & 63, (E->control >> 8) & 63, half & 1 ? 0.5 : 0, half & 2 ? 0.5 : 0 };
+}
+
+// A tile drawn into the accumulation buffer
+static void coreTileDraw(struct Holly* H, struct HollyCore* C, const struct CoreEntry* E) {
+	const struct CoreTile T = coreTileOf(H, E);
+	uint32_t control = E->control;
+	const uint32_t* list = E->list;
+	bool type2 = HOLLY_PVR(H, PVR_FPU_PARAM_CFG) & (1u << 21), clears = !(control & 0x40000000);
+	C->count = 0;
+	memset(C->dirty, 0, sizeof(C->dirty));
+	if (clears) {
+		// the depth clear: the background everywhere
+		int background = coreBackground(H, C);
+		float z = taFloat(HOLLY_PVR(H, PVR_ISP_BACKGND_D) & ~15u);
+		for (unsigned pixel = 0; pixel < CORE_PIXELS; ++pixel) {
+			C->depth[pixel] = z;
+			C->tag[pixel] = background < 0 ? HOLLY_TA_NONE : (uint32_t) background;
+			C->dirty[pixel] = 1;
+		}
+	}
+	// the opaque polygons, then the punch-through ones, then their modifier volumes' areas, then
+	// what they show shaded
+	uint32_t opaque = C->count;
+	coreList(H, C, list[0], TA_LIST_OPAQUE);
+	uint32_t punchThrough = C->count;
+	coreList(H, C, list[4], TA_LIST_PUNCH_THROUGH);
+	uint32_t volumes = C->count;
+	coreList(H, C, list[1], TA_LIST_OPAQUE_MODIFIER);
+	uint32_t end = C->count;
+	coreDepth(H, C, &T, opaque, punchThrough, false);
+	coreDepth(H, C, &T, punchThrough, volumes, true);
+	memset(C->area, 0, sizeof(C->area));
+	if (volumes < end) {
+		coreVolumes(C, &T, volumes, end, C->depth);
+	}
+	for (unsigned pixel = 0; pixel < CORE_PIXELS; ++pixel) {
+		if (!C->dirty[pixel] || C->tag[pixel] == HOLLY_TA_NONE) {
+			C->tied = C->tied || clears;  // (it shows what the tile before left there)
+			continue;
+		}
+		const struct HollyCorePoly* P = &C->polys[C->tag[pixel]];
+		bool area = P->shadow && C->area[pixel];
+		double sx = T.tx * CORE_TILE + pixel % CORE_TILE + T.tsp, sy = T.ty * CORE_TILE + pixel / CORE_TILE + T.tsp;
+		uint32_t colour = coreShade(H, P, sx, sy, area), tsp = P->tsp[area && P->volumes];
+		if (P->list == TA_LIST_PUNCH_THROUGH) {
+			colour |= 0xFF000000;  // drawn with an alpha of 1
+		}
+		if (C->watch && clears && tsp >> 26 != (1u << 3) && !(tsp >> 26 == (4u << 3 | 5) && colour >> 24 == 255)) {
+			C->tied = true;  // (blended with what the tile before left)
+		}
+		coreBlend(C, pixel, tsp, colour);
+	}
+	// the translucent polygons: pre-sorted (the region's bit 29 with type 2 entries, else
+	// ISP_FEED_CFG bit 0), or sorted here with their modifier volumes
+	bool preSort = type2 ? control & 0x20000000 : HOLLY_PVR(H, PVR_ISP_FEED_CFG) & 1;
+	uint32_t translucent = C->count;
+	coreList(H, C, list[2], TA_LIST_TRANSLUCENT);
+	uint32_t translucentVolumes = C->count;
+	if (!preSort) {
+		coreList(H, C, list[3], TA_LIST_TRANSLUCENT_MODIFIER);
+	}
+	if (preSort) {
+		corePreSort(H, C, &T, translucent, translucentVolumes);
+	} else {
+		coreAutoSort(H, C, &T, translucent, translucentVolumes, translucentVolumes, C->count);
+	}
+}
+
+static inline bool coreScaled(const struct Holly* H) {
+	uint32_t scaler = HOLLY_PVR(H, PVR_SCALER_CTL);
+	return (scaler & 0xFFFF) != 0x400 || (scaler & 0x20000);
+}
+
+// Before a render's first tile
+static uint32_t coreBegin(const struct Holly* H, struct HollyCore* C) {
+	if (coreScaled(H) && !C->screen) {
 		C->screen = calloc(CORE_SCREEN_WIDTH * CORE_SCREEN_HEIGHT, 4);
 	}
 	C->screenWidth = C->screenHeight = 0;
 	hollyRegions(H, C);
 	// as many words of object lists as video RAM holds, a region entry counting as a tile's worth
 	C->budget = (H->vramMask + 1) / 4;
-	while (C->budget >= CORE_PIXELS) {
-		C->budget -= CORE_PIXELS;
-		uint32_t control = taRegion(H, region), list[5];
-		bool others = taRegionOthers(C, region, control);
-		for (unsigned i = 0; i < 5; ++i) {
-			list[i] = !others && (i < 4 || type2) ? taRegion(H, region + 4 + 4 * i) : 0x80000000;
-		}
-		control |= others ? 0x50000000 : 0;  // (no depth clear, no flush)
-		region += type2 ? 24 : 20;
-		struct CoreTile T = { (control >> 2) & 63, (control >> 8) & 63, half & 1 ? 0.5 : 0, half & 2 ? 0.5 : 0 };
-		C->count = 0;
-		memset(C->dirty, 0, sizeof(C->dirty));
-		if (!(control & 0x40000000)) {
-			// the depth clear: the background everywhere
-			int background = coreBackground(H, C);
-			float z = taFloat(backDepth);
-			for (unsigned pixel = 0; pixel < CORE_PIXELS; ++pixel) {
-				C->depth[pixel] = z;
-				C->tag[pixel] = background < 0 ? HOLLY_TA_NONE : (uint32_t) background;
-				C->dirty[pixel] = 1;
-			}
-		}
-		// the opaque polygons, then the punch-through ones, then their modifier volumes' areas, then
-		// what they show shaded
-		uint32_t opaque = C->count;
-		coreList(H, C, list[0], TA_LIST_OPAQUE);
-		uint32_t punchThrough = C->count;
-		coreList(H, C, list[4], TA_LIST_PUNCH_THROUGH);
-		uint32_t volumes = C->count;
-		coreList(H, C, list[1], TA_LIST_OPAQUE_MODIFIER);
-		uint32_t end = C->count;
-		coreDepth(H, C, &T, opaque, punchThrough, false);
-		coreDepth(H, C, &T, punchThrough, volumes, true);
-		memset(C->area, 0, sizeof(C->area));
-		if (volumes < end) {
-			coreVolumes(C, &T, volumes, end, C->depth);
-		}
-		for (unsigned pixel = 0; pixel < CORE_PIXELS; ++pixel) {
-			if (!C->dirty[pixel] || C->tag[pixel] == HOLLY_TA_NONE) {
-				continue;
-			}
-			const struct HollyCorePoly* P = &C->polys[C->tag[pixel]];
-			bool area = P->shadow && C->area[pixel];
-			double sx = T.tx * CORE_TILE + pixel % CORE_TILE + T.tsp, sy = T.ty * CORE_TILE + pixel / CORE_TILE + T.tsp;
-			uint32_t colour = coreShade(H, P, sx, sy, area);
-			if (P->list == TA_LIST_PUNCH_THROUGH) {
-				colour |= 0xFF000000;  // drawn with an alpha of 1
-			}
-			coreBlend(C, pixel, P->tsp[area && P->volumes], colour);
-		}
-		// the translucent polygons: pre-sorted (the region's bit 29 with type 2 entries, else
-		// ISP_FEED_CFG bit 0), or sorted here with their modifier volumes
-		bool preSort = type2 ? control & 0x20000000 : HOLLY_PVR(H, PVR_ISP_FEED_CFG) & 1;
-		uint32_t translucent = C->count;
-		coreList(H, C, list[2], TA_LIST_TRANSLUCENT);
-		uint32_t translucentVolumes = C->count;
-		if (!preSort) {
-			coreList(H, C, list[3], TA_LIST_TRANSLUCENT_MODIFIER);
-		}
-		if (preSort) {
-			corePreSort(H, C, &T, translucent, translucentVolumes);
-		} else {
-			coreAutoSort(H, C, &T, translucent, translucentVolumes, translucentVolumes, C->count);
-		}
-		if (!(control & 0x10000000)) {
+	return HOLLY_PVR(H, PVR_REGION_BASE) & 0xFFFFFC;
+}
+
+static void hollyRender(struct Holly* H, struct HollyCore* C) {
+	uint32_t region = coreBegin(H, C);
+	bool scaled = coreScaled(H);
+	struct CoreEntry E;
+	while (coreEntryNext(H, C, &region, &E)) {
+		coreTileDraw(H, C, &E);
+		if (!(E.control & 0x10000000)) {
+			const struct CoreTile T = coreTileOf(H, &E);
 			coreFlush(H, C, &T, scaled && C->screen);
 		}
-		if ((control & 0x80000000) && !taRegionMore(H, C, &region)) {
+		if ((E.control & 0x80000000) && !taRegionMore(H, C, &region)) {
 			break;
 		}
 	}
