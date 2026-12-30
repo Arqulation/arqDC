@@ -9,6 +9,7 @@
 #include "jit/jit.h"
 #include "libretro.h"
 #include "options.h"
+#include "osk.h"
 #include "vmu.h"
 
 #include <stdio.h>
@@ -229,6 +230,15 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		NULL, "video", CHOICES({ "Small", NULL }, { "Medium", NULL }, { "Large", NULL }), "Medium" },
 	FIRST_SOCKET(A), SECOND_SOCKET(A), FIRST_SOCKET(B), SECOND_SOCKET(B),
 	FIRST_SOCKET(C), SECOND_SOCKET(C), FIRST_SOCKET(D), SECOND_SOCKET(D),
+	{ "arq_dc_osk", "On-Screen Keyboard", NULL,
+		"With a keyboard in a port, Select opens one over the picture (L3 with a twin stick in port A). Each stick moves "
+		"over half of it and L2 and R2 type, or the D-pad and A. Y holds a key down, X deletes, Start enters, and L and R "
+		"change pages. On a touch screen, touch the keys.",
+		NULL, "input", CHOICES({ "Off", NULL }, { "On", NULL }), "On" },
+	{ "arq_dc_osk_thumbs", "Two-Thumb Typing", NULL,
+		"How two thumbs type on the on-screen keyboard. Buttons, for a controller without sticks: the D-pad moves over the "
+		"left half and A, B, X and Y over the right, and L and R type.",
+		NULL, "input", CHOICES({ "Sticks", NULL }, { "Buttons", NULL }), "Sticks" },
 	{ "arq_dc_vmu_files", "VMU Files", NULL,
 		"Shared keeps each socket's VMU in one file for every game, as the console's VMUs are: arqDC/vmu_A1.bin and so "
 		"on in the saves folder. Per Game gives each game a set of its own. Applies on Restart.",
@@ -294,6 +304,7 @@ static void readOptions(void) {
 	static const struct OptionChoice sizes[] = { { "Small", VMU_SCREEN_SMALL }, { "Medium", VMU_SCREEN_MEDIUM }, { "Large", VMU_SCREEN_LARGE } };
 	vmuPlace = (unsigned) optionChoice(environ_cb, "arq_dc_vmu_screen", places, 6, VMU_SCREEN_OFF);
 	vmuSize = (unsigned) optionChoice(environ_cb, "arq_dc_vmu_screen_size", sizes, 3, VMU_SCREEN_MEDIUM);
+	controlsScreenKeyboard(dc && !arcadeLoaded() && !optionIs(environ_cb, "arq_dc_osk", "Off"), optionIs(environ_cb, "arq_dc_osk_thumbs", "Buttons"));
 }
 
 // The Mode's parts: Balanced and Fast work floats in the host's; Fast filters and shades in the GPU's own
@@ -902,6 +913,41 @@ static bool showLater(double seconds) {
 }
 #endif
 
+#ifdef ARQ_DC_GPU
+// The on-screen keyboard over the GPU's picture. Drawn once on black and once on white: what it shows on black
+// is its colours times their alpha, and how much less the white has changed is the alpha.
+static void keyboardOver(GfxTexture* target, unsigned width, unsigned height) {
+	if (!oskOpen()) {
+		return;
+	}
+	static uint32_t* on;
+	static size_t room;
+	size_t count = (size_t) width * height;
+	if (room < count) {
+		free(on);
+		on = malloc(2 * count * sizeof(*on));
+		room = on ? count : 0;
+		if (!on) {
+			return;
+		}
+	}
+	uint32_t* white = on + count;
+	for (size_t i = 0; i < count; ++i) {
+		on[i] = 0xFF000000;
+		white[i] = 0xFFFFFFFF;
+	}
+	unsigned top = oskDraw32(on, width, width, height);
+	oskDraw32(white, width, width, height);
+	for (size_t i = (size_t) top * width; i < count; ++i) {
+		int through = (int) (white[i] >> 8 & 255) - (int) (on[i] >> 8 & 255);
+		on[i] = (uint32_t) (255 - (through > 0 ? through : 0)) << 24 | (on[i] & 0xFFFFFF);
+	}
+	if (top < height) {
+		gpuOver(gpu, target, on + (size_t) top * width, width, height - top, (const int[4]) { 0, (int) top * scale, (int) width * scale, (int) (height - top) * scale });
+	}
+}
+#endif
+
 // The frames run so far, for wholeState()
 static unsigned runs;
 
@@ -974,6 +1020,7 @@ void retro_run(void) {
 			int to[4] = { (int) area[0] * scale, (int) area[1] * scale, (int) area[2] * scale, (int) area[3] * scale };
 			gpuPixels(gpu, target, frame + (size_t) area[1] * frameWidth + area[0], area[2], area[3], frameWidth, to);
 		}
+		keyboardOver(target, frameWidth, height);
 		// (before the frontend's part, which may wait for the display)
 		gpuSetShowLater(gpu, dc && showLater(secondsNow() - began));
 		pictureGiven(target);
@@ -983,6 +1030,7 @@ void retro_run(void) {
 	} else
 #endif
 	{
+		oskDraw32(frame, frameWidth, frameWidth, height);
 		video_cb(frame, frameWidth, height, frameWidth * sizeof(frame[0]));
 	}
 	size_t samples = dcTakeAudio(dc, sound, AICA_OUT_MAX);
@@ -992,7 +1040,7 @@ void retro_run(void) {
 }
 
 size_t retro_serialize_size(void) {
-	return dc ? dcStateSize(dc) : 0;
+	return dc ? dcStateSize(dc) + OSK_STATE_SIZE : 0;
 }
 
 // Run-ahead goes back to its states at once and draws again whatever it went past, and netplay's go to
@@ -1012,9 +1060,10 @@ static bool wholeState(void) {
 }
 
 bool retro_serialize(void* data, size_t size) {
-	if (!dc || size < dcStateSize(dc)) {
+	if (!dc || size < dcStateSize(dc) + OSK_STATE_SIZE) {
 		return false;
 	}
+	oskSave((uint8_t*) data + dcStateSize(dc));
 	if (wholeState()) {
 		dcStateSaveWhole(dc, data);
 #ifdef ARQ_DC_GPU
@@ -1028,10 +1077,16 @@ bool retro_serialize(void* data, size_t size) {
 	return true;
 }
 
+// The on-screen keyboard's part, after the machine's: none in an older state, which closes it
+static bool keyboardLoaded(const void* data, size_t size) {
+	oskLoad((const uint8_t*) data + dcStateSize(dc), size - dcStateSize(dc));
+	return true;
+}
+
 bool retro_unserialize(const void* data, size_t size) {
 	const struct Maple* M = dc && !arcadeLoaded() ? dcStateMaple(dc, data, size) : NULL;
 	if (!M) {
-		return dc && dcStateLoad(dc, data, size);
+		return dc && dcStateLoad(dc, data, size) && keyboardLoaded(data, size);
 	}
 	// A state's VMU replaces a socket's, and its file, only where the state has a VMU in that socket and the
 	// option still puts one there. What a VMU that isn't in use then holds is an older copy than its file.
@@ -1049,7 +1104,7 @@ bool retro_unserialize(const void* data, size_t size) {
 		return false;
 	}
 	vmuStateLoaded(dc, used);
-	return true;
+	return keyboardLoaded(data, size);
 }
 
 // Cheats from the frontend: writes to system RAM, made again before every frame. A code is one or more

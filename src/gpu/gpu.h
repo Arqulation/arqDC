@@ -63,3 +63,6 @@ void gpuSetShowLater(struct Gpu* gpu, bool later);
 // Pixels of the CPU's (0x00RRGGBB, width by height, rows pitch pixels apart) drawn into target's
 // rectangle to (x, y, width, height), each pixel as a block.
 bool gpuPixels(struct Gpu* gpu, GfxTexture* target, const uint32_t* pixels, unsigned width, unsigned height, size_t pitch, const int to[4]);
+// Pixels of the CPU's drawn over target's rectangle to in the same way, letting it show through: 0xAARRGGBB,
+// the colours already times the alpha. The program for it is made the first time.
+bool gpuOver(struct Gpu* gpu, GfxTexture* target, const uint32_t* pixels, unsigned width, unsigned height, const int to[4]);

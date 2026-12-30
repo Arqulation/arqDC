@@ -14,6 +14,8 @@
 
 #include "linear_pvr.vert.h"
 #include "linear_volume.frag.h"
+#include "over.frag.h"
+#include "over.vert.h"
 #include "v0_pvr.frag.h"
 #include "v1_pvr.frag.h"
 #include "v3_pvr.frag.h"
@@ -285,6 +287,10 @@ struct Gpu {
 	// the depth from the corners, in 32-bit float depth (pvr.glsl's ARQ_DC_LINEAR_DEPTH)
 	bool linearDepth, floatDepth;
 	GfxTexture *blank, *picture, *small;
+	// gpuOver()'s, on show
+	GfxProgram* overProgram;
+	GfxTexture* over;
+	int overWidth, overHeight;
 	struct Tex *depth, *palette, *copy;
 	int depthWidth, depthHeight, pictureWidth, pictureHeight, copyWidth, copyHeight, smallWidth, smallHeight;
 	GfxReadback* readback;
@@ -752,6 +758,12 @@ void gpuDestroy(struct Gpu* G) {
 		}
 		fenceDrop(G->show, G->pictures[i].drawn);
 		fenceDrop(G->show, G->pictures[i].shown);
+	}
+	if (G->over) {
+		gfxDestroyTexture(G->show, G->over);
+	}
+	if (G->overProgram) {
+		gfxDestroyProgram(G->show, G->overProgram);
 	}
 	if (G->picture) {
 		gfxDestroyTexture(G->show, G->picture);
@@ -2083,5 +2095,39 @@ bool gpuPixels(struct Gpu* G, GfxTexture* target, const uint32_t* from, unsigned
 	gfxUploadTexture(D, G->picture, 0, 0, (int) width, (int) height, p, 0);
 	free(p);
 	gfxBlitTexture(D, target, to, G->picture, (int[4]) { 0, 0, (int) width, (int) height }, GFX_NEAREST);
+	return true;
+}
+
+bool gpuOver(struct Gpu* G, GfxTexture* target, const uint32_t* from, unsigned width, unsigned height, const int to[4]) {
+	GfxDevice* D = G->show;
+	if (!width || !height) {
+		return false;
+	}
+	if (!G->overProgram) {
+		G->overProgram = gfxCreateProgram(D, &(struct GfxProgramInfo) { .vertex = GFX_CODE(over_vert), .fragment = GFX_CODE(over_frag),
+		                                                                .bindings = { GFX_BIND_TEXTURE }, .constantBytes = 2 * sizeof(float), .name = "arqDC keyboard" });
+	}
+	if (!G->over || G->overWidth != (int) width || G->overHeight != (int) height) {
+		if (G->over) {
+			gfxDestroyTexture(D, G->over);
+		}
+		G->overWidth = (int) width;
+		G->overHeight = (int) height;
+		G->over = gfxCreateTexture(D, &(struct GfxTextureInfo) { (int) width, (int) height, GFX_FORMAT_BGRA8, GFX_TEXTURE_SAMPLED, 1 });
+	}
+	if (!G->overProgram || !G->over) {
+		return false;
+	}
+	gfxUploadTexture(D, G->over, 0, 0, (int) width, (int) height, from, 0);
+	gfxBeginPass(D, &(struct GfxPass) { .colors[0] = { .texture = target, .load = GFX_LOAD } });
+	gfxViewport(D, (float) to[0], (float) to[1], (float) to[2], (float) to[3]);
+	gfxScissor(D, to[0], to[1], to[2], to[3]);
+	static const struct GfxState state = { .blend = true, .colorSrc = GFX_ONE, .colorDst = GFX_ONE_MINUS_SRC_ALPHA, .alphaSrc = GFX_ZERO, .alphaDst = GFX_ONE };
+	gfxUse(D, G->overProgram, &state);
+	const float size[2] = { (float) width, (float) height };
+	gfxConstants(D, size, sizeof(size));
+	gfxBindTexture(D, 0, G->over, (struct GfxSampler) { 0 });
+	gfxDraw(D, 3, 0);
+	gfxEndPass(D);
 	return true;
 }

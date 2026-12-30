@@ -2,6 +2,7 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #include "controls.h"
+#include "osk.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -54,7 +55,7 @@ void controlsEnvironment(retro_environment_t environment) {
 	J(p, L2, "L Trigger"), J(p, R2, "R Trigger"), { p, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_BUTTON, RETRO_DEVICE_ID_JOYPAD_L2, "L Trigger" }, \
 	{ p, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_BUTTON, RETRO_DEVICE_ID_JOYPAD_R2, "R Trigger" }, \
 	J(p, L, "Z (Arcade Stick), Left Lever (Wheel)"), J(p, R, "C (Arcade Stick), Right Lever (Wheel)"), \
-	J(p, SELECT, "D (Twin Stick)"), \
+	J(p, SELECT, p ? "D (Twin Stick)" : "On-Screen Keyboard, D (Twin Stick)"), \
 	A(p, LEFT, X, "Analog X"), A(p, LEFT, Y, "Analog Y"), \
 	A(p, RIGHT, X, "Right Lever X (Twin Stick), Tilt X (Fishing)"), \
 	A(p, RIGHT, Y, "Right Lever Y (Twin Stick), Tilt Y (Fishing)")
@@ -95,9 +96,34 @@ static unsigned mapleDevice(unsigned device) {
 	}
 }
 
+// ---- The on-screen keyboard: it types on the first port's keyboard, from the pad in port A
+
+static bool screenKeyboard;
+
+static int typedPort(void) {
+	for (int port = 0; port < MAPLE_PORTS; ++port) {
+		if (portDevice[port] == MAPLE_KEYBOARD) {
+			return port;
+		}
+	}
+	return -1;
+}
+
+static void offerKeyboard(void) {
+	static const struct OskPage* const pages[] = { &oskPcKeyboard, &oskPcNumbers };
+	oskUse(pages, screenKeyboard && typedPort() >= 0 ? 2 : 0);
+}
+
+void controlsScreenKeyboard(bool wanted, bool buttons) {
+	screenKeyboard = wanted;
+	offerKeyboard();
+	oskPadThumbs(buttons);
+}
+
 void controlsSetDevice(struct DC* dc, unsigned port, unsigned device) {
 	if (port < MAPLE_PORTS) {
 		portDevice[port] = mapleDevice(device);
+		offerKeyboard();
 		if (dc) {
 			dcSetDevice(dc, port, portDevice[port]);
 		}
@@ -320,25 +346,44 @@ static const unsigned short shiftKeys[8] = {
 	RETROK_LCTRL, RETROK_LSHIFT, RETROK_LALT, RETROK_LSUPER, RETROK_RCTRL, RETROK_RSHIFT, RETROK_RALT, RETROK_RSUPER,
 };
 
-static void readKeyboard(struct DC* dc, retro_input_state_t state, unsigned port) {
+// typed: the on-screen keyboard's keys are this one's too
+static void readKeyboard(struct DC* dc, retro_input_state_t state, unsigned port, bool typed) {
 	uint8_t shift = 0;
 	for (unsigned i = 0; i < 8; ++i) {
-		if (state(port, RETRO_DEVICE_KEYBOARD, 0, shiftKeys[i])) {
+		if (state(port, RETRO_DEVICE_KEYBOARD, 0, shiftKeys[i]) || (typed && oskHeld(OSK_PC, shiftKeys[i]))) {
 			shift |= (uint8_t) (1 << i);
 		}
 	}
 	uint8_t down[MAPLE_KEYS_HELD];
 	unsigned count = 0;
 	for (size_t i = 0; i < COUNT(keys) && count < MAPLE_KEYS_HELD; ++i) {
-		if (state(port, RETRO_DEVICE_KEYBOARD, 0, keys[i].key)) {
+		if (state(port, RETRO_DEVICE_KEYBOARD, 0, keys[i].key) || (typed && oskHeld(OSK_PC, keys[i].key))) {
 			down[count++] = keys[i].code;
 		}
 	}
 	dcSetKeys(dc, port, shift, down, count);
 }
 
-void controlsRead(struct DC* dc, retro_input_state_t state, double shown) {
+// Nothing pressed or pointed at
+static int16_t idle(unsigned port, unsigned device, unsigned index, unsigned id) {
+	(void) port;
+	(void) device;
+	(void) index;
+	(void) id;
+	return 0;
+}
+
+void controlsRead(struct DC* dc, retro_input_state_t frontend, double shown) {
+	int typed = oskHas() ? typedPort() : -1;
+	if (typed >= 0) {
+		// Select opens it, or L3 where Select is the twin stick's D
+		unsigned opens = portDevice[0] == MAPLE_TWIN_STICK ? RETRO_DEVICE_ID_JOYPAD_L3 : RETRO_DEVICE_ID_JOYPAD_SELECT;
+		oskUpdate(oskButtons(frontend, 0, frontend(0, RETRO_DEVICE_JOYPAD, 0, opens)));
+	}
 	for (unsigned port = 0; port < MAPLE_PORTS; ++port) {
+		// (touches on the keys aren't a gun's or a mouse's either)
+		bool pointed = portDevice[port] == MAPLE_GUN || portDevice[port] == MAPLE_MOUSE;
+		retro_input_state_t state = oskTakesPad() && portDevice[port] != MAPLE_KEYBOARD && (!port || pointed) ? idle : frontend;
 		switch (portDevice[port]) {
 		case MAPLE_NONE:
 			break;
@@ -349,7 +394,7 @@ void controlsRead(struct DC* dc, retro_input_state_t state, double shown) {
 			readMouse(dc, state, port);
 			break;
 		case MAPLE_KEYBOARD:
-			readKeyboard(dc, state, port);
+			readKeyboard(dc, state, port, (int) port == typed);
 			break;
 		default:
 			readPad(dc, state, port, portDevice[port]);

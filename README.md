@@ -186,12 +186,13 @@ writes to the AICA's registers.
 ## Save states
 
 The core saves and loads states, so the frontend's run-ahead, rewind and netplay work. A state is the
-whole machine as it stands, 28,968,424 bytes: the CPU, Holly with the video RAM, the AICA with its RAM,
+whole machine as it stands (and the on-screen keyboard), 28,969,176 bytes: the CPU, Holly with the video RAM, the AICA with its RAM,
 the drive, the Maple devices with the VMUs, the RAM and the flash. The VMUs and the flash are in it
 because the game's RAM holds what it read from them, so loading a state also takes back what was saved
 since (a VMU every game shares included), in the sockets that hold a VMU then and now; the other VMUs'
 files are left as they are. A state loads into a build of the same layout (its tag says
-which). Loading one keeps the recompiler's code and the GPU's textures for what didn't change, so
+which). States from before the on-screen
+keyboard load too, with it closed. Loading one keeps the recompiler's code and the GPU's textures for what didn't change, so
 run-ahead costs little more than its second frame (on the desktop, 2.9 ms to save and 4.2 ms to load),
 and gives the same frames as running without it (checked over 1200 frames: RAM and pictures, both
 renderers, the recompiler and the interpreter).
@@ -230,7 +231,15 @@ controller (the bottom face button is A, the right B, the left X, the top Y):
 | Fishing Controller | the stick the left stick (or the D-pad), the reel R2, the tilt sensor the right stick and L2 |
 | Light Gun | the frontend's light gun: the trigger, Aux A the other button, Start, the D-pad; a reload shoots off the screen |
 | Mouse | the frontend's mouse: its left, right and wheel buttons and its wheel |
-| Keyboard | the frontend's keyboard, as the US 104-key keyboard (the Windows keys are S1 and S2, Menu is S3) |
+| Keyboard | the frontend's keyboard, as the US 104-key keyboard (the Windows keys are S1 and S2, Menu is S3), and the on-screen one |
+
+With a keyboard in any port, Select on the RetroPad in port A opens one over the picture (L3 when port A has
+the twin stick, whose D is Select), and closes it again. Each stick moves over its half of the keys and L2
+and R2 type, or the D-pad and A do; Y holds a key down (Shift, say) until it's pressed again, X deletes,
+Start enters, and L and R change between the keys and the number pad. A touch screen's keys can be touched.
+Two-Thumb Typing's Buttons is for a controller without sticks: the D-pad moves over the left half and the
+face buttons over the right, and L and R type. While it's open the pad types only: port A's controller, and
+any light gun and mouse, are at rest. On-Screen Keyboard (Input) turns it off.
 
 The core's options (Input) put a VMU, a vibration pack or nothing in each device's sockets: a VMU in the
 first and a vibration pack in the second to start with. A VMU is kept in the saves folder as
