@@ -23,6 +23,7 @@
 #include "gfx-gl.h"
 #include "gfx-vulkan.h"
 #include "gpu/gpu.h"
+#include <pthread.h>
 #endif
 
 // The libretro core. It boots the Dreamcast's BIOS from the system folder (dc/dc_boot.bin, and
@@ -200,7 +201,8 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 	{ "arq_dc_renderer", "Renderer", NULL,
 		"Auto draws on the GPU with whatever the frontend draws with (Vulkan or OpenGL), else on the CPU. Software "
 		"draws on the CPU. Vulkan and OpenGL draw on the GPU, at the Resolution below, and leave the CPU much "
-		"more time. Applies when a game next starts.",
+		"more time. Under a frontend with neither, the core opens an OpenGL of its own, at 1x. Applies when a "
+		"game next starts.",
 		NULL, "video", CHOICES({ "Auto", NULL }, { "Software", NULL }, { "Vulkan", NULL }, { "OpenGL", NULL }), "Auto" },
 	{ "arq_dc_resolution", "Resolution", NULL,
 		"How many times the console's resolution the Vulkan and OpenGL renderers draw at. Applies when a game next starts.",
@@ -354,8 +356,11 @@ static void gfxSaid(void* user, const char* message) {
 	}
 }
 
+// The core's own context, where the frontend gives none (ownStart()), current on a thread of its own
+static struct GfxEgl* ownEgl;
+
 static void* glProc(const char* name) {
-	return (void*) hw.get_proc_address(name);
+	return ownEgl ? gfxEglProc(ownEgl, name) : (void*) hw.get_proc_address(name);
 }
 
 // With OpenGL Renderer Thread, the context the renderer draws in on its thread, sharing the frontend's
@@ -400,7 +405,7 @@ static void gpuStart(GfxDevice* made, const char* error) {
 	char why[256] = "";
 	device = made;
 	gpu = NULL;
-	if (made && gfxCaps(made)->gl && !optionIs(environ_cb, "arq_dc_gl_thread", "Off")) {
+	if (made && gfxCaps(made)->gl && (ownEgl || !optionIs(environ_cb, "arq_dc_gl_thread", "Off"))) {
 		egl = gfxEglCreateShared(glProc, why, sizeof(why));
 		gpu = egl ? gpuCreateThreaded(&threadHost, made, scale, why, sizeof(why)) : NULL;
 		if (!gpu) {
@@ -411,7 +416,7 @@ static void gpuStart(GfxDevice* made, const char* error) {
 			}
 		}
 	}
-	if (made && !gpu) {
+	if (made && !gpu && !ownEgl) {
 		gpu = gpuCreate(made, scale, why, sizeof(why));
 	}
 	if (!gpu) {
@@ -435,8 +440,169 @@ static void gpuStart(GfxDevice* made, const char* error) {
 	}
 }
 
+// Some frontends have no context for a core (small launchers on handhelds), and some take the request but
+// never make one. The core then makes its own and the pictures are read back into the frame, as if the
+// software renderer had drawn them. The context, the device that shows and what's on it stay on a thread of
+// their own, so whatever the frontend has current on the core's is left alone; the core's waits for each job.
+static struct {
+	pthread_t thread;
+	pthread_mutex_t lock;
+	pthread_cond_t changed;
+	void (*job)(void);
+	bool on, wanted, ended;
+	GfxTexture* picture;
+	// Two reads in turn: when late, a picture's is given a frame later, so the core needn't wait for the GPU
+	GfxReadback* readback[2];
+	unsigned turn;
+	bool late, stays, pending;
+	int width, height;
+	bool shown;
+} own;
+
+static void* ownThread(void* unused) {
+	(void) unused;
+	pthread_mutex_lock(&own.lock);
+	while (!own.ended) {
+		if (own.job) {
+			own.job();
+			own.job = NULL;
+			pthread_cond_broadcast(&own.changed);
+		}
+		if (!own.ended) {
+			pthread_cond_wait(&own.changed, &own.lock);
+		}
+	}
+	pthread_mutex_unlock(&own.lock);
+	return NULL;
+}
+
+static void ownDo(void (*job)(void)) {
+	pthread_mutex_lock(&own.lock);
+	own.job = job;
+	pthread_cond_broadcast(&own.changed);
+	while (own.job) {
+		pthread_cond_wait(&own.changed, &own.lock);
+	}
+	pthread_mutex_unlock(&own.lock);
+}
+
+static void ownRoom(int width, int height) {
+	if (own.picture) {
+		gfxDestroyTexture(device, own.picture);
+	}
+	for (unsigned i = 0; i < 2; ++i) {
+		if (own.readback[i]) {
+			gfxDestroyReadback(device, own.readback[i]);
+		}
+		own.readback[i] = width ? gfxCreateReadback(device, (size_t) width * (size_t) height * 4) : NULL;
+	}
+	own.picture = NULL;
+	own.pending = false;
+	own.width = width;
+	own.height = height;
+	if (width) {
+		own.picture = gfxCreateTexture(device, &(struct GfxTextureInfo) { width, height, GFX_FORMAT_RGBA8, GFX_TEXTURE_TARGET, 1 });
+	}
+}
+
+static void ownMake(void) {
+	char error[256] = "";
+	const struct GfxGlOptions options = glOptions();
+	ownEgl = gfxEglCreate(false, error, sizeof(error));
+	GfxDevice* made = ownEgl ? gfxEglDevice(ownEgl, &options, error, sizeof(error)) : NULL;
+	if (made && (strstr(gfxCaps(made)->renderer, "llvmpipe") || strstr(gfxCaps(made)->renderer, "softpipe"))) {
+		// (OpenGL drawn by the CPU, slower than the software renderer)
+		snprintf(error, sizeof(error), "no GPU behind OpenGL");
+		gfxDestroy(made);
+		made = NULL;
+	}
+	gpuStart(made, error);
+}
+
+static void ownUnmake(void) {
+	if (device) {
+		ownRoom(0, 0);
+	}
+	gpuStop();
+	gfxEglDestroy(ownEgl);
+	ownEgl = NULL;
+}
+
+static void ownStop(void) {
+	own.wanted = false;
+	if (!own.on) {
+		return;
+	}
+	ownDo(ownUnmake);
+	pthread_mutex_lock(&own.lock);
+	own.ended = true;
+	pthread_cond_broadcast(&own.changed);
+	pthread_mutex_unlock(&own.lock);
+	pthread_join(own.thread, NULL);
+	pthread_mutex_destroy(&own.lock);
+	pthread_cond_destroy(&own.changed);
+	own.on = own.ended = false;
+}
+
+// Before the first frame, when the frontend's context would have come
+static void ownStart(void) {
+	own.wanted = own.late = own.stays = false;
+	scale = 1;
+	pthread_mutex_init(&own.lock, NULL);
+	pthread_cond_init(&own.changed, NULL);
+	own.on = pthread_create(&own.thread, NULL, ownThread, NULL) == 0;
+	if (!own.on) {
+		pthread_mutex_destroy(&own.lock);
+		pthread_cond_destroy(&own.changed);
+		return;
+	}
+	if (log_cb) {
+		log_cb(RETRO_LOG_INFO, "arqDC: no OpenGL or Vulkan from the frontend; trying a context of the core's own\n");
+	}
+	ownDo(ownMake);
+	if (!gpu) {
+		ownStop();
+	}
+}
+
+static void ownShow(void) {
+	unsigned width, height;
+	own.shown = false;
+	if (!dcFramebuffer(dc, NULL, &width, &height) || width > MAX_WIDTH || height > MAX_HEIGHT) {
+		return;
+	}
+	if (!own.picture || own.width != (int) width || own.height != (int) height) {
+		ownRoom((int) width, (int) height);
+	}
+	if (!own.picture || !own.readback[0] || !own.readback[1] || !gpuShow(gpu, dc, own.picture)) {
+		own.pending = false;
+		return;
+	}
+	GfxReadback* now = own.readback[own.turn ^= 1];
+	gfxReadTexture(device, now, own.picture, 0, 0, (int) width, (int) height);
+	gfxFlush(device);
+	const uint8_t* rgba = gfxReadbackWait(device, own.late && own.pending ? own.readback[own.turn ^ 1] : now);
+	own.pending = true;
+	if (!rgba) {
+		return;
+	}
+	for (size_t i = 0; i < (size_t) width * height; ++i) {
+		frame[i] = 0xFF000000 | (uint32_t) rgba[4 * i] << 16 | (uint32_t) rgba[4 * i + 1] << 8 | rgba[4 * i + 2];
+	}
+	own.shown = true;
+}
+
+// The picture in the frame, as dcFramebuffer() gives the software renderer's
+static bool ownPicture(unsigned* width, unsigned* height) {
+	ownDo(ownShow);
+	*width = (unsigned) own.width;
+	*height = (unsigned) own.height;
+	return own.shown;
+}
+
 static void glReset(void) {
 	char error[256] = "";
+	ownStop();
 	gpuStop();
 	const struct GfxGlOptions options = glOptions();
 	gpuStart(gfxGlCreate(&options, error, sizeof(error)), error);
@@ -444,6 +610,7 @@ static void glReset(void) {
 
 static void vulkanReset(void) {
 	char error[256] = "the frontend's Vulkan interface is missing or of another version";
+	ownStop();
 	gpuStop();
 	vulkan = NULL;
 	if (!environ_cb(RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE, (void*) &vulkan) || !vulkan ||
@@ -457,6 +624,7 @@ static void vulkanReset(void) {
 }
 
 static void contextDestroy(void) {
+	ownStop();
 	gpuStop();
 	vulkan = NULL;
 }
@@ -548,13 +716,14 @@ static void askRenderer(void) {
 	if (!wantVulkan && !wantGl) {
 		return;
 	}
+	own.wanted = true;
 	const char* resolution = optionValue(environ_cb, "arq_dc_resolution");
 	int asked = resolution ? atoi(resolution) : 1;
 	asked = asked < 1 ? 1 : asked > 8 ? 8 : asked;
 	if ((wantVulkan && askVulkan()) || (wantGl && askContext()) || (wantVulkan && askContext())) {
 		scale = asked;
-	} else if (log_cb) {
-		log_cb(RETRO_LOG_WARN, "arqDC: the frontend gives no %s context; the software renderer draws\n", wantVulkan ? "Vulkan" : "OpenGL");
+	} else {
+		cacheFolder();
 	}
 }
 #else
@@ -869,6 +1038,9 @@ void retro_unload_game(void) {
 	}
 	arcadeClose();
 	controlsStop();
+#ifdef ARQ_DC_GPU
+	ownStop();
+#endif
 	dcDestroy(dc);
 	dc = NULL;
 	gdImageClose(disc);
@@ -888,13 +1060,17 @@ static double secondsNow(void) {
 	return (double) now.tv_sec + (double) now.tv_nsec / 1e9;
 }
 
+// Whether the console's frames took this device longer than the console over the last second
+static bool behind;
+// Frames left until the last one the frontend ran without showing it is a second ago
+static unsigned hiddenFrames;
+
 // Whether pictures are shown a frame late, for speed: while the frontend goes fast forward, or the console's
 // frames have taken this device longer than the console over the last second. Not while the frontend
 // runs frames it doesn't show (run-ahead), which are there to take a frame's delay away.
 static bool showLater(double seconds) {
 	static double spent;
-	static unsigned frames, hiddenFrames;
-	static bool behind;
+	static unsigned frames;
 	bool fast = false;
 	int enabled = 3;
 	if (environ_cb(RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE, &enabled) && !(enabled & 1)) {
@@ -910,6 +1086,13 @@ static bool showLater(double seconds) {
 		frames = 0;
 	}
 	return !hiddenFrames && (behind || (environ_cb(RETRO_ENVIRONMENT_GET_FASTFORWARDING, &fast) && fast));
+}
+
+// The same for the pictures read back. Most of a frame's time may be the wait for its picture, which is gone
+// while they're late, so once behind they stay late for the rest of the game.
+static void ownLate(bool later) {
+	own.stays |= behind;
+	own.late = later || (own.stays && !hiddenFrames);
 }
 #endif
 
@@ -955,6 +1138,9 @@ void retro_run(void) {
 	++runs;
 #ifdef ARQ_DC_GPU
 	double began = secondsNow();
+	if (own.wanted && dc) {
+		ownStart();
+	}
 #endif
 	input_poll_cb();
 	if (dc) {
@@ -975,7 +1161,7 @@ void retro_run(void) {
 	}
 	unsigned width = WIDTH, height = HEIGHT;
 #ifdef ARQ_DC_GPU
-	bool onGpu = gpu != NULL;
+	bool onGpu = gpu && !own.on;
 	if (gpu) {
 		gpuSetFastFiltering(gpu, fastGpuOption("arq_dc_texture_filtering"));
 		gpuSetFastShading(gpu, fastGpuOption("arq_dc_shading"));
@@ -984,7 +1170,14 @@ void retro_run(void) {
 	bool onGpu = false;
 #endif
 	// (on the GPU, the picture is drawn there: here only its size)
-	bool on = dc && dcFramebuffer(dc, onGpu ? NULL : frame, &width, &height) && width <= MAX_WIDTH && height <= MAX_HEIGHT;
+	bool on = false;
+#ifdef ARQ_DC_GPU
+	if (dc && own.on) {
+		on = ownPicture(&width, &height);
+		ownLate(showLater(secondsNow() - began));
+	} else
+#endif
+	on = dc && dcFramebuffer(dc, onGpu ? NULL : frame, &width, &height) && width <= MAX_WIDTH && height <= MAX_HEIGHT;
 	if (!on) {
 		// the output off, or a size the frontend wasn't told of: black
 		width = WIDTH;

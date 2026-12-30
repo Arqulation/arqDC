@@ -136,6 +136,9 @@ draws with), Software, Vulkan or OpenGL, and Resolution the scale; both apply wh
 starts. On OpenGL the renderer draws on a thread and context of its own, sharing the frontend's,
 unless System: Performance: OpenGL Renderer Thread is Off or the frontend's EGL can't share; `gpu.c`
 gives it each render as a job with copies of what it needs, so the picture is the same either way.
+Under a frontend that gives no context, or takes the request and never makes one, the core opens an EGL
+context of its own on another thread and reads each picture back, at 1x. The frontend then gets plain
+pixels. On a device that falls behind, they come a frame late. Without a GPU the software renderer draws.
 `dcrun --gpu vulkan` (or `gl`, on an EGL context with no window) draws with it headless, and
 `--scale n` sets the scale; `--shot` then saves the GPU's picture. CMake builds it with
 `-DARQ_DC_GPU=ON`, the default; it needs a C++ compiler for `gfx/`.
