@@ -276,6 +276,8 @@ static void readSockets(bool running) {
 				vmuSave(dc, true);
 				K->swap = SWAP_FRAMES;
 				device = MAPLE_EMPTY;
+			} else if (device == MAPLE_VMU) {
+				vmuPutIn(dc, port, socket);
 			}
 			dcSetSocket(dc, port, socket, device);
 		}
@@ -993,7 +995,27 @@ bool retro_serialize(void* data, size_t size) {
 }
 
 bool retro_unserialize(const void* data, size_t size) {
-	return dc && dcStateLoad(dc, data, size);
+	const struct Maple* M = dc && !arcadeLoaded() ? dcStateMaple(dc, data, size) : NULL;
+	if (!M) {
+		return dc && dcStateLoad(dc, data, size);
+	}
+	// A state's VMU replaces a socket's, and its file, only where the state has a VMU in that socket and the
+	// option still puts one there. What a VMU that isn't in use then holds is an older copy than its file.
+	bool used[MAPLE_PORTS][MAPLE_SOCKETS], leaves = false;
+	for (unsigned port = 0; port < MAPLE_PORTS; ++port) {
+		for (unsigned socket = 0; socket < MAPLE_SOCKETS; ++socket) {
+			used[port][socket] = M->port[port].socket[socket].device == MAPLE_VMU && socketOption(port, socket) == MAPLE_VMU;
+			leaves |= !used[port][socket] && dc->maple.port[port].socket[socket].device == MAPLE_VMU;
+		}
+	}
+	if (leaves) {
+		vmuSave(dc, true);
+	}
+	if (!dcStateLoad(dc, data, size)) {
+		return false;
+	}
+	vmuStateLoaded(dc, used);
+	return true;
 }
 
 // Cheats from the frontend: writes to system RAM, made again before every frame. A code is one or more

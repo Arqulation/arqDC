@@ -259,6 +259,8 @@ void dcReset(struct DC* dc);
 size_t dcStateSize(const struct DC* dc);
 void dcStateSave(const struct DC* dc, void* data);
 bool dcStateLoad(struct DC* dc, const void* data, size_t size);
+// The Maple devices in a state (NULL when it isn't one), to look at before loading it.
+const struct Maple* dcStateMaple(const struct DC* dc, const void* data, size_t size);
 // A disc in the drive, its lid closed: its table of contents, and how its sectors are read (the 2352
 // bytes at a frame address, false where it has none), as src/disc/gdimage.h gives them. It stays in
 // through resets. dcEjectDisc() takes it out (the drive has none, its lid closed); dcOpenLid() opens the

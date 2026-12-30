@@ -189,7 +189,8 @@ The core saves and loads states, so the frontend's run-ahead, rewind and netplay
 whole machine as it stands, 28,968,424 bytes: the CPU, Holly with the video RAM, the AICA with its RAM,
 the drive, the Maple devices with the VMUs, the RAM and the flash. The VMUs and the flash are in it
 because the game's RAM holds what it read from them, so loading a state also takes back what was saved
-since (a VMU every game shares included). A state loads into a build of the same layout (its tag says
+since (a VMU every game shares included), in the sockets that hold a VMU then and now; the other VMUs'
+files are left as they are. A state loads into a build of the same layout (its tag says
 which). Loading one keeps the recompiler's code and the GPU's textures for what didn't change, so
 run-ahead costs little more than its second frame (on the desktop, 2.9 ms to save and 4.2 ms to load),
 and gives the same frames as running without it (checked over 1200 frames: RAM and pictures, both
@@ -226,8 +227,13 @@ controller (the bottom face button is A, the right B, the left X, the top Y):
 The core's options (Input) put a VMU, a vibration pack or nothing in each device's sockets: a VMU in the
 first and a vibration pack in the second to start with. A VMU is kept in the saves folder as
 `arqDC/vmu_A1.bin` (port A, socket 1) to `vmu_D2.bin`, the flash's 128 KB as the console reads it, and is
-formatted as a new one when there is no file; Media and Saves can give each game a set of its own. A device
-changed while a game runs is taken out, and the next one goes in a second later, so that the game notices.
+formatted as a new one when there is no file (a file that isn't a VMU's is kept beside it, as `.kept`);
+Media and Saves can give each game a set of its own. A device changed while a game runs is taken out, and
+the next one goes in a second later, so that the game notices.
+
+Up to version 1.1 every socket got what Port A Socket 1 was set to, so the second sockets held a VMU too.
+They now hold a Vibration Pack unless told otherwise. If a game's saves seem to be missing, they may be on
+the second VMU: set **Port A Socket 2** (in Input) to **VMU** to see them. Their file is kept either way.
 
 The Video options have the cable (Composite, RGB or VGA) and the VMU's screen: port A's first VMU's, in a
 corner of the picture or beside it.

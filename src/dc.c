@@ -1342,6 +1342,14 @@ static bool dcDiffers(const void* now, const void* state, size_t size) {
 	return memcmp(now, state, size) != 0;
 }
 
+const struct Maple* dcStateMaple(const struct DC* dc, const void* data, size_t size) {
+	if (size < dcStateSize(dc) || memcmp(data, dcStateTag, sizeof(dcStateTag))) {
+		return NULL;
+	}
+	return (const struct Maple*) ((const uint8_t*) data + sizeof(dcStateTag) + sizeof(dc->cpu) + sizeof(struct DCStateClocks)
+		+ dcHollyStateSize(dc) + dcAicaStateSize(dc) + sizeof(dc->gdrom));
+}
+
 bool dcStateLoad(struct DC* dc, const void* data, size_t size) {
 	const uint8_t* p = data;
 	if (size < dcStateSize(dc) || memcmp(p, dcStateTag, sizeof(dcStateTag))) {
