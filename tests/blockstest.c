@@ -147,8 +147,21 @@ static void both(uint32_t offset, const void* v, size_t size) {
 }
 #define SET(field, value) do { __typeof__(A->field) v_ = (value); both(offsetof(struct DC, field), &v_, sizeof(v_)); } while (0)
 
+// Balanced float is the host's arithmetic, and which of two NaNs an x86 addition or multiplication gives goes by
+// the order the compiler put them in: any two are the same there, and B gets A's
+static void sameNaNs(void) {
+	uint32_t* a = &A->cpu.regs.fpul;  // (FPUL, then FR0-15 and XF0-15)
+	uint32_t* b = &B->cpu.regs.fpul;
+	for (unsigned i = 0; A->leanFloat && i < 33; ++i) {
+		if ((a[i] & 0x7FFFFFFF) > 0x7F800000 && (b[i] & 0x7FFFFFFF) > 0x7F800000) {
+			b[i] = a[i];
+		}
+	}
+}
+
 static bool same(uint64_t n, bool whole) {
 	const char* what = NULL;
+	sameNaNs();
 	if (memcmp(&A->cpu.regs, &B->cpu.regs, sizeof(A->cpu.regs))) what = "registers";
 	else if (A->cpu.cycles != B->cpu.cycles) what = "clock";
 	else if (memcmp(&A->cpu, &B->cpu, sizeof(A->cpu))) what = "the CPU's modules";
