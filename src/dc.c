@@ -4,6 +4,7 @@
 
 #define _POSIX_C_SOURCE 200809L  // localtime_r
 #define _DEFAULT_SOURCE          // syscall
+#define _DARWIN_C_SOURCE         // MAP_ANONYMOUS, on macOS
 
 #include "dc.h"
 #include "board/romset.h"
