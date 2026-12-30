@@ -226,9 +226,11 @@ controller (the bottom face button is A, the right B, the left X, the top Y):
 The core's options (Input) put a VMU, a vibration pack or nothing in each device's sockets: a VMU in the
 first and a vibration pack in the second to start with. A VMU is kept in the saves folder as
 `arqDC/vmu_A1.bin` (port A, socket 1) to `vmu_D2.bin`, the flash's 128 KB as the console reads it, and is
-formatted as a new one when there is no file; Media and Saves can give each game a set of its own. Video
-has the cable (Composite, RGB or VGA) and the VMU's screen: port A's first VMU's, in a corner of the
-picture or beside it.
+formatted as a new one when there is no file; Media and Saves can give each game a set of its own. A device
+changed while a game runs is taken out, and the next one goes in a second later, so that the game notices.
+
+The Video options have the cable (Composite, RGB or VGA) and the VMU's screen: port A's first VMU's, in a
+corner of the picture or beside it.
 
 dcrun takes the same devices: `--device B=gun` (controller, arcade, twin, racing, pedals, fishing, gun,
 mouse, keyboard or none), `--socket A1=vmu` (vmu, pack or empty; dcrun's sockets are empty unless told),

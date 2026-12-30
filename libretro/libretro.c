@@ -245,8 +245,44 @@ static unsigned cableOption(void) {
 	return (unsigned) optionChoice(environ_cb, "arq_dc_cable", cables, 3, DC_CABLE_COMPOSITE);
 }
 
-// The options read (every frame: the frontend says when one changed): the VMU's screen, and what is in
-// the sockets (a VMU taken out saved first)
+// What a socket's option puts in it
+static unsigned socketOption(unsigned port, unsigned socket) {
+	// (names that last: optionValue keeps their addresses)
+	static const char* const keys[MAPLE_PORTS][MAPLE_SOCKETS] = {
+		{ "arq_dc_socket_A1", "arq_dc_socket_A2" }, { "arq_dc_socket_B1", "arq_dc_socket_B2" },
+		{ "arq_dc_socket_C1", "arq_dc_socket_C2" }, { "arq_dc_socket_D1", "arq_dc_socket_D2" },
+	};
+	static const struct OptionChoice devices[] = { { "VMU", MAPLE_VMU }, { "Vibration Pack", MAPLE_VIBRATION }, { "Empty", MAPLE_EMPTY } };
+	return (unsigned) optionChoice(environ_cb, keys[port][socket], devices, 3, socket ? MAPLE_VIBRATION : MAPLE_VMU);
+}
+
+// The sockets follow their options. While a game runs, a device is taken out (a VMU saved first) and the
+// next put in a second later, as a player would: a game asks what is in a socket only after it has seen
+// it empty. The frames left are in the machine's state, so run-ahead, rewind and netplay keep them.
+enum { SWAP_FRAMES = 60 };
+static void readSockets(bool running) {
+	// (an arcade board's controls have no sockets)
+	for (unsigned port = 0; port < MAPLE_PORTS && !arcadeLoaded(); ++port) {
+		for (unsigned socket = 0; socket < MAPLE_SOCKETS; ++socket) {
+			struct MapleSocket* K = &dc->maple.port[port].socket[socket];
+			unsigned device = socketOption(port, socket);
+			if (K->swap && --K->swap) {
+				continue;
+			}
+			if (device == K->device) {
+				continue;
+			}
+			if (running && K->device != MAPLE_EMPTY) {
+				vmuSave(dc, true);
+				K->swap = SWAP_FRAMES;
+				device = MAPLE_EMPTY;
+			}
+			dcSetSocket(dc, port, socket, device);
+		}
+	}
+}
+
+// The options read (every frame: the frontend says when one changed): the VMU's screen
 static void readOptions(void) {
 	optionsRefresh(environ_cb);
 	static const struct OptionChoice places[] = {
@@ -254,24 +290,8 @@ static void readOptions(void) {
 		{ "Bottom Left", VMU_SCREEN_BOTTOM_LEFT }, { "Bottom Right", VMU_SCREEN_BOTTOM_RIGHT }, { "Beside", VMU_SCREEN_BESIDE },
 	};
 	static const struct OptionChoice sizes[] = { { "Small", VMU_SCREEN_SMALL }, { "Medium", VMU_SCREEN_MEDIUM }, { "Large", VMU_SCREEN_LARGE } };
-	static const struct OptionChoice sockets[] = { { "VMU", MAPLE_VMU }, { "Vibration Pack", MAPLE_VIBRATION }, { "Empty", MAPLE_EMPTY } };
 	vmuPlace = (unsigned) optionChoice(environ_cb, "arq_dc_vmu_screen", places, 6, VMU_SCREEN_OFF);
 	vmuSize = (unsigned) optionChoice(environ_cb, "arq_dc_vmu_screen_size", sizes, 3, VMU_SCREEN_MEDIUM);
-	// (names that last: optionValue keeps their addresses)
-	static const char* const socketKeys[MAPLE_PORTS][MAPLE_SOCKETS] = {
-		{ "arq_dc_socket_A1", "arq_dc_socket_A2" }, { "arq_dc_socket_B1", "arq_dc_socket_B2" },
-		{ "arq_dc_socket_C1", "arq_dc_socket_C2" }, { "arq_dc_socket_D1", "arq_dc_socket_D2" },
-	};
-	// (an arcade board's controls have no sockets)
-	for (unsigned port = 0; port < MAPLE_PORTS && !arcadeLoaded(); ++port) {
-		for (unsigned socket = 0; socket < MAPLE_SOCKETS; ++socket) {
-			unsigned device = (unsigned) optionChoice(environ_cb, socketKeys[port][socket], sockets, 3, socket ? MAPLE_VIBRATION : MAPLE_VMU);
-			if (device != dc->maple.port[port].socket[socket].device) {
-				vmuSave(dc, true);
-				dcSetSocket(dc, port, socket, device);
-			}
-		}
-	}
 }
 
 // The Mode's parts: Balanced and Fast work floats in the host's; Fast filters and shades in the GPU's own
@@ -774,6 +794,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 		dcInsertDisc(dc, gdImageToc(disc), readSector, disc);
 	}
 	readOptions();
+	readSockets(false);
 	dc->cable = (uint8_t) cableOption();
 	dcSetLeanFloat(dc, !modeIs("Exact"));
 	dcSetTaThread(dc, modeIs("Fast") && !getenv("ARQDC_NOTATHREAD"));
@@ -881,6 +902,7 @@ void retro_run(void) {
 	input_poll_cb();
 	if (dc) {
 		readOptions();
+		readSockets(true);
 		controlsRead(dc, input_state_cb, shown);
 		arcadeRead(dc, input_state_cb);
 		cheatsApply();
