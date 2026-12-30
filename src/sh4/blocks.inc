@@ -77,7 +77,31 @@ struct Block {
 	struct Block* pageNext[2];
 };
 
+// A loop that waits for an event: a time round that ends with every register and all the RAM as they were when it
+// began, so that all the next ones are the same until an event comes. What it depends on: the registers, and what
+// the RAM and the boot ROM hold where it reads (its instructions too) or writes, and which interrupt waits: a loop
+// may let it in for a part of the way (the mask up around a list, say) and not where it is met again.
+enum { BLOCK_WAITS = 256, BLOCK_WAIT_STEPS = 160, BLOCK_WAIT_SEEN = 192 };
+
+struct BlockWait {
+	uint32_t clocks;  // of a time round; 0 for none
+	uint32_t count;
+	uint32_t mmucr;
+	uint32_t level;  // the CPU's interruptLevel
+	struct SH4Regs regs;
+	struct BlockSeen {
+		uint32_t address : 29, size : 3;
+		uint32_t value;
+	} seen[BLOCK_WAIT_SEEN];
+};
+
 struct Blocks {
+	struct BlockWait waits[BLOCK_WAITS];  // by PC
+	struct BlockWait wait;  // the one being looked at
+	bool waitBad;  // it does something else
+	uint32_t waitRuns;  // dc->eventRuns when it was last looked for one
+	uint64_t waited;  // clocks skipped, all in all
+	uint32_t waitFails, waitRest;  // how often in a row none was found, and how many events to let pass now
 	bool stepNext;  // the block was left at an instruction for dcRun()
 	struct Block** from;  // where the block to go on to is to be noted, or NULL
 	uint64_t value;  // what blockReadSlow() read
@@ -1181,6 +1205,130 @@ static inline bool blockInterruptDue(const struct SH4* S) {
 	return level && !(S->regs.sr & SH4_SR_BL) && (level > ((S->regs.sr >> 4) & 15) || level >= 16);
 }
 
+// ---- Loops that wait
+
+// Where the RAM or the boot ROM holds what is at a bus address, or NULL for anywhere else
+static inline uint8_t* blockWaitPlace(struct DC* dc, uint32_t address) {
+	return address >> 26 == 3 ? dc->ram + (address & dc->ramMask) : address < DC_BIOS_SIZE ? dc->bios + address : NULL;
+}
+
+static inline bool blockWaitHolds(struct DC* dc, const struct BlockSeen* seen) {
+	uint32_t value = 0;
+	memcpy(&value, blockWaitPlace(dc, seen->address), seen->size);
+	return value == seen->value;
+}
+
+static void blockWaitOther(struct DC* dc) {
+	dc->blocks->waitBad = true;
+}
+
+// An access: a read, or a write (before it is made), which must leave what was there
+static void blockWaitSaw(struct DC* dc, uint32_t address, unsigned size, uint32_t value) {
+	struct Blocks* B = dc->blocks;
+	struct BlockWait* w = &B->wait;
+	if (w->count == BLOCK_WAIT_SEEN || !blockWaitPlace(dc, address)) {
+		B->waitBad = true;
+		return;
+	}
+	w->seen[w->count] = (struct BlockSeen) { address, size, size == 4 ? value : value & ((1u << (8 * size)) - 1) };
+	B->waitBad |= !blockWaitHolds(dc, &w->seen[w->count]);
+	++w->count;
+}
+
+static inline void blockWaitSkip(struct DC* dc, uint32_t clocks) {
+	uint64_t const skipped = (dc->cpu.nextEvent - 1 - dc->cpu.cycles) / clocks * clocks;
+	dc->cpu.cycles += skipped;
+	dc->blocks->waited += skipped;
+}
+
+// Goes on with dcRun() to see whether the CPU is in such a loop, and keeps it if so.
+static __attribute__((noinline)) void blockWaitLook(struct DC* dc) {
+	struct SH4* S = &dc->cpu;
+	struct Blocks* B = dc->blocks;
+	struct BlockWait* w = &B->wait;
+	uint32_t const runs = dc->eventRuns;
+	uint64_t from = S->cycles;
+	w->regs = S->regs;
+	w->mmucr = S->mmucr;
+	w->count = 0;
+	B->waitBad = false;
+	dc->idleProbing = true;
+	for (int i = 0; i < BLOCK_WAIT_STEPS; ++i) {
+		uint32_t const pc = S->regs.pc;
+		if (((S->mmucr & SH4_MMUCR_AT) && sh4Translated(pc)) || !blockWaitPlace(dc, pc & 0x1FFFFFFF) || S->cycles >= S->nextEvent) {
+			break;
+		}
+		// The instruction, and a branch's slot with it
+		bool waits = true;
+		for (uint32_t at = pc & 0x1FFFFFFF;; at += 2) {
+			uint32_t const op = (uint16_t) dcRead(dc, at, 2);
+			unsigned const id = sh4OpOf[op];
+			blockWaitSaw(dc, at, 2, op);
+			waits = waits && id != SH4_OP_PREF && id != SH4_OP_LDTLB && id != SH4_OP_SLEEP;
+			if (!(sh4OpInfo[id].flags & SH4_F_DELAYED) || at != (pc & 0x1FFFFFFF)) {
+				break;
+			}
+		}
+		if (!waits) {
+			break;
+		}
+		dcRun(dc);
+		// (An exception ends it too: while SR.BL is set, one resets the CPU, and with it its timers.)
+		if (dc->eventRuns != runs || S->sleeping || dc->resetPending || (S->regs.sr & SH4_SR_BL)) {
+			break;
+		}
+		if (S->regs.pc != w->regs.pc) {
+			continue;
+		}
+		if (!B->waitBad && S->mmucr == w->mmucr && !memcmp(&S->regs, &w->regs, sizeof(w->regs))) {
+			w->clocks = (uint32_t) (S->cycles - from);
+			w->level = S->interruptLevel;
+			struct BlockWait* kept = &B->waits[(w->regs.pc >> 1) % BLOCK_WAITS];
+			memcpy(kept, w, offsetof(struct BlockWait, seen) + w->count * sizeof(w->seen[0]));
+			if (S->cycles < S->nextEvent) {
+				blockWaitSkip(dc, w->clocks);
+			}
+			B->waitFails = B->waitRest = 0;
+			dc->idleProbing = false;
+			return;
+		}
+		// From here once more: the first time round may have changed what the next ones don't
+		from = S->cycles;
+		w->regs = S->regs;
+		w->mmucr = S->mmucr;
+		w->count = 0;
+		B->waitBad = false;
+	}
+	dc->idleProbing = false;
+	B->waitFails += B->waitFails < 6;
+	B->waitRest = (1u << B->waitFails) - 1;
+}
+
+// After an event: whether the CPU is where such a loop is known, all it depends on being the same. Then the times
+// round that end before the next event are skipped. Now and then one is looked for.
+static inline void blockWait(struct DC* dc) {
+	struct SH4* S = &dc->cpu;
+	struct Blocks* B = dc->blocks;
+	B->waitRuns = dc->eventRuns;
+	const struct BlockWait* w = &B->waits[(S->regs.pc >> 1) % BLOCK_WAITS];
+	if (w->clocks && w->regs.pc == S->regs.pc && w->mmucr == S->mmucr && w->level == S->interruptLevel && !memcmp(&S->regs, &w->regs, sizeof(w->regs))) {
+		uint32_t i = 0;
+		while (i < w->count && blockWaitHolds(dc, &w->seen[i])) {
+			++i;
+		}
+		if (i == w->count) {
+			blockWaitSkip(dc, w->clocks);
+			B->waitFails = B->waitRest = 0;
+			return;
+		}
+	}
+	if (B->waitRest) {
+		--B->waitRest;
+	} else if (!(S->regs.sr & SH4_SR_BL)) {
+		blockWaitLook(dc);
+	}
+}
+
 // Runs to the end of the field, or dc->limit
 static void blocksRun(struct DC* dc, uint64_t fields) {
 	struct SH4* S = &dc->cpu;
@@ -1196,6 +1344,10 @@ static void blocksRun(struct DC* dc, uint64_t fields) {
 			continue;
 		}
 		if (S->cycles < S->nextEvent && !S->sleeping && (S->regs.sr & SH4_SR_MD) && !blockInterruptDue(S)) {
+			if (dc->eventRuns != B->waitRuns) {
+				blockWait(dc);
+				continue;
+			}
 			uint32_t const made = B->blockCount;
 			dc->blockFloor = S->mmucr & SH4_MMUCR_AT ? 0x80000000 : 0;
 			struct Block* b = blockFind(dc, S->regs.pc, blockMode(S));

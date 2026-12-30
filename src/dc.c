@@ -450,6 +450,9 @@ static inline uint32_t dcRead(struct DC* dc, uint32_t a, unsigned size) {
 static void blocksWritten(struct DC* dc, uint32_t address, uint32_t size);
 static void blocksFlush(struct DC* dc);
 static void blocksDeinit(struct DC* dc);
+// What a loop looked at for a wait does (the same)
+static void blockWaitSaw(struct DC* dc, uint32_t address, unsigned size, uint32_t value);
+static void blockWaitOther(struct DC* dc);
 
 static inline void dcWrite(struct DC* dc, uint32_t a, unsigned size, uint32_t v) {
 	uint8_t* p = dcMemory(dc, a, true);
@@ -485,14 +488,14 @@ static inline void dcWrite(struct DC* dc, uint32_t a, unsigned size, uint32_t v)
 static inline uint32_t dcCpuRead(struct DC* dc, uint32_t a, unsigned size) {
 	uint32_t v = dcRead(dc, a, size);
 	if (dc->idleProbing) {
-		jitIdleRead(dc, a, (int) size, v);
+		dc->blocks ? blockWaitSaw(dc, a, size, v) : jitIdleRead(dc, a, (int) size, v);
 	}
 	return v;
 }
 
 static inline void dcCpuWrite(struct DC* dc, uint32_t a, unsigned size, uint32_t v) {
 	if (dc->idleProbing) {
-		jitIdleWrite(dc, a, v, (int) size);
+		dc->blocks ? blockWaitSaw(dc, a, size, v) : jitIdleWrite(dc, a, v, (int) size);
 	}
 	dcWrite(dc, a, size, v);
 }
@@ -523,6 +526,9 @@ static uint32_t dcUrcAfter(uint32_t mmucr, uint32_t n) {
 }
 
 static void dcUtlbCatchUp(struct DC* dc) {
+	if (dc->idleProbing && dc->blocks) {
+		blockWaitOther(dc);  // (what the TLB has may change before the loop is next met)
+	}
 	if (dc->utlbSearches) {
 		dc->cpu.mmucr = dcUrcAfter(dc->cpu.mmucr, dc->utlbSearches);
 		dc->utlbSearches = 0;
@@ -889,7 +895,7 @@ static uint64_t dcMapleDma(struct DC* dc) {
 #define SH4_SERIAL_NEXT(S) dcSerialNext(DC_OF(S))
 #define SH4_SERIAL_IDLE(S) dcSerialIdle(DC_OF(S))
 #define SH4_SQ_BURST(S, a, data) dcSqBurst(DC_OF(S), a, data)
-#define SH4_ON_OTHER(S) (DC_OF(S)->idleProbing ? jitIdleOther(DC_OF(S)) : (void) 0)
+#define SH4_ON_OTHER(S) (!DC_OF(S)->idleProbing ? (void) 0 : DC_OF(S)->blocks ? blockWaitOther(DC_OF(S)) : jitIdleOther(DC_OF(S)))
 #define SH4_LEAN_FLOAT(S) (DC_OF(S)->leanFloat)
 #include "sh4/sh4.inc"
 
