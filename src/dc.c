@@ -2026,6 +2026,27 @@ bool dcFramebuffer(struct DC* dc, uint32_t* pixels, unsigned* width, unsigned* h
 	for (unsigned y = 0; y < h; ++y) {
 		uint32_t start = interlaced && (y & 1) ? HOLLY_PVR(H, PVR_FB_R_SOF2) : HOLLY_PVR(H, PVR_FB_R_SOF1);
 		uint32_t line = start + (interlaced ? y / 2 : y) * stride;
+		if (format != 2 && !(line & 3)) {  // whole words of video RAM: one pixel of 32 bits or two of 16
+			uint32_t* out = pixels + y * w;
+			for (uint32_t i = 0; i < words; ++i) {
+				uint32_t v;
+				memcpy(&v, H->vram + hollyVram32((line + 4 * i) & H->vramMask), 4);
+				if (format == 3) {
+					out[i] = v & 0xFFFFFF;
+				} else if (format == 1) {
+					uint32_t low = fill << 16 | (fill & 3) << 8 | fill;
+					out[2 * i] = (v & 0xF800) << 8 | (v & 0x07E0) << 5 | (v & 0x001F) << 3 | low;
+					v >>= 16;
+					out[2 * i + 1] = (v & 0xF800) << 8 | (v & 0x07E0) << 5 | (v & 0x001F) << 3 | low;
+				} else {
+					uint32_t low = fill << 16 | fill << 8 | fill;
+					out[2 * i] = (v & 0x7C00) << 9 | (v & 0x03E0) << 6 | (v & 0x001F) << 3 | low;
+					v >>= 16;
+					out[2 * i + 1] = (v & 0x7C00) << 9 | (v & 0x03E0) << 6 | (v & 0x001F) << 3 | low;
+				}
+			}
+			continue;
+		}
 		for (unsigned x = 0; x < w; ++x) {
 			uint32_t a = line + x * bytes[format], v = 0;
 			for (unsigned i = 0; i < bytes[format]; ++i) {
