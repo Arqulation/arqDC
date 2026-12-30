@@ -41,6 +41,9 @@ struct HollyCorePoly {
 // A tile's size; the screen the scaler works from, as much as the tile accelerator's 40 by 15 tiles
 // twice over down
 enum { CORE_TILE = 32, CORE_PIXELS = CORE_TILE * CORE_TILE, CORE_SCREEN_WIDTH = 1280, CORE_SCREEN_HEIGHT = 1024 };
+// What a region array's entry takes of a render's budget of words read, which ends one whose lists don't: 8192
+// entries at most on a Dreamcast, as 640 by 480 in eight passes has 2400
+enum { CORE_ENTRY = 256 };
 
 // The other PowerVR2 registers the renderer reads
 enum {
@@ -1640,7 +1643,7 @@ static void hollyRegions(const struct Holly* H, struct HollyCore* C) {
 	}
 	uint32_t region = HOLLY_TPVR(H, PVR_REGION_BASE) & 0xFFFFFC;
 	unsigned step = HOLLY_TPVR(H, PVR_FPU_PARAM_CFG) & (1u << 21) ? 24 : 20, most[2] = { 0, 0 }, count = 0;
-	for (unsigned budget = (H->vramMask + 1) / 4 / CORE_PIXELS; budget; --budget) {
+	for (unsigned budget = (H->vramMask + 1) / 4 / CORE_ENTRY; budget; --budget) {
 		uint32_t control = taRegion(H, region);
 		unsigned tx = (control >> 2) & 63, ty = (control >> 8) & 63;
 		count += !(C->namedFirst[ty] >> tx & 1);
@@ -1663,10 +1666,10 @@ struct CoreEntry {
 
 // The next entry, at *region: false when the render may read no more
 static bool coreEntryNext(const struct Holly* H, struct HollyCore* C, uint32_t* region, struct CoreEntry* E) {
-	if (C->budget < CORE_PIXELS) {
+	if (C->budget < CORE_ENTRY) {
 		return false;
 	}
-	C->budget -= CORE_PIXELS;
+	C->budget -= CORE_ENTRY;
 	bool type2 = HOLLY_PVR(H, PVR_FPU_PARAM_CFG) & (1u << 21);
 	E->control = taRegion(H, *region);
 	bool others = taRegionOthers(C, *region, E->control);
@@ -1674,6 +1677,9 @@ static bool coreEntryNext(const struct Holly* H, struct HollyCore* C, uint32_t* 
 		E->list[i] = !others && (i < 4 || type2) ? taRegion(H, *region + 4 + 4 * i) : 0x80000000;
 	}
 	E->control |= others ? 0x50000000 : 0;  // (no depth clear, no flush)
+	if (!(E->control & 0x10000000)) {
+		C->budget -= C->budget < CORE_PIXELS ? C->budget : CORE_PIXELS;  // (a tile written is the most work)
+	}
 	*region += type2 ? 24 : 20;
 	return true;
 }
@@ -1770,7 +1776,7 @@ static uint32_t coreBegin(const struct Holly* H, struct HollyCore* C) {
 	}
 	C->screenWidth = C->screenHeight = 0;
 	hollyRegions(H, C);
-	// as many words of object lists as video RAM holds, a region entry counting as a tile's worth
+	// as many words of object lists as video RAM holds, a region entry counting as some
 	C->budget = (H->vramMask + 1) / 4;
 	return HOLLY_PVR(H, PVR_REGION_BASE) & 0xFFFFFC;
 }
@@ -2148,8 +2154,8 @@ static void coreSceneList(struct Holly* H, struct HollyCore* C, struct HollyScen
 	}
 	S->seenCount = 0;
 	C->budget = (H->vramMask + 1) / 4;
-	while (C->budget >= CORE_PIXELS) {
-		C->budget -= CORE_PIXELS;
+	while (C->budget >= CORE_ENTRY) {
+		C->budget -= CORE_ENTRY;
 		uint32_t control = taRegion(H, region);
 		uint32_t pointer = (slot < 4 || type2) && !taRegionOthers(C, region, control) ? taRegion(H, region + 4 + 4 * slot) : 0x80000000;
 		region += type2 ? 24 : 20;
@@ -2461,12 +2467,12 @@ static bool coreSceneTaken(struct Holly* H, struct HollyCore* C, struct HollySce
 	unsigned tiles = M->across * M->down;
 	memset(named, 0, tiles);
 	uint64_t reads = 0;
-	for (unsigned budget = (H->vramMask + 1) / 4; budget >= CORE_PIXELS && !last; budget -= CORE_PIXELS) {
+	for (unsigned budget = (H->vramMask + 1) / 4; budget >= CORE_ENTRY && !last; budget -= CORE_ENTRY) {
 		uint32_t control = taRegion(H, region);
 		uint32_t pointer = (slot < 4 || type2) && !taRegionOthers(C, region, control) ? taRegion(H, region + 4 + 4 * slot) : 0x80000000;
 		region += type2 ? 24 : 20;
 		last = (control & 0x80000000) && !taRegionMore(H, C, &region);
-		reads += CORE_PIXELS;
+		reads += CORE_ENTRY;
 		if (pointer & 0x80000000) {
 			continue;
 		}
@@ -2550,7 +2556,7 @@ static void hollyScene(struct Holly* H, struct HollyCore* C, struct HollyScene* 
 	unsigned most[2] = { 0, 0 };
 	S->count = S->vertexCount = 0;
 	hollyRegions(H, C);
-	for (unsigned budget = (H->vramMask + 1) / 4; budget >= CORE_PIXELS; budget -= CORE_PIXELS) {
+	for (unsigned budget = (H->vramMask + 1) / 4; budget >= CORE_ENTRY; budget -= CORE_ENTRY) {
 		uint32_t control = taRegion(H, region), translucent = taRegion(H, region + 12);
 		if (taRegionOthers(C, region, control)) {
 			region += type2 ? 24 : 20;

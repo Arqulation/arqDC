@@ -483,6 +483,49 @@ static void testG2Dma(struct Holly* H) {
 	CHECK("G2: the system's", sbRead(H, SB_ADSTAGD + 0x14), 0x0C010400);
 }
 
+// A region array of 640 by 480 in eight passes, column by column: every tile is drawn, and a scene has them all
+static void testRegions(struct Holly* H) {
+	enum { REGION = 0x100000, FRAME = 0x200000, ACROSS = 20, DOWN = 15, PASSES = 8 };
+	now = 0;
+	hollyReset(H);
+	uint32_t a = REGION;
+	for (unsigned i = 0; i < ACROSS * DOWN * PASSES; ++i) {
+		unsigned pass = i % PASSES, x = i / PASSES / DOWN, y = i / PASSES % DOWN;
+		uint32_t entry[6] = { x << 2 | y << 8 | (pass ? 0x40000000 : 0) | (pass < PASSES - 1 ? 0x10000000 : 0),
+		                      0x80000000, 0x80000000, 0x80000000, 0x80000000, 0x80000000 };
+		entry[0] |= i == ACROSS * DOWN * PASSES - 1 ? 0x80000000 : 0;
+		for (unsigned w = 0; w < 6; ++w, a += 4) {
+			memcpy(H->vram + hollyVram32(a), &entry[w], 4);
+		}
+	}
+	hollyPvrWrite(H, PVR_FPU_PARAM_CFG, 0x0027DF77);
+	hollyPvrWrite(H, PVR_REGION_BASE, REGION);
+	hollyPvrWrite(H, PVR_FB_W_CTRL, 1);
+	hollyPvrWrite(H, PVR_FB_W_LINESTRIDE, 640 * 2 / 8);
+	hollyPvrWrite(H, PVR_FB_W_SOF1, FRAME);
+	hollyPvrWrite(H, PVR_FB_X_CLIP, 639 << 16);
+	hollyPvrWrite(H, PVR_FB_Y_CLIP, 479 << 16);
+	hollyPvrWrite(H, PVR_SCALER_CTL, 0x400);
+	for (uint32_t i = 0; i < 640 * 480 * 2; ++i) {
+		H->vram[hollyVram32(FRAME + i)] = 0xFF;
+	}
+	hollyRender(H, &core);
+	unsigned undrawn = 0;
+	for (uint32_t i = 0; i < 640 * 480 * 2; i += 2) {
+		undrawn += H->vram[hollyVram32(FRAME + i)] == 0xFF;
+	}
+	CHECK("eight passes: every pixel drawn", undrawn, 0);
+	struct HollyScene scene = { 0 };
+	hollyScene(H, &core, &scene);
+	CHECK("eight passes: the scene's width", scene.width, 640);
+	CHECK("eight passes: its height", scene.height, 480);
+	free(scene.polys);
+	free(scene.vertices);
+	free(scene.seen);
+	free(scene.order);
+	free(scene.spare);
+}
+
 int main(void) {
 	struct Holly* H = calloc(1, sizeof(*H));
 	if (!H) {
@@ -497,6 +540,7 @@ int main(void) {
 	testDma(H);
 	testGdDma(H);
 	testG2Dma(H);
+	testRegions(H);
 	printf("hollytest: %d checks, %d failed\n", checks, failures);
 	free(H);
 	return failures != 0;
