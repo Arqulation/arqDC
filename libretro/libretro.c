@@ -257,12 +257,15 @@ static void readOptions(void) {
 	static const struct OptionChoice sockets[] = { { "VMU", MAPLE_VMU }, { "Vibration Pack", MAPLE_VIBRATION }, { "Empty", MAPLE_EMPTY } };
 	vmuPlace = (unsigned) optionChoice(environ_cb, "arq_dc_vmu_screen", places, 6, VMU_SCREEN_OFF);
 	vmuSize = (unsigned) optionChoice(environ_cb, "arq_dc_vmu_screen_size", sizes, 3, VMU_SCREEN_MEDIUM);
+	// (names that last: optionValue keeps their addresses)
+	static const char* const socketKeys[MAPLE_PORTS][MAPLE_SOCKETS] = {
+		{ "arq_dc_socket_A1", "arq_dc_socket_A2" }, { "arq_dc_socket_B1", "arq_dc_socket_B2" },
+		{ "arq_dc_socket_C1", "arq_dc_socket_C2" }, { "arq_dc_socket_D1", "arq_dc_socket_D2" },
+	};
 	// (an arcade board's controls have no sockets)
 	for (unsigned port = 0; port < MAPLE_PORTS && !arcadeLoaded(); ++port) {
 		for (unsigned socket = 0; socket < MAPLE_SOCKETS; ++socket) {
-			char key[32];
-			snprintf(key, sizeof(key), "arq_dc_socket_%c%u", 'A' + port, socket + 1);
-			unsigned device = (unsigned) optionChoice(environ_cb, key, sockets, 3, socket ? MAPLE_VIBRATION : MAPLE_VMU);
+			unsigned device = (unsigned) optionChoice(environ_cb, socketKeys[port][socket], sockets, 3, socket ? MAPLE_VIBRATION : MAPLE_VMU);
 			if (device != dc->maple.port[port].socket[socket].device) {
 				vmuSave(dc, true);
 				dcSetSocket(dc, port, socket, device);
