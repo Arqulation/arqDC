@@ -16,8 +16,8 @@
 // came from is written.
 //
 // Left for later (docs/PLAN.md): the translucent modifier volumes, see-through pixels sorted one by one
-// (here it's by polygon), the secondary accumulation buffer, region arrays that draw a tile in
-// more than one pass, and the shown frame buffer written back to video RAM for the CPU to read.
+// (here it's by polygon), region arrays that draw a tile in more than one pass, and the shown frame
+// buffer written back to video RAM for the CPU to read.
 
 #pragma once
 
