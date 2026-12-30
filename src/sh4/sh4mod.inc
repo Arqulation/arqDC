@@ -474,7 +474,7 @@ static bool sh4ModuleWrite(struct SH4* S, uint32_t a, unsigned size, uint32_t v)
 			sh4RefreshSync(S);
 			if (a == 0xFF80001C) {
 				uint16_t flags = SH4_RTCSR_CMF | SH4_RTCSR_OVF;
-				S->rtcsr = (uint16_t) (sh4ClearOnly(S->rtcsr, v, flags) | (v & 0xFF & ~flags));
+				S->rtcsr = (uint16_t) (sh4ClearOnly(S->rtcsr & flags, v, flags) | (v & 0xFF & ~flags));
 			} else if (a == 0xFF800020) {
 				S->rtcnt = (uint16_t) (v & 0xFF);
 			} else {
@@ -574,7 +574,7 @@ static bool sh4ModuleWrite(struct SH4* S, uint32_t a, unsigned size, uint32_t v)
 		case 0x4: S->dar[n] = v; return true;
 		case 0x8: S->dmatcr[n] = v & 0xFFFFFF; return true;
 		case 0xC:
-			S->chcr[n] = sh4ClearOnly(S->chcr[n], v, 2) | (v & ~2u);  // TE can only be cleared
+			S->chcr[n] = sh4ClearOnly(S->chcr[n] & 2, v, 2) | (v & ~2u);  // TE can only be cleared
 			sh4UpdateInterrupts(S);
 			return true;
 		}
@@ -597,7 +597,7 @@ static bool sh4ModuleWrite(struct SH4* S, uint32_t a, unsigned size, uint32_t v)
 			// UNIE, CKEG and TPSC; and channel 2's ICPE
 			uint16_t flags = SH4_TCR_UNF | (n == 2 ? SH4_TCR_ICPF : 0), bits = n == 2 ? 0xFF : 0x3F;
 			uint16_t old = t->tcr;
-			t->tcr = (uint16_t) (sh4ClearOnly(old, v, flags) | (v & bits));
+			t->tcr = (uint16_t) (sh4ClearOnly(old & flags, v, flags) | (v & bits));
 			if ((old ^ t->tcr) & 7) {
 				t->since = S->cycles;  // a new count clock counts from here
 			}

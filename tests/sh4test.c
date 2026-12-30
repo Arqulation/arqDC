@@ -726,6 +726,19 @@ static void testModules(void) {
 	CHECK("woken by TUNI0", cpu.intevt, 0x400);
 	CHECK("at the underflow", cpu.cycles - start >= 1000 * 256 && cpu.cycles - start < 1000 * 256 + 8, 1);
 
+	// a control register's bits are cleared as well as set, though its flags are only ever cleared:
+	// TCR (12.2.6), RTCSR (13.2.11) and CHCR (14.2.4)
+	fresh();
+	sh4Wr16(&cpu, 0xFFD80010, SH4_TCR_UNIE | 2);
+	sh4Wr16(&cpu, 0xFFD80010, 0);
+	CHECK("TCR0's UNIE and TPSC cleared", sh4Rd16(&cpu, 0xFFD80010), 0);
+	sh4Wr16(&cpu, 0xFF80001C, 0xA54A);  // CMIE and CKS
+	sh4Wr16(&cpu, 0xFF80001C, 0xA500);
+	CHECK("RTCSR's CMIE and CKS cleared", sh4Rd16(&cpu, 0xFF80001C), 0);
+	sh4Wr32(&cpu, 0xFFA0000C, 0x5440);  // DM, SM and RS, without DE
+	sh4Wr32(&cpu, 0xFFA0000C, 0);
+	CHECK("CHCR0's modes cleared", sh4Rd32(&cpu, 0xFFA0000C), 0);
+
 	// FRQCR H'0E13: the bus at a third of the CPU's clock, the peripherals at a sixth (table 10.4)
 	fresh();
 	sh4Wr16(&cpu, 0xFFC00000, 0x0E13);
