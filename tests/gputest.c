@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 // gputest: the GPU renderer's textures as it keeps them between renders, without a GPU: what a render finds
-// again, what is let go, and that a scene can't take memory without end. (It takes src/gpu/gpu.c whole.)
+// again, what is let go, and that a scene can't take memory without end, in textures or special programs. (It takes src/gpu/gpu.c whole.)
 
 #include "gpu/gpu.c"
 
@@ -78,6 +78,15 @@ int main(void) {
 	next(G);
 	CHECK("the scene after it", use(G, dc, 0, 100, 0), 100);
 
+	// special programs: up to the limit, the same one once, and no more after it
+	uint32_t may = 0;
+	for (uint32_t i = 0; i < 2 * BUILDS; ++i) {
+		may += built(G, false, 1, (const uint32_t[3]) { i, 0, 1 });
+	}
+	CHECK("special programs", may, BUILDS);
+	CHECK("one of them again", built(G, false, 1, (const uint32_t[3]) { 5, 0, 1 }), 1);
+	CHECK("a new one", built(G, true, 1, (const uint32_t[3]) { 5, 0, 1 }), 0);
+	CHECK("asked for", G->builder.count, BUILDS);
 	printf("gputest: %d checks, %d failed\n", checks, failures);
 	return failures != 0;
 }

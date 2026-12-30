@@ -230,8 +230,10 @@ struct Job {
 // (one that is drawn and one behind it)
 enum { JOBS = 2 };
 
-// The programs asked of the thread that builds them (building()), in order, and how many it has done
-enum { BUILDS = 1024 };
+// The special programs asked for, in order, and how many of them the thread that builds them (building())
+// has done. No more than BUILDS: a driver keeps some megabytes for each, and a broken scene's polygons can
+// ask for thousands. The others' draws keep to the general programs.
+enum { BUILDS = 512 };
 struct Wanted {
 	bool fast;
 	uint8_t variant;
@@ -612,25 +614,29 @@ static void* building(void* user) {
 	return NULL;
 }
 
-// Whether the builder has done with a program (asked for now if it wasn't), or can't be asked
+// Whether the drawing's device may make a special program: the builder has done with it (asked for now if
+// it wasn't) or can't be asked, and it is one of the BUILDS
 static bool built(struct Gpu* G, bool fast, uint8_t variant, const uint32_t specs[3]) {
 	struct Builder* U = &G->builder;
-	if (!U->on) {
-		return true;
+	if (U->on) {
+		pthread_mutex_lock(&U->lock);
 	}
-	pthread_mutex_lock(&U->lock);
 	uint32_t i = U->count;
 	while (i > 0 && !(U->wanted[i - 1].variant == variant && U->wanted[i - 1].fast == fast && !memcmp(U->wanted[i - 1].specs, specs, sizeof(U->wanted[0].specs)))) {
 		--i;
 	}
-	bool done = i ? U->wanted[i - 1].done || U->failed : U->failed || U->count == BUILDS;
-	if (!i && !done) {
-		struct Wanted* W = &U->wanted[U->count++];
-		*W = (struct Wanted) { fast, variant, false, { specs[0], specs[1], specs[2] } };
-		pthread_cond_signal(&U->changed);
+	if (!i && U->count < BUILDS) {
+		U->wanted[U->count++] = (struct Wanted) { fast, variant, false, { specs[0], specs[1], specs[2] } };
+		i = U->count;
+		if (U->on) {
+			pthread_cond_signal(&U->changed);
+		}
 	}
-	pthread_mutex_unlock(&U->lock);
-	return done;
+	bool may = i && (!U->on || U->failed || U->wanted[i - 1].done);
+	if (U->on) {
+		pthread_mutex_unlock(&U->lock);
+	}
+	return may;
 }
 
 void gpuBuildBeside(struct Gpu* G, const struct GfxHost* host) {
@@ -643,7 +649,7 @@ void gpuBuildBeside(struct Gpu* G, const struct GfxHost* host) {
 	pthread_cond_init(&U->changed, NULL);
 	// the general programs first, which draw until the special ones are there
 	for (unsigned v = 0; v < GPU_VARIANTS; ++v) {
-		if (G->polygons[v]) {
+		if (G->polygons[v] && U->count < BUILDS) {
 			U->wanted[U->count++] = (struct Wanted) { G->wantShading, (uint8_t) v, false, { 0 } };
 		}
 	}
