@@ -2047,7 +2047,7 @@ bool gpuShow(struct Gpu* G, struct DC* dc, GfxTexture* target) {
 			F = f;
 		}
 	}
-	if (F && !dcFramebufferWrittenSince(dc, F->render)) {
+	if (F && !dcBlanked(dc) && !dcFramebufferWrittenSince(dc, F->render)) {
 		// the frame buffer's pixels from the render's: halved across, and a line every factor over 0x400
 		int from[4] = { 0, 0, (int) (width * F->across) * s, (int) ((uint64_t) height * F->factor / 0x400) * s };
 		from[2] = from[2] < F->picture->width ? from[2] : F->picture->width;
@@ -2059,7 +2059,7 @@ bool gpuShow(struct Gpu* G, struct DC* dc, GfxTexture* target) {
 		}
 		return (G->showLater ? showHeld : showPicture)(G, F->picture, target, to, from);
 	}
-	// the frame buffer as it is in video RAM
+	// the frame buffer as it is in video RAM, or the border's colour with the picture blanked
 	G->held = NULL;
 	uint32_t* p = pixels(G, (size_t) width * height);
 	return p && dcFramebuffer(dc, p, &width, &height) && gpuPixels(G, target, p, width, height, width, to);

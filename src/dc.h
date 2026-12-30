@@ -368,6 +368,9 @@ enum { DC_SHOT_MAX = 1024 * 1024 };
 // pixels NULL: only the size. dcFramebufferSpan() says where a field's lines are: the 32-bit path offsets
 // from FB_R_SOF1's start (field 0) or FB_R_SOF2's (1) to past its last line.
 bool dcFramebuffer(struct DC* dc, uint32_t* pixels, unsigned* width, unsigned* height);
+// Whether VO_CONTROL blanks the picture (blank_video), as a game does while it changes the mode or clears the
+// frame buffer: the output is then the border's colour all over, and dcFramebuffer() gives that.
+bool dcBlanked(const struct DC* dc);
 void dcFramebufferSpan(const struct DC* dc, unsigned field, uint32_t* first, uint32_t* end);
 // A renderer of the frontend's in place of the CPU's (src/gpu draws on the GPU): at each STARTRENDER the
 // machine sets dc->scene up (holly.h's struct HollyScene) and calls draw, and draws the render on the CPU

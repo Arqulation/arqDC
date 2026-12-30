@@ -2201,6 +2201,10 @@ size_t dcTakeAudio(struct DC* dc, int16_t* lr, size_t max) {
 // bytes, 3: RGB 888 in 4), bits 4-6 what fills a 16-bit format's low bits. FB_R_SIZE: the line's 32-bit
 // words less 1 (bits 0-9), the lines less 1 (10-19), and the words from a line's end to the next one's
 // start plus 1 (20-29). (KallistiOS's video.c sets them this way.)
+bool dcBlanked(const struct DC* dc) {
+	return HOLLY_PVR(&dc->holly, PVR_VO_CONTROL) & 8;
+}
+
 bool dcFramebuffer(struct DC* dc, uint32_t* pixels, unsigned* width, unsigned* height) {
 	const struct Holly* H = &dc->holly;
 	uint32_t control = HOLLY_PVR(H, PVR_FB_R_CTRL), size = HOLLY_PVR(H, PVR_FB_R_SIZE);
@@ -2215,6 +2219,13 @@ bool dcFramebuffer(struct DC* dc, uint32_t* pixels, unsigned* width, unsigned* h
 		return false;
 	}
 	if (!pixels) {
+		return true;
+	}
+	if (dcBlanked(dc)) {
+		uint32_t border = HOLLY_PVR(H, PVR_VO_BORDER_COL) & 0xFFFFFF;
+		for (size_t i = 0; i < (size_t) w * h; ++i) {
+			pixels[i] = border;
+		}
 		return true;
 	}
 	uint32_t stride = (words + (skip ? skip - 1 : 0)) * 4;

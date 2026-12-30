@@ -12,9 +12,10 @@
 
 // The PVR registers used, by their offsets (System Architecture manual)
 enum {
-	PVR_FB_W_CTRL = 0x048, PVR_FB_W_LINESTRIDE = 0x04C, PVR_FB_R_SOF1 = 0x050, PVR_FB_R_SOF2 = 0x054,
+	PVR_VO_BORDER_COL = 0x040, PVR_FB_R_CTRL = 0x044, PVR_FB_W_CTRL = 0x048, PVR_FB_W_LINESTRIDE = 0x04C,
+	PVR_FB_R_SOF1 = 0x050, PVR_FB_R_SOF2 = 0x054,
 	PVR_FB_R_SIZE = 0x05C, PVR_FB_W_SOF1 = 0x060, PVR_FB_X_CLIP = 0x068, PVR_FB_Y_CLIP = 0x06C,
-	PVR_SPG_CONTROL = 0x0D0, PVR_SCALER_CTL = 0x0F4,
+	PVR_SPG_CONTROL = 0x0D0, PVR_VO_CONTROL = 0x0E8, PVR_SCALER_CTL = 0x0F4,
 };
 
 static int checks, failures;
@@ -77,6 +78,26 @@ static void testScreen(struct DC* dc, bool interlaced) {
 	}
 }
 
+// VO_CONTROL's blank_video hides the frame buffer behind the border's colour
+static void testBlank(struct DC* dc) {
+	static uint32_t pixels[640 * 480];
+	uint32_t* pvr = dc->holly.pvr;
+	unsigned width = 0, height = 0;
+	screenAt(dc, 0x200000, true);
+	pvr[PVR_FB_R_CTRL / 4] = 1 << 2 | 1;
+	memset(dc->holly.vram, 0xFF, 0x800000);
+	pvr[PVR_VO_BORDER_COL / 4] = 0x123456;
+	pvr[PVR_VO_CONTROL / 4] = 0x160000;
+	CHECK("the output is on", dcFramebuffer(dc, pixels, &width, &height), 1);
+	CHECK("and shows the frame buffer", pixels[1234], 0xF8FCF8);
+	pvr[PVR_VO_CONTROL / 4] = 0x160008;
+	CHECK("blanked, it is still on", dcFramebuffer(dc, pixels, &width, &height), 1);
+	CHECK("as wide", width, 640);
+	CHECK("as high", height, 480);
+	CHECK("its first pixel the border's", pixels[0], 0x123456);
+	CHECK("and its last", pixels[640 * 480 - 1], 0x123456);
+}
+
 int main(void) {
 	struct DC* dc = dcCreate();
 	if (!dc) {
@@ -84,6 +105,7 @@ int main(void) {
 	}
 	testScreen(dc, false);
 	testScreen(dc, true);
+	testBlank(dc);
 	printf("screentest: %d checks, %d failed\n", checks, failures);
 	dcDestroy(dc);
 	return failures != 0;
