@@ -26,6 +26,9 @@ static struct HollyCore core;
 #define HOLLY_RENDER(H) hollyRender(H, &core)
 #define HOLLY_GD_DMA(H) ((void) 0)
 #define HOLLY_G2_DMA(H, c) ((void) (c), 0u)
+// The words of video RAM Holly said it wrote
+static uint8_t told[0x800000 / 4];
+#define HOLLY_VRAM_WRITTEN(H, at) (told[(at) / 4] = 1)
 #include "holly/holly.inc"
 
 static int checks, failures;
@@ -446,6 +449,35 @@ static void testFormatsAndScaler(void) {
 	reg(PVR_FB_X_CLIP, (WIDTH - 1) << 16);
 }
 
+// A renderer on the GPU and the tile accelerator's runs go by what a write says it wrote: every word of
+// video RAM a render changes is among it, in every format, by either path, from the middle of a word too
+static void testRenderTold(void) {
+	uint32_t white[5 * 2];
+	memset(white, 0xFF, sizeof(white));
+	reg(PVR_SCALER_CTL, 0x400);
+	reg(PVR_FB_W_LINESTRIDE, 40 / 8);
+	reg(PVR_FB_X_CLIP, 4u << 16);
+	reg(PVR_FB_Y_CLIP, 1u << 16);
+	for (unsigned format = 0; format < 7; ++format) {
+		for (unsigned path = 0; path < 2; ++path) {
+			memset(H->vram, 0, sizeof(H->vram));
+			memset(told, 0, sizeof(told));
+			reg(PVR_FB_W_CTRL, format);
+			reg(PVR_FB_W_SOF1, path << 24 | 0x1002);
+			hollyWriteRender(H, &core, white, 5, 2);
+			unsigned changed = 0, untold = 0;
+			for (uint32_t i = 0; i < H->vramMask / 4; ++i) {
+				uint32_t word;
+				memcpy(&word, H->vram + 4 * (size_t) i, 4);
+				changed += word != 0;
+				untold += word != 0 && !told[i];
+			}
+			CHECK("words written", changed != 0, 1);
+			CHECK("words written and not told", untold, 0);
+		}
+	}
+}
+
 static void testBlocksAndLimits(void) {
 	// twenty strips in tile 0: more than a block of 16 words holds, so the list links into another
 	begin(0xFF000000);
@@ -519,6 +551,7 @@ int main(void) {
 	testShadow();
 	testFog();
 	testFormatsAndScaler();
+	testRenderTold();
 	testBlocksAndLimits();
 	testMultipass();
 	printf("coretest: %d checks, %d failed\n", checks, failures);
