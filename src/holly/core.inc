@@ -766,6 +766,9 @@ static void coreTexelRow(const struct Holly* H, const struct CoreTexture* T, con
 	unsigned format = (tcw >> 27) & 7, w = T->w >> T->level, h = T->h >> T->level, size = coreBits(w);
 	bool mip = (tcw & 0x80000000) && (format >= 5 || !(tcw & 0x04000000)), vq = tcw & 0x40000000;
 	uint32_t at[CORE_TILE], t[CORE_TILE];
+	if (!n) {
+		return;  // (never: it tells the compiler the rows below have texels)
+	}
 	w = w ? w : 1;
 	h = h ? h : 1;
 	if (format == 4 || (vq && (w == 1 || format == 3 || format >= 5)) || (format == 3 && (tcw & 0x04000000) && w == 1)) {
