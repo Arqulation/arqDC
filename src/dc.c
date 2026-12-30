@@ -1537,7 +1537,11 @@ bool dcStateLoad(struct DC* dc, const void* data, size_t size) {
 	}
 	struct DCStateClocks clocks;
 	memcpy(&clocks, p + sizeof(dcStateTag) + sizeof(struct SH4), sizeof(clocks));
-	if (clocks.system != dc->system) {
+	// (the video RAM's size is the system's. It isn't there in a state of a build with another layout, such as a
+	// 64-bit one's in a 32-bit one. All is checked before the machine changes)
+	uint32_t vramMask;
+	memcpy(&vramMask, p + sizeof(dcStateTag) + sizeof(struct SH4) + sizeof(clocks) + offsetof(struct Holly, vramMask), sizeof(vramMask));
+	if (clocks.system != dc->system || vramMask != dc->holly.vramMask) {
 		return false;
 	}
 	dcSoundSync(dc);
@@ -1553,10 +1557,6 @@ bool dcStateLoad(struct DC* dc, const void* data, size_t size) {
 	dc->limit = clocks.limit;
 	dc->nextEvent = clocks.nextEvent;
 	dc->resetPending = clocks.resetPending;
-	// (the video RAM's size is the system's, as it was saved)
-	if (((const struct Holly*) p)->vramMask != dc->holly.vramMask) {
-		return false;
-	}
 	dcTakeHolly(dc, p);
 	p += dcHollyStateSize(dc);
 	// the AICA's trace stays the runner's, its ARM's instructions are decoded again, and its ARM's

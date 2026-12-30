@@ -5,6 +5,7 @@
 // drawntest: a render to the screen that is only on the GPU (dc.h's dcDrawn()) reaches video RAM when the
 // console reads or writes there and not before, once, and again after a state from before it.
 
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -186,6 +187,14 @@ int main(void) {
 	CHECK("a state after a write loads", dcStateLoad(dc, state, dcStateSize(dc)), 1);
 	CHECK("what was written over stays so", dcDrawnOverSince(dc, OTHER, OTHER_END, other), 1);
 	CHECK("and the one drawn after it good", dcDrawnOverSince(dc, FIRST, END, render), 0);
+
+	// a state of another layout (its video RAM's size isn't where it should be) is refused, and changes nothing
+	uint32_t pc = dc->cpu.regs.pc, wrong = 0x12345;
+	uint8_t* cpu = (uint8_t*) state + 8;
+	memset(cpu, 0xA5, sizeof(dc->cpu));
+	memcpy(cpu + sizeof(dc->cpu) + 32 + offsetof(struct Holly, vramMask), &wrong, sizeof(wrong));
+	CHECK("another layout's state is refused", dcStateLoad(dc, state, dcStateSize(dc)), 0);
+	CHECK("and the machine is as it was", dc->cpu.regs.pc, pc);
 
 	printf("drawntest: %d checks, %d failed\n", checks, failures);
 	free(state);
