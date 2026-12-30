@@ -36,6 +36,15 @@ void jitSyncPc(struct DC* dc) {
 	(void) dc;
 }
 
+void jitStateLoaded(struct DC* dc) {
+	(void) dc;
+}
+
+uint32_t jitFaultKey(struct DC* dc) {
+	(void) dc;
+	return 0;
+}
+
 void jitTlbChanged(struct DC* dc) {
 	(void) dc;
 }
