@@ -189,3 +189,9 @@ A render to the screen that is only on the GPU: video RAM gets it at the console
 there, with the registers it was drawn with, and once; and again after a state from before that, but not
 after one from since. A state made to be loaded later has the picture. It needs nothing outside the
 repository.
+
+## elantest
+
+What the NAOMI 2's Elan hands the tile accelerator for a model's textured triangle, with the Shadow and
+Volume bits the model's, the shape's, both or neither: the parameters' size, the object list's entry and
+where each corner is.

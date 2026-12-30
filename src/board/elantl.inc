@@ -669,11 +669,11 @@ static void elanTlPolygon(struct DC* dc, uint32_t at, const uint32_t* w, unsigne
 		elanVolume(dc, &T, at, size, count, isp & ~0x60000000u, pcw & 0x40 ? isp & 0x60000000 : 0);
 		return;
 	}
-	// two volumes where it has them and is in a shadow (the model's shadow bit turns it round); the
+	// two volumes where it has them and is in a shadow (the model's bits for both turn them round); the
 	// model's TSP bits turned round; the culling the other way round in a model drawn anticlockwise, and
 	// with a projection that doesn't mirror
 	bool shadow = ((pcw >> 7) & 1) ^ (E->inModel ? (E->modelPcw >> 7) & 1 : 0);
-	T.volumes = shadow && (pcw & 0x40);
+	T.volumes = shadow && ((pcw ^ (E->inModel ? E->modelPcw : 0)) & 0x40);
 	T.textured = (pcw & 8) && T.flags != ELAN_VTX_V && T.flags != ELAN_VTX_VR;
 	T.offset = pcw & 4;
 	if (T.flags == ELAN_VTX_VUB) {
