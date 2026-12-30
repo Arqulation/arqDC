@@ -216,6 +216,7 @@ static void renderThreadsEnd(struct DC* dc) {
 	for (unsigned i = 0; i <= DC_RENDER_THREADS; ++i) {
 		if (R->core[i]) {
 			free(R->core[i]->polys);
+			free(R->core[i]->found);
 			free(R->core[i]);
 		}
 	}

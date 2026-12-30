@@ -1277,10 +1277,34 @@ static void coreDepth(struct Holly* H, struct HollyCore* C, const struct CoreTil
 	}
 }
 
+// One row of a polygon in the tile, from the first pixel it covers there: which are in front of the depth buffer too,
+// and its Z at each
+struct CoreFound {
+	uint32_t poly;
+	uint16_t pixel, count;
+	uint32_t in[CORE_TILE];
+	float z[CORE_TILE];
+};
+
+// Room for that many rows; false where there's no memory for them
+static bool coreFoundRoom(struct HollyCore* C, uint32_t rows) {
+	if (rows > C->foundRoom) {
+		struct CoreFound* found = realloc(C->found, 2 * rows * sizeof(*found));
+		if (!found) {
+			return false;
+		}
+		C->found = found;
+		C->foundRoom = 2 * rows;
+	}
+	return true;
+}
+
 // The translucent list sorted for each pixel: chunks of ISP_FEED_CFG's cache size (in vertices, three
 // a triangle and four a quad), each drawn in layers from the back: a layer takes, in each pixel, the
 // farthest polygon (lowest Z; of two the same, the one that came first) behind none drawn yet and not
 // behind the depth buffer.
+// Nothing here writes the depth buffer, so a polygon's pixels in front of it are the same in every layer: they are found
+// once a chunk, and a row is let go when all of its pixels have been drawn.
 static void coreAutoSort(struct Holly* H, struct HollyCore* C, const struct CoreTile* T, uint32_t first, uint32_t last, uint32_t volumesFirst, uint32_t volumesLast) {
 	unsigned cache = (HOLLY_PVR(H, PVR_ISP_FEED_CFG) >> 14) & 0x3FF;
 	cache = cache < 32 ? 32 : cache;
@@ -1298,38 +1322,63 @@ static void coreAutoSort(struct Holly* H, struct HollyCore* C, const struct Core
 			C->lastZ[pixel] = -1.0f / 0.0f;
 			C->lastPoly[pixel] = 0;
 		}
+		uint32_t rows = 0;
+		for (uint32_t i = start; i < end; ++i) {
+			const struct HollyCorePoly* P = &C->polys[i];
+			int span[4];
+			if (!coreSpan(P, T->tx, T->ty, T->isp, span) || !coreFoundRoom(C, rows + CORE_TILE)) {
+				continue;
+			}
+			for (int y = span[1]; y <= span[3]; ++y) {
+				struct CoreFound* F = &C->found[rows];
+				unsigned left = 0, n = coreRow(P, T, span, y, &left, F->in, F->z);
+				uint32_t some = 0;
+				F->poly = i;
+				F->pixel = (uint16_t) (y * CORE_TILE + left);
+				F->count = (uint16_t) n;
+				coreCompareRow(6, F->z, C->depth + F->pixel, n, F->in);
+				for (unsigned x = 0; x < n; ++x) {
+					some |= F->in[x];
+				}
+				rows += some;
+			}
+		}
 		for (;;) {
 			bool any = false;
 			for (unsigned pixel = 0; pixel < CORE_PIXELS; ++pixel) {
 				C->layerPoly[pixel] = HOLLY_TA_NONE;
 			}
-			for (uint32_t i = start; i < end; ++i) {
-				const struct HollyCorePoly* P = &C->polys[i];
-				int span[4];
-				if (!coreSpan(P, T->tx, T->ty, T->isp, span)) {
-					continue;
+			uint32_t kept = 0;
+			for (uint32_t k = 0; k < rows; ++k) {
+				const struct CoreFound* F = &C->found[k];
+				uint32_t const i = F->poly;
+				unsigned const n = F->count, pixel = F->pixel;
+				const uint32_t* restrict in = F->in;
+				const float* restrict z = F->z;
+				const float* restrict lastZ = C->lastZ + pixel;
+				const uint32_t* restrict lastPoly = C->lastPoly + pixel;
+				float* restrict layerZ = C->layerZ + pixel;
+				uint32_t* restrict layerPoly = C->layerPoly + pixel;
+				uint32_t some = 0, left = 0;
+				for (unsigned x = 0; x < n; ++x) {
+					// after the last layer's, and before this layer's so far
+					uint32_t after = (uint32_t) (z[x] > lastZ[x]) | ((uint32_t) (z[x] == lastZ[x]) & (uint32_t) (i > lastPoly[x]));
+					uint32_t before = (uint32_t) (layerPoly[x] == HOLLY_TA_NONE) | (uint32_t) (z[x] < layerZ[x]);
+					uint32_t take = in[x] & after & before;
+					layerZ[x] = take ? z[x] : layerZ[x];
+					layerPoly[x] = take ? i : layerPoly[x];
+					some |= take;
+					left |= in[x] & after;
 				}
-				for (int y = span[1]; y <= span[3]; ++y) {
-					uint32_t in[CORE_TILE], some = 0;
-					float z[CORE_TILE];
-					unsigned left = 0, n = coreRow(P, T, span, y, &left, in, z), pixel = y * CORE_TILE + left;
-					const float* restrict lastZ = C->lastZ + pixel;
-					const uint32_t* restrict lastPoly = C->lastPoly + pixel;
-					float* restrict layerZ = C->layerZ + pixel;
-					uint32_t* restrict layerPoly = C->layerPoly + pixel;
-					coreCompareRow(6, z, C->depth + pixel, n, in);
-					for (unsigned x = 0; x < n; ++x) {
-						// after the last layer's, and before this layer's so far
-						uint32_t after = (uint32_t) (z[x] > lastZ[x]) | ((uint32_t) (z[x] == lastZ[x]) & (uint32_t) (i > lastPoly[x]));
-						uint32_t before = (uint32_t) (layerPoly[x] == HOLLY_TA_NONE) | (uint32_t) (z[x] < layerZ[x]);
-						uint32_t take = in[x] & after & before;
-						layerZ[x] = take ? z[x] : layerZ[x];
-						layerPoly[x] = take ? i : layerPoly[x];
-						some |= take;
+				any = any || some;
+				if (left) {
+					if (kept != k) {
+						C->found[kept] = *F;
 					}
-					any = any || some;
+					++kept;
 				}
 			}
+			rows = kept;
 			if (!any) {
 				break;
 			}

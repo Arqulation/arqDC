@@ -159,6 +159,8 @@ struct HollyCore {
 	uint8_t dirty[1024], area[1024], inside[1024];
 	float lastZ[1024], layerZ[1024];
 	uint32_t lastPoly[1024], layerPoly[1024];
+	struct CoreFound* found;  // coreAutoSort()'s rows
+	uint32_t foundRoom;
 	struct HollyCorePoly* polys;
 	uint32_t count, capacity;
 	uint32_t* screen;

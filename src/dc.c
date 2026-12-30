@@ -1091,6 +1091,7 @@ void dcDestroy(struct DC* dc) {
 		free(dc->holly.vramB);
 		renderThreadsEnd(dc);
 		free(dc->core.polys);
+		free(dc->core.found);
 		free(dc->core.screen);
 		free(dc->scene.polys);
 		free(dc->scene.vertices);
