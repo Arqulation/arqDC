@@ -638,6 +638,9 @@ int main(int argc, char** argv) {
 	if (!dc->jit && !noBlocks) {
 		dcSetBlocks(dc, true);
 	}
+	if (getenv("DCRENDER")) {
+		dcSetRenderThreads(dc, (unsigned) atoi(getenv("DCRENDER")));
+	}
 	if (clock) {
 		dcSetClock(dc, strcmp(clock, "now") ? (uint32_t) strtoul(clock, NULL, 0) : dcLocalTime(time(NULL)));
 		dcStampSettings(dc);

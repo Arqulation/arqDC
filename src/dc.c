@@ -96,6 +96,10 @@ static void dcTaStrobe(struct DC* dc, uint32_t r);
 #define HOLLY_TA_STROBE(H, r) dcTaStrobe(DC_OF_HOLLY(H), r)
 #define HOLLY_TA_REGS(H) (DC_OF_HOLLY(H)->taRegs)
 #define HOLLY_VRAM_WRITTEN(H, at) dcVramWritten(DC_OF_HOLLY(H), at)
+// Words that follow each other on the 32-bit path (offsets, in one bank) about to be written, all told at once: false
+// when it isn't so simple, and each has to be
+static inline bool dcVramRowWritten(struct DC* dc, uint32_t first, uint32_t last);
+#define HOLLY_VRAM_ROW_WRITTEN(H, first, last) dcVramRowWritten(DC_OF_HOLLY(H), first, last)
 #define HOLLY_TA_RUNS(H) (&DC_OF_HOLLY(H)->taRuns)
 #define HOLLY_GD_DMA(H) dcGdDma(DC_OF_HOLLY(H))
 static void dcGdDma(struct DC* dc);
@@ -103,6 +107,7 @@ static void dcGdDma(struct DC* dc);
 static uint64_t dcG2Dma(struct DC* dc, unsigned channel);
 #include "holly/holly.inc"
 #include "holly/ta-thread.inc"
+#include "holly/core-thread.inc"
 
 // The video RAM's byte at at (a 64-bit path offset) written: the textures a renderer on the GPU made from
 // its page go, and so does a tile accelerator's run whose lists it is in
@@ -112,6 +117,16 @@ static inline void dcVramWritten(struct DC* dc, uint32_t at) {
 	if (!dc->taThread || dcTaWritten(dc, at)) {
 		hollyTaRunsWritten(&dc->taRuns, at);
 	}
+}
+
+static inline bool dcVramRowWritten(struct DC* dc, uint32_t first, uint32_t last) {
+	if ((dc->taThread && !dcTaRowApart(dc, first, last)) || !hollyTaRunsApart(&dc->taRuns, first, last)) {
+		return false;
+	}
+	for (uint32_t page = hollyVram32(first) >> 12; page <= hollyVram32(last) >> 12; ++page) {
+		dc->core.written[page] = dc->core.renders;
+	}
+	return true;
 }
 #define AICA_NOW(A) (DC_OF_AICA(A)->cpu.cycles)
 #define AICA_HZ DC_CPU_HZ
@@ -1108,7 +1123,9 @@ void dcDestroy(struct DC* dc) {
 		aicaDspJitDestroy(dc->dspJit);
 		free(dc->elanRam);
 		free(dc->holly.vramB);
+		renderThreadsEnd(dc);
 		free(dc->core.polys);
+		free(dc->core.found);
 		free(dc->core.screen);
 		free(dc->scene.polys);
 		free(dc->scene.vertices);
@@ -2105,6 +2122,27 @@ bool dcFramebuffer(struct DC* dc, uint32_t* pixels, unsigned* width, unsigned* h
 	for (unsigned y = 0; y < h; ++y) {
 		uint32_t start = interlaced && (y & 1) ? HOLLY_PVR(H, PVR_FB_R_SOF2) : HOLLY_PVR(H, PVR_FB_R_SOF1);
 		uint32_t line = start + (interlaced ? y / 2 : y) * stride;
+		if (format != 2 && !(line & 3)) {  // whole words of video RAM: one pixel of 32 bits or two of 16
+			uint32_t* out = pixels + y * w;
+			for (uint32_t i = 0; i < words; ++i) {
+				uint32_t v;
+				memcpy(&v, H->vram + hollyVram32((line + 4 * i) & H->vramMask), 4);
+				if (format == 3) {
+					out[i] = v & 0xFFFFFF;
+				} else if (format == 1) {
+					uint32_t low = fill << 16 | (fill & 3) << 8 | fill;
+					out[2 * i] = (v & 0xF800) << 8 | (v & 0x07E0) << 5 | (v & 0x001F) << 3 | low;
+					v >>= 16;
+					out[2 * i + 1] = (v & 0xF800) << 8 | (v & 0x07E0) << 5 | (v & 0x001F) << 3 | low;
+				} else {
+					uint32_t low = fill << 16 | fill << 8 | fill;
+					out[2 * i] = (v & 0x7C00) << 9 | (v & 0x03E0) << 6 | (v & 0x001F) << 3 | low;
+					v >>= 16;
+					out[2 * i + 1] = (v & 0x7C00) << 9 | (v & 0x03E0) << 6 | (v & 0x001F) << 3 | low;
+				}
+			}
+			continue;
+		}
 		for (unsigned x = 0; x < w; ++x) {
 			uint32_t a = line + x * bytes[format], v = 0;
 			for (unsigned i = 0; i < bytes[format]; ++i) {
@@ -2160,7 +2198,9 @@ static void dcRender(struct DC* dc) {
 			return;
 		}
 	}
-	hollyRender(&dc->holly, &dc->core);
+	if (!dcRenderTiles(dc)) {
+		hollyRender(&dc->holly, &dc->core);
+	}
 }
 
 void dcSetRenderer(struct DC* dc, bool (*draw)(void* user, struct DC* dc), void* user) {

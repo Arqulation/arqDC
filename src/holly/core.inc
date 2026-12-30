@@ -172,6 +172,15 @@ static bool coreCulled(const struct Holly* H, uint32_t isp, double det, bool rev
 // each vertex vertexWords long, corners of them (3, or 4 for a quad) at index. reverse: an odd triangle
 // of a strip, which faces the other way. Culled and degenerate polygons aren't set up. The polygon's
 // place in C->polys, or -1.
+static void hollyTextureSpan(const struct Holly* H, uint32_t tcw, uint32_t tsp, uint32_t* first, uint32_t* end);
+
+// With the tiles on threads (hollyRenderTiles()): whether a tile reads video RAM from first to before end (a
+// 32-bit path offset; wide: a 64-bit one) that the render's tiles write
+static inline void coreWatch(struct HollyCore* C, uint32_t first, uint32_t end, bool wide) {
+	const uint32_t* written = C->watched[wide];
+	C->tied = C->tied || (first < written[1] && end > written[0]);
+}
+
 static int coreSetup(struct Holly* H, struct HollyCore* C, uint32_t p, unsigned header, unsigned vertexWords, const unsigned* index, unsigned corners, bool reverse, bool shadow, bool volumes, unsigned list, bool background) {
 	struct HollyCorePoly* P = coreNew(C);
 	if (!P) {
@@ -187,6 +196,16 @@ static int coreSetup(struct Holly* H, struct HollyCore* C, uint32_t p, unsigned 
 	P->volumes = volumes;
 	P->corners = corners;
 	P->cover = 0;
+	if (C->watch) {
+		coreWatch(C, p, p + 4 * (header + vertexWords * (index[corners - 1] + 1)), false);
+		// (the secondary accumulation buffer is kept from tile to tile)
+		C->tied = C->tied || ((P->tsp[0] | P->tsp[1]) & 0x03000000);
+		for (unsigned vol = 0; vol <= (unsigned) volumes && (P->isp & (1u << 25)); ++vol) {
+			uint32_t first, end;
+			hollyTextureSpan(H, P->tcw[vol], P->tsp[vol], &first, &end);
+			coreWatch(C, first, end, true);
+		}
+	}
 	double x[4], y[4], z[3];
 	for (unsigned i = 0; i < corners; ++i) {
 		uint32_t v = p + 4 * (header + vertexWords * index[i]);
@@ -308,6 +327,9 @@ static void coreList(struct Holly* H, struct HollyCore* C, uint32_t pointer, uns
 	for (; C->budget; --C->budget) {
 		uint32_t e = taRead(H, a);
 		unsigned kind = e >> 29;
+		if (C->watch) {
+			coreWatch(C, a, a + 4, false);
+		}
 		if (kind == 7) {
 			// a link to the next block, or the list's end
 			if (e & 0x10000000) {
@@ -342,14 +364,24 @@ static void coreList(struct Holly* H, struct HollyCore* C, uint32_t pointer, uns
 
 // ---- Textures
 
+// A size's power of two (1 to 1024; 0 for 0)
+static inline unsigned coreBits(unsigned size) {
+	return size > 1 ? 31 - (unsigned) __builtin_clz(size) : 0;
+}
+
+// A number's 16 bits put in every other bit
+static inline uint32_t coreSpread(uint32_t v) {
+	v = (v | v << 8) & 0x00FF00FF;
+	v = (v | v << 4) & 0x0F0F0F0F;
+	v = (v | v << 2) & 0x33333333;
+	return (v | v << 1) & 0x55555555;
+}
+
 // A texel's place in a twiddled texture w by h (powers of two): u's and v's bits taken in turn, v's
 // first, as far as the smaller goes; the larger's bits above that.
 static uint32_t coreTwiddle(uint32_t u, uint32_t v, unsigned w, unsigned h) {
-	unsigned small = w < h ? w : h, bits = 0;
-	uint32_t at = 0;
-	for (; (1u << bits) < small; ++bits) {
-		at |= ((v >> bits) & 1) << (2 * bits) | ((u >> bits) & 1) << (2 * bits + 1);
-	}
+	unsigned small = w < h ? w : h, bits = coreBits(small);
+	uint32_t at = coreSpread(v & ((1u << bits) - 1)) | coreSpread(u & ((1u << bits) - 1)) << 1;
 	return at | ((w > h ? u : v) >> bits) << (2 * bits);
 }
 
@@ -446,10 +478,7 @@ static uint32_t coreTexelStored(const struct Holly* H, const struct CoreTexture*
 	uint32_t tcw = T->tcw, base = (tcw & 0x1FFFFF) << 3;
 	unsigned format = (tcw >> 27) & 7, w = T->w >> T->level, h = T->h >> T->level;
 	bool mip = (tcw & 0x80000000) && (format >= 5 || !(tcw & 0x04000000));
-	unsigned size = 0;
-	while ((1u << size) < w) {
-		++size;
-	}
+	unsigned size = coreBits(w);
 	w = w ? w : 1;
 	h = h ? h : 1;
 	if (format == 5 || format == 6) {
@@ -526,60 +555,13 @@ static uint32_t coreTexel(const struct Holly* H, const struct CoreTexture* T, ui
 	return t;
 }
 
-// A texel coordinate brought inside n texels: clamped, flipped (mirrored every other time) or repeated
-static uint32_t coreWrap(int64_t i, uint32_t n, bool clamp, bool flip) {
-	if (clamp) {
-		return i < 0 ? 0 : i >= n ? n - 1 : (uint32_t) i;
-	}
-	uint32_t m = (uint32_t) (i & (2 * n - 1));
-	if (flip) {
-		return m >= n ? 2 * n - 1 - m : m;
-	}
-	return m & (n - 1);
-}
-
-// The texture's colour at (u, v), 0 to 1 across it, from the level picked: point sampled, or bilinear
-// from the four texels around (centred on the texels with HALF_OFFSET's texel bit)
-static uint32_t coreFilter(const struct Holly* H, const struct CoreTexture* T, double u, double v, bool bilinear) {
-	uint32_t w = T->w >> T->level, h = T->h >> T->level;
-	w = w ? w : 1;
-	h = h ? h : 1;
-	bool clampU = T->tsp & (1u << 16), clampV = T->tsp & (1u << 15), flipU = T->tsp & (1u << 18), flipV = T->tsp & (1u << 17);
-	double fu = u * w, fv = v * h;
-	fu = fu > 1e9 ? 1e9 : fu < -1e9 ? -1e9 : fu == fu ? fu : 0;
-	fv = fv > 1e9 ? 1e9 : fv < -1e9 ? -1e9 : fv == fv ? fv : 0;
-	if (!bilinear) {
-		int64_t iu = (int64_t) fu - (fu < (double) (int64_t) fu), iv = (int64_t) fv - (fv < (double) (int64_t) fv);
-		return coreTexel(H, T, coreWrap(iu, w, clampU, flipU), coreWrap(iv, h, clampV, flipV));
-	}
-	if (HOLLY_PVR(H, PVR_HALF_OFFSET) & 4) {
-		fu -= 0.5;
-		fv -= 0.5;
-	}
-	int64_t iu = (int64_t) fu - (fu < (double) (int64_t) fu), iv = (int64_t) fv - (fv < (double) (int64_t) fv);
-	uint32_t wu = (uint32_t) ((fu - (double) iu) * 256), wv = (uint32_t) ((fv - (double) iv) * 256);
-	uint32_t u0 = coreWrap(iu, w, clampU, flipU), u1 = coreWrap(iu + 1, w, clampU, flipU);
-	uint32_t v0 = coreWrap(iv, h, clampV, flipV), v1 = coreWrap(iv + 1, h, clampV, flipV);
-	uint32_t t[4] = { coreTexel(H, T, u0, v0), coreTexel(H, T, u1, v0), coreTexel(H, T, u0, v1), coreTexel(H, T, u1, v1) };
-	uint32_t weight[4] = { (256 - wu) * (256 - wv), wu * (256 - wv), (256 - wu) * wv, wu * wv };
-	uint32_t out = 0;
-	for (unsigned c = 0; c < 32; c += 8) {
-		uint32_t sum = 0;
-		for (unsigned i = 0; i < 4; ++i) {
-			sum += coreChannel(t[i], c) * weight[i];
-		}
-		out |= ((sum + 32768) >> 16) << c;
-	}
-	return out;
-}
-
 // ---- Shading
 
 // The fog table's coefficient for a pixel's Z: Z times FOG_DENSITY (its mantissa in bits 8-15, bit 15
 // 1.0, its exponent in 0-7), held to 1 to 255.9999, picks an entry by its exponent's low three bits and
 // its mantissa's top four; each entry has its coefficient in bits 8-15 and the next's in 0-7, the
 // mantissa's next four bits going between them.
-static uint32_t coreFogTable(const struct Holly* H, double z) {
+static double coreFogScale(const struct Holly* H) {
 	uint32_t density = HOLLY_PVR(H, PVR_FOG_DENSITY);
 	int exponent = (int8_t) (density & 0xFF);
 	double scale = ((density >> 8) & 0xFF) / 128.0;
@@ -589,7 +571,10 @@ static uint32_t coreFogTable(const struct Holly* H, double z) {
 	for (; exponent < 0; ++exponent) {
 		scale /= 2;
 	}
-	double v = z * scale;
+	return scale;
+}
+
+static inline uint32_t coreFogAt(const struct Holly* H, double v) {
 	v = v >= 1 ? v < 255.9999 ? v : 255.9999 : 1;
 	float f = (float) v;
 	uint32_t bits;
@@ -600,133 +585,29 @@ static uint32_t coreFogTable(const struct Holly* H, double z) {
 	return (uint32_t) (here + (next - here) * (int) between / 16);
 }
 
-// A pixel of a polygon, textured and shaded: ARGB. (sx, sy) is where the TSP samples; area: the
-// modifier volumes put the pixel in area 1.
-static uint32_t coreShade(const struct Holly* H, const struct HollyCorePoly* P, double sx, double sy, bool area) {
-	unsigned vol = area && P->volumes;
-	uint32_t isp = P->isp, tsp = P->tsp[vol];
-	bool textured = isp & (1u << 25), offset = textured && (isp & (1u << 24)), gouraud = isp & (1u << 23);
-	double dx = sx - P->x0, dy = sy - P->y0, z = corePlaneAt(&P->z, dx, dy);
-	const struct CorePlane* A = P->attr[vol];
-	uint32_t base, off;
-	if (gouraud) {
-		base = coreArgb(coreByte(corePlaneAt(&A[2], dx, dy) / z), coreByte(corePlaneAt(&A[3], dx, dy) / z), coreByte(corePlaneAt(&A[4], dx, dy) / z), coreByte(corePlaneAt(&A[5], dx, dy) / z));
-		off = offset ? coreArgb(coreByte(corePlaneAt(&A[6], dx, dy) / z), coreByte(corePlaneAt(&A[7], dx, dy) / z), coreByte(corePlaneAt(&A[8], dx, dy) / z), coreByte(corePlaneAt(&A[9], dx, dy) / z)) : 0;
-	} else {
-		base = P->base[vol];
-		off = offset ? P->offset[vol] : 0;
-	}
-	if (!(tsp & (1u << 20))) {
-		base |= 0xFF000000;  // Use Alpha clear: opaque
-	}
-	if (area && P->shadow && !P->volumes) {
-		// intensity volume mode: area 1's colours times FPU_SHAD_SCALE's scale over 256
-		uint32_t scale = HOLLY_PVR(H, PVR_FPU_SHAD_SCALE) & 0xFF;
-		for (unsigned c = 0; c < 24; c += 8) {
-			base = (base & ~(0xFFu << c)) | ((coreChannel(base, c) * scale) >> 8) << c;
-			off = (off & ~(0xFFu << c)) | ((coreChannel(off, c) * scale) >> 8) << c;
-		}
-	}
-	uint32_t colour = base;
-	if (textured) {
-		double u = corePlaneAt(&A[0], dx, dy) / z, v = corePlaneAt(&A[1], dx, dy) / z;
-		struct CoreTexture T = { P->tcw[vol], tsp, 8u << ((tsp >> 3) & 7), 8u << (tsp & 7), 0, P->offset[vol] };
-		unsigned filter = (tsp >> 13) & 3;
-		uint32_t tcw = T.tcw, format = (tcw >> 27) & 7;
-		bool mip = (tcw & 0x80000000) && (format >= 5 || !(tcw & 0x04000000));
-		double fraction = 0;
-		if (mip) {
-			// the level from how far U and V move a pixel across and down, in texels, times the D
-			// adjust (bits 8-11, two bits of fraction)
-			double zx = corePlaneAt(&P->z, dx + 1, dy), zy = corePlaneAt(&P->z, dx, dy + 1);
-			double ux = corePlaneAt(&A[0], dx + 1, dy) / zx - u, vx = corePlaneAt(&A[1], dx + 1, dy) / zx - v;
-			double uy = corePlaneAt(&A[0], dx, dy + 1) / zy - u, vy = corePlaneAt(&A[1], dx, dy + 1) / zy - v;
-			double d = coreAbs(ux) * T.w;
-			d = coreAbs(vx) * T.h > d ? coreAbs(vx) * T.h : d;
-			d = coreAbs(uy) * T.w > d ? coreAbs(uy) * T.w : d;
-			d = coreAbs(vy) * T.h > d ? coreAbs(vy) * T.h : d;
-			d *= ((tsp >> 8) & 15) / 4.0;
-			if (d > 1) {
-				int level = coreLog2(d, &fraction);
-				unsigned most = 0;
-				while ((1u << most) < T.w) {
-					++most;
-				}
-				T.level = (unsigned) level > most ? most : (unsigned) level;
-				fraction = (unsigned) level >= most ? 0 : fraction;
-			}
-		}
-		uint32_t texel;
-		if (filter >= 2 && mip) {
-			// tri-linear: pass A this level's bilinear times 1 less the fraction, pass B the next
-			// level's times the fraction
-			if (filter == 3 && T.level < 10) {
-				++T.level;
-			}
-			texel = coreFilter(H, &T, u, v, true);
-			uint32_t f = (uint32_t) ((filter == 2 ? 1 - fraction : fraction) * 255 + 0.5);
-			for (unsigned c = 0; c < 32; c += 8) {
-				texel = (texel & ~(0xFFu << c)) | coreMul(coreChannel(texel, c), f) << c;
-			}
-		} else {
-			texel = coreFilter(H, &T, u, v, filter != 0);
-		}
-		if (tsp & (1u << 19)) {
-			texel |= 0xFF000000;  // Ignore Texture Alpha
-		}
-		uint32_t ta = texel >> 24, ba = base >> 24, rgb[3];
-		for (unsigned c = 0; c < 3; ++c) {
-			uint32_t t = coreChannel(texel, 8 * c), b = coreChannel(base, 8 * c), o = coreChannel(off, 8 * c);
-			switch ((tsp >> 6) & 3) {
-			case 0: rgb[c] = t + o; break;                                          // decal
-			case 2: rgb[c] = coreMul(t, ta) + coreMul(b, 255 - ta) + o; break;     // decal alpha
-			default: rgb[c] = coreMul(b, t) + o; break;                             // modulate (alpha)
-			}
-			rgb[c] = rgb[c] > 255 ? 255 : rgb[c];
-		}
-		static const uint8_t alphaFrom[4] = { 0, 0, 1, 2 };
-		uint32_t a = alphaFrom[(tsp >> 6) & 3] == 0 ? ta : alphaFrom[(tsp >> 6) & 3] == 1 ? ba : coreMul(ba, ta);
-		colour = coreArgb(a, rgb[2], rgb[1], rgb[0]);
-	}
-	if (tsp & (1u << 21)) {
-		// colour clamp, before the fog: each channel between FOG_CLAMP_MIN's and FOG_CLAMP_MAX's
-		uint32_t lo = HOLLY_PVR(H, PVR_FOG_CLAMP_MIN), hi = HOLLY_PVR(H, PVR_FOG_CLAMP_MAX), out = 0;
-		for (unsigned c = 0; c < 32; c += 8) {
-			uint32_t v = coreChannel(colour, c);
-			v = v < coreChannel(lo, c) ? coreChannel(lo, c) : v;
-			v = v > coreChannel(hi, c) ? coreChannel(hi, c) : v;
-			out |= v << c;
-		}
-		colour = out;
-	}
-	unsigned fog = (tsp >> 22) & 3;
-	if (fog == 0 || (fog == 1 && offset) || fog == 3) {
-		// the fog: by the table, by the vertex's offset alpha, or the table's coefficient as the alpha
-		// with the fog's colour
-		uint32_t f = fog == 1 ? off >> 24 : coreFogTable(H, corePlaneAt(&P->z, dx, dy));
-		uint32_t fc = HOLLY_PVR(H, fog == 1 ? PVR_FOG_COL_VERT : PVR_FOG_COL_RAM);
-		if (fog == 3) {
-			colour = coreArgb(f, coreChannel(fc, 16), coreChannel(fc, 8), coreChannel(fc, 0));
-		} else {
-			uint32_t out = colour & 0xFF000000;
-			for (unsigned c = 0; c < 24; c += 8) {
-				out |= (coreMul(coreChannel(colour, c), 255 - f) + coreMul(coreChannel(fc, c), f)) << c;
-			}
-			colour = out;
-		}
-	}
-	return colour;
-}
-
 // The blend into the accumulation buffers: DST := SRC times the SRC instruction's coefficient plus DST
 // times the DST instruction's (bits 29-31 and 26-28: 0 zero, 1 one, 2 the other's colour, 3 one less
 // it, 4 SRC's alpha, 5 one less it, 6 DST's alpha, 7 one less it), each channel held to 255. Bit 25
 // takes SRC from the secondary buffer, bit 24 DST (and writes it there).
 static void coreBlend(struct HollyCore* C, unsigned pixel, uint32_t tsp, uint32_t colour) {
+	if ((tsp & 0xFF000000) == 0x20000000) {
+		C->colour[0][pixel] = colour;  // one of it and none of what was there
+		return;
+	}
 	uint32_t src = tsp & (1u << 25) ? C->colour[1][pixel] : colour;
 	uint32_t* dst = &C->colour[tsp & (1u << 24) ? 1 : 0][pixel];
 	uint32_t d = *dst, out = 0;
 	unsigned si = tsp >> 29, di = (tsp >> 26) & 7;
+	if (si == 4 && di == 5) {
+		// the usual blend: SRC by its alpha, DST by one less it
+		uint32_t sa = src >> 24;
+		for (unsigned c = 0; c < 32; c += 8) {
+			uint32_t v = coreMul(coreChannel(src, c), sa) + coreMul(coreChannel(d, c), 255 - sa);
+			out |= (v > 255 ? 255 : v) << c;
+		}
+		*dst = out;
+		return;
+	}
 	for (unsigned c = 0; c < 32; c += 8) {
 		uint32_t s = coreChannel(src, c), t = coreChannel(d, c), sa = src >> 24, da = d >> 24;
 		uint32_t fs[8] = { 0, 255, t, 255 - t, sa, 255 - sa, da, 255 - da }, fd[8] = { 0, 255, s, 255 - s, sa, 255 - sa, da, 255 - da };
@@ -736,26 +617,591 @@ static void coreBlend(struct HollyCore* C, unsigned pixel, uint32_t tsp, uint32_
 	*dst = out;
 }
 
-// ---- The tile
+// ---- Rows of pixels
+//
+// The same sums as coreCovers(), coreShade() and coreBlend(), for some pixels of a tile's row that follow each
+// other: written as plain loops over arrays, which the compiler does several of at once. Every step is the one those
+// take, in their order, so the results are the same to the bit (tests/corerows.c holds them against each other).
 
-static bool coreCompare(unsigned mode, float z, float depth) {
-	switch (mode) {
-	case 0: return false;
-	case 1: return z < depth;
-	case 2: return z == depth;
-	case 3: return z <= depth;
-	case 4: return z > depth;
-	case 5: return z != depth;
-	case 6: return z >= depth;
-	default: return true;
+// coreMul(), in 16 bits: (x + 1 + x / 256) / 256 is x / 255 for any x up to 65534
+static inline uint32_t coreMul16(uint16_t a, uint16_t b) {
+	uint16_t x = (uint16_t) (a * b + 127);
+	return (uint16_t) (x + 1 + (x >> 8)) >> 8;
+}
+
+// Whether the pixel at x is inside an edge: k less d times how far x is from x0 above 0, or 0 too for a top or left edge
+static inline bool coreInside(double k, double d, double x0, double x, bool topLeft) {
+	double side = k - d * (x - x0);
+	return side > 0 || (side == 0 && topLeft);
+}
+
+// Which of the n pixels from px on (at py) the polygon covers, 1 or 0 in in[], as coreCovers() has each; the first and
+// past the last of them, or false for none. From left to right a pixel's side of an edge only grows or only shrinks
+// (rounded or not), so what an edge lets through is all the pixels from one on, or up to one: that one is found by a
+// division, then set right by the edge's own test.
+static bool coreCoverRow(const struct HollyCorePoly* P, double px, double py, unsigned n, uint32_t* restrict in, unsigned* first, unsigned* past) {
+	*first = n;
+	*past = 0;
+	unsigned from[2] = { 0, 0 }, to[2] = { 0, 0 };
+	for (unsigned t = 0; t < 2; ++t) {
+		if (!(P->cover & (1u << t))) {
+			continue;
+		}
+		unsigned low = 0, high = n;
+		for (unsigned i = 3 * t; i < 3 * t + 3 && low < high; ++i) {
+			const double* e = P->edge[i];
+			double k = e[2] * (py - e[1]), d = e[3], x0 = e[0];
+			bool topLeft = P->topLeft[i];
+			if (!(k - k == 0) || !(d - d == 0) || !(x0 - x0 == 0)) {
+				// (not all numbers: none can be told from another)
+				unsigned many = 0;
+				for (unsigned x = 0; x < n; ++x) {
+					in[x] = coreCovers(P, px + (double) (int32_t) x, py);
+					*first = in[x] && x < *first ? x : *first;
+					*past = in[x] ? x + 1 : *past;
+					many += in[x];
+				}
+				return many != 0;
+			}
+			if (d == 0) {
+				high = k > 0 || (k == 0 && topLeft) ? high : low;
+				continue;
+			}
+			double at = x0 + k / d - px;
+			unsigned x = at > low ? at < high ? (unsigned) at : high : low;
+			if (d > 0) {  // let through up to there
+				while (x < high && coreInside(k, d, x0, px + (double) (int32_t) x, topLeft)) {
+					++x;
+				}
+				while (x > low && !coreInside(k, d, x0, px + (double) (int32_t) (x - 1), topLeft)) {
+					--x;
+				}
+				high = x;
+			} else {  // from there on
+				while (x < high && !coreInside(k, d, x0, px + (double) (int32_t) x, topLeft)) {
+					++x;
+				}
+				while (x > low && coreInside(k, d, x0, px + (double) (int32_t) (x - 1), topLeft)) {
+					--x;
+				}
+				low = x;
+			}
+		}
+		if (low < high) {
+			from[t] = low;
+			to[t] = high;
+			*first = low < *first ? low : *first;
+			*past = high > *past ? high : *past;
+		}
+	}
+	for (unsigned x = *first; x < *past; ++x) {
+		in[x] = (uint32_t) (x >= from[0] && x < to[0]) | (uint32_t) (x >= from[1] && x < to[1]);
+	}
+	return *first < *past;
+}
+
+// Its Z there
+static void coreDepthRow(const struct HollyCorePoly* restrict P, double px, double py, unsigned n, float* restrict z) {
+	double c = P->z.c, a = P->z.a, bdy = P->z.b * (py - P->y0), x0 = P->x0;
+	for (unsigned i = 0; i < n; ++i) {
+		z[i] = (float) (c + a * (px + (double) (int32_t) i - x0) + bdy);
 	}
 }
+
+// in[] left at those that pass their depth compare too
+static void coreCompareRow(unsigned mode, const float* restrict z, const float* restrict depth, unsigned n, uint32_t* restrict in) {
+#define CORE_COMPARE(test)                \
+	for (unsigned i = 0; i < n; ++i) {    \
+		in[i] &= (uint32_t) (test);       \
+	}                                     \
+	break
+	switch (mode) {
+	case 0: memset(in, 0, n * sizeof(in[0])); break;
+	case 1: CORE_COMPARE(z[i] < depth[i]);
+	case 2: CORE_COMPARE(z[i] == depth[i]);
+	case 3: CORE_COMPARE(z[i] <= depth[i]);
+	case 4: CORE_COMPARE(z[i] > depth[i]);
+	case 5: CORE_COMPARE(z[i] != depth[i]);
+	case 6: CORE_COMPARE(z[i] >= depth[i]);
+	default: break;
+	}
+#undef CORE_COMPARE
+}
+
+// coreTwiddle() for n texels
+static void coreTwiddleRow(const uint32_t* restrict u, const uint32_t* restrict v, unsigned w, unsigned h, unsigned n, uint32_t* restrict at) {
+	unsigned bits = coreBits(w < h ? w : h);
+	uint32_t mask = (1u << bits) - 1;
+	const uint32_t* larger = w > h ? u : v;
+	for (unsigned i = 0; i < n; ++i) {
+		at[i] = coreSpread(v[i] & mask) | coreSpread(u[i] & mask) << 1 | (larger[i] >> bits) << (2 * bits);
+	}
+}
+
+// coreColour16() for n texels
+static void coreColourRow(const uint32_t* restrict t, unsigned format, bool twiddled, unsigned n, uint32_t* restrict out) {
+#define CORE_COLOURS(f, tw)                         \
+	for (unsigned i = 0; i < n; ++i) {              \
+		out[i] = coreColour16(t[i], f, tw);         \
+	}                                               \
+	break
+	switch (format << 1 | (unsigned) twiddled) {
+	case 1 << 1: CORE_COLOURS(1, false);
+	case 1 << 1 | 1: CORE_COLOURS(1, true);
+	case 2 << 1: CORE_COLOURS(2, false);
+	case 2 << 1 | 1: CORE_COLOURS(2, true);
+	default:
+		if (twiddled) {
+			CORE_COLOURS(0, true);
+		}
+		CORE_COLOURS(0, false);
+	}
+#undef CORE_COLOURS
+}
+
+// coreTexel() for n texels of a level
+static void coreTexelRow(const struct Holly* H, const struct CoreTexture* T, const uint32_t* u, const uint32_t* v, unsigned n, uint32_t* out) {
+	uint32_t tcw = T->tcw, base = (tcw & 0x1FFFFF) << 3, mask = H->vramMask;
+	const uint8_t* vram = H->vram;
+	unsigned format = (tcw >> 27) & 7, w = T->w >> T->level, h = T->h >> T->level, size = coreBits(w);
+	bool mip = (tcw & 0x80000000) && (format >= 5 || !(tcw & 0x04000000)), vq = tcw & 0x40000000;
+	uint32_t at[CORE_TILE], t[CORE_TILE];
+	w = w ? w : 1;
+	h = h ? h : 1;
+	if (format == 4 || (vq && (w == 1 || format == 3 || format >= 5)) || (format == 3 && (tcw & 0x04000000) && w == 1)) {
+		for (unsigned i = 0; i < n; ++i) {  // (the rare ones)
+			out[i] = coreTexel(H, T, u[i], v[i]);
+		}
+		return;
+	}
+	if (format == 5 || format == 6) {
+		coreTwiddleRow(u, v, w, h, n, at);
+		uint32_t start = mip ? coreMipPalette[size] : 0, bank = format == 5 ? ((tcw >> 21) & 63) << 4 : ((tcw >> 25) & 3) << 8;
+		const uint32_t* palette = &HOLLY_PVR(H, PVR_PALETTE);
+		for (unsigned i = 0; i < n; ++i) {
+			uint32_t a = at[i] + start;
+			if (format == 5) {
+				uint32_t pair = vram[(base + a / 2) & mask];
+				t[i] = palette[(a & 1 ? pair >> 4 : pair & 15) | bank];
+			} else {
+				t[i] = palette[vram[(base + a) & mask] | bank];
+			}
+		}
+		unsigned kind = HOLLY_PVR(H, PVR_PAL_RAM_CTRL) & 3;
+		if (kind == 3) {
+			memcpy(out, t, n * sizeof(t[0]));
+			return;
+		}
+		for (unsigned i = 0; i < n; ++i) {
+			t[i] &= 0xFFFF;
+		}
+		coreColourRow(t, kind, true, n, out);
+		return;
+	}
+	if (vq) {
+		uint32_t halfU[CORE_TILE], halfV[CORE_TILE], start = base + 0x800 + (mip ? coreMipVq[size] : 0);
+		for (unsigned i = 0; i < n; ++i) {
+			halfU[i] = u[i] / 2;
+			halfV[i] = v[i] / 2;
+		}
+		coreTwiddleRow(halfU, halfV, w / 2, h / 2, n, at);
+		for (unsigned i = 0; i < n; ++i) {
+			uint32_t index = vram[(start + at[i]) & mask];
+			t[i] = coreVram16(H, base + index * 8 + ((v[i] & 1) | (u[i] & 1) << 1) * 2);
+		}
+		coreColourRow(t, format, true, n, out);
+		return;
+	}
+	bool twiddled = !(tcw & 0x04000000);
+	if (format == 3) {
+		uint32_t first[CORE_TILE], second[CORE_TILE], even[CORE_TILE], odd[CORE_TILE];
+		if (twiddled) {
+			for (unsigned i = 0; i < n; ++i) {
+				even[i] = u[i] & ~1u;
+				odd[i] = u[i] | 1;
+			}
+			uint32_t start = base + (mip ? coreMip16[size] : 0);
+			coreTwiddleRow(even, v, w, h, n, at);
+			for (unsigned i = 0; i < n; ++i) {
+				first[i] = coreVram16(H, start + at[i] * 2);
+			}
+			coreTwiddleRow(odd, v, w, h, n, at);
+			for (unsigned i = 0; i < n; ++i) {
+				second[i] = coreVram16(H, start + at[i] * 2);
+			}
+		} else {
+			uint32_t stride = tcw & 0x02000000 ? (HOLLY_PVR(H, PVR_TEXT_CONTROL) & 31) * 32 : w;
+			for (unsigned i = 0; i < n; ++i) {
+				uint32_t pair = base + (v[i] * stride + (u[i] & ~1u)) * 2;
+				first[i] = coreVram16(H, pair);
+				second[i] = coreVram16(H, pair + 2);
+			}
+		}
+		for (unsigned i = 0; i < n; ++i) {
+			// (coreByte32() as a clamp of the same sum, as in coreYuvRow())
+			int32_t y32 = (int32_t) ((u[i] & 1 ? second[i] : first[i]) >> 8) * 32;
+			int32_t cb = (int32_t) (first[i] & 0xFF) - 128, cr = (int32_t) (second[i] & 0xFF) - 128;
+			int32_t r = (y32 + 44 * cr + 16) >> 5, g = (y32 - 11 * cb - 22 * cr + 16) >> 5, b = (y32 + 55 * cb + 16) >> 5;
+			r = r < 0 ? 0 : r > 255 ? 255 : r;
+			g = g < 0 ? 0 : g > 255 ? 255 : g;
+			b = b < 0 ? 0 : b > 255 ? 255 : b;
+			out[i] = 0xFF000000u | (uint32_t) r << 16 | (uint32_t) g << 8 | (uint32_t) b;
+		}
+		return;
+	}
+	if (twiddled) {
+		uint32_t start = base + (mip ? coreMip16[size] : 0);
+		coreTwiddleRow(u, v, w, h, n, at);
+		for (unsigned i = 0; i < n; ++i) {
+			t[i] = coreVram16(H, start + at[i] * 2);
+		}
+	} else {
+		uint32_t stride = tcw & 0x02000000 ? (HOLLY_PVR(H, PVR_TEXT_CONTROL) & 31) * 32 : w;
+		for (unsigned i = 0; i < n; ++i) {
+			t[i] = coreVram16(H, base + (v[i] * stride + u[i]) * 2);
+		}
+	}
+	coreColourRow(t, format, twiddled, n, out);
+}
+
+// The texels n coordinates (in texels) fall in, brought inside `size` of them: the one at or below, and with
+// `part`, the next one and how far between the two, in 256ths
+static void coreWrapRow(const double* restrict at, double times, double off, unsigned size, bool clamp, bool flip, unsigned n, uint32_t* restrict here, uint32_t* restrict next, uint32_t* restrict part) {
+	int64_t whole[CORE_TILE];
+	for (unsigned i = 0; i < n; ++i) {
+		double f = at[i] * times;
+		f = f > 1e9 ? 1e9 : f < -1e9 ? -1e9 : f == f ? f : 0;
+		f -= off;
+		int64_t w = (int64_t) f - (f < (double) (int64_t) f);
+		whole[i] = w;
+		part[i] = (uint32_t) (int64_t) ((f - (double) w) * 256);
+	}
+	// (all of them fit 32 bits)
+	int32_t last = (int32_t) size - 1, twice = 2 * (int32_t) size - 1;
+	for (unsigned i = 0; i < n; ++i) {
+		int32_t a = (int32_t) whole[i], b = a + 1;
+		if (clamp) {
+			a = a < 0 ? 0 : a > last ? last : a;
+			b = b < 0 ? 0 : b > last ? last : b;
+		} else if (flip) {
+			a &= twice;
+			b &= twice;
+			a = a > last ? twice - a : a;
+			b = b > last ? twice - b : b;
+		} else {
+			a &= last;
+			b &= last;
+		}
+		here[i] = (uint32_t) a;
+		next[i] = (uint32_t) b;
+	}
+}
+
+// coreFilter() for n pixels of the same level
+static void coreFilterRow(const struct Holly* H, const struct CoreTexture* T, const double* u, const double* v, bool bilinear, unsigned n, uint32_t* restrict out) {
+	uint32_t w = T->w >> T->level, h = T->h >> T->level;
+	w = w ? w : 1;
+	h = h ? h : 1;
+	double off = bilinear && (HOLLY_PVR(H, PVR_HALF_OFFSET) & 4) ? 0.5 : 0;
+	uint32_t u0[CORE_TILE], u1[CORE_TILE], v0[CORE_TILE], v1[CORE_TILE], wu[CORE_TILE], wv[CORE_TILE];
+	coreWrapRow(u, w, off, w, T->tsp & (1u << 16), T->tsp & (1u << 18), n, u0, u1, wu);
+	coreWrapRow(v, h, off, h, T->tsp & (1u << 15), T->tsp & (1u << 17), n, v0, v1, wv);
+	if (!bilinear) {
+		coreTexelRow(H, T, u0, v0, n, out);
+		return;
+	}
+	uint32_t t[4][CORE_TILE];
+	coreTexelRow(H, T, u0, v0, n, t[0]);
+	coreTexelRow(H, T, u1, v0, n, t[1]);
+	coreTexelRow(H, T, u0, v1, n, t[2]);
+	coreTexelRow(H, T, u1, v1, n, t[3]);
+	for (unsigned i = 0; i < n; ++i) {
+		uint32_t a = (256 - wu[i]) * (256 - wv[i]), b = wu[i] * (256 - wv[i]), c = (256 - wu[i]) * wv[i], d = wu[i] * wv[i];
+		uint32_t blue = (t[0][i] & 255) * a + (t[1][i] & 255) * b + (t[2][i] & 255) * c + (t[3][i] & 255) * d + 32768;
+		uint32_t green = (t[0][i] >> 8 & 255) * a + (t[1][i] >> 8 & 255) * b + (t[2][i] >> 8 & 255) * c + (t[3][i] >> 8 & 255) * d + 32768;
+		uint32_t red = (t[0][i] >> 16 & 255) * a + (t[1][i] >> 16 & 255) * b + (t[2][i] >> 16 & 255) * c + (t[3][i] >> 16 & 255) * d + 32768;
+		uint32_t alpha = (t[0][i] >> 24) * a + (t[1][i] >> 24) * b + (t[2][i] >> 24) * c + (t[3][i] >> 24) * d + 32768;
+		out[i] = (alpha >> 16) << 24 | (red >> 16) << 16 | (green >> 16) << 8 | blue >> 16;
+	}
+}
+
+// A plane over z at n pixels, as a channel: coreByte() of it, moved up by shift
+static void coreChannelRow(const struct CorePlane* restrict A, const double* restrict dx, double dy, const double* restrict z, unsigned shift, unsigned n, uint32_t* restrict out) {
+	double c = A->c, a = A->a, bdy = A->b * dy;
+	for (unsigned i = 0; i < n; ++i) {
+		double v = (c + a * dx[i] + bdy) / z[i];
+		v = v > 0 ? v : 0;
+		v = v < 255 ? v + 0.5 : 255;
+		out[i] |= (uint32_t) (int32_t) v << shift;
+	}
+}
+
+static void corePlaneRow(const struct CorePlane* restrict A, const double* restrict dx, double dy, const double* restrict z, unsigned n, double* restrict out) {
+	double c = A->c, a = A->a, bdy = A->b * dy;
+	for (unsigned i = 0; i < n; ++i) {
+		out[i] = (c + a * dx[i] + bdy) / z[i];
+	}
+}
+
+// coreShade() for the n pixels of a row from sx on, all in the same area
+static void coreShadeRow(const struct Holly* H, const struct HollyCorePoly* P, double sx, double sy, bool area, unsigned n, uint32_t* restrict out) {
+	unsigned vol = area && P->volumes;
+	uint32_t isp = P->isp, tsp = P->tsp[vol];
+	bool textured = isp & (1u << 25), offset = textured && (isp & (1u << 24)), gouraud = isp & (1u << 23);
+	const struct CorePlane* A = P->attr[vol];
+	double dx[CORE_TILE], z[CORE_TILE], dy = sy - P->y0, x0 = P->x0;
+	double zc = P->z.c, za = P->z.a, zbdy = P->z.b * dy;
+	uint32_t base[CORE_TILE], off[CORE_TILE];
+	for (unsigned i = 0; i < n; ++i) {
+		dx[i] = sx + (double) (int32_t) i - x0;
+		z[i] = zc + za * dx[i] + zbdy;
+	}
+	if (gouraud) {
+		memset(base, 0, sizeof(base));
+		memset(off, 0, sizeof(off));
+		for (unsigned c = 0; c < 4; ++c) {
+			coreChannelRow(&A[2 + c], dx, dy, z, 24 - 8 * c, n, base);
+			if (offset) {
+				coreChannelRow(&A[6 + c], dx, dy, z, 24 - 8 * c, n, off);
+			}
+		}
+	} else {
+		for (unsigned i = 0; i < n; ++i) {
+			base[i] = P->base[vol];
+			off[i] = offset ? P->offset[vol] : 0;
+		}
+	}
+	if (!(tsp & (1u << 20))) {
+		for (unsigned i = 0; i < n; ++i) {
+			base[i] |= 0xFF000000;
+		}
+	}
+	if (area && P->shadow && !P->volumes) {
+		uint32_t scale = HOLLY_PVR(H, PVR_FPU_SHAD_SCALE) & 0xFF;
+		for (unsigned i = 0; i < n; ++i) {
+			uint32_t b = base[i], o = off[i];
+			base[i] = (b & 0xFF000000) | (((b >> 16 & 255) * scale) >> 8) << 16 | (((b >> 8 & 255) * scale) >> 8) << 8 | ((b & 255) * scale) >> 8;
+			off[i] = (o & 0xFF000000) | (((o >> 16 & 255) * scale) >> 8) << 16 | (((o >> 8 & 255) * scale) >> 8) << 8 | ((o & 255) * scale) >> 8;
+		}
+	}
+	if (textured) {
+		double u[CORE_TILE], v[CORE_TILE];
+		corePlaneRow(&A[0], dx, dy, z, n, u);
+		corePlaneRow(&A[1], dx, dy, z, n, v);
+		struct CoreTexture T = { P->tcw[vol], tsp, 8u << ((tsp >> 3) & 7), 8u << (tsp & 7), 0, P->offset[vol] };
+		unsigned filter = (tsp >> 13) & 3;
+		uint32_t tcw = T.tcw, format = (tcw >> 27) & 7, texel[CORE_TILE];
+		bool mip = (tcw & 0x80000000) && (format >= 5 || !(tcw & 0x04000000));
+		if (mip) {
+			double across[CORE_TILE], down[CORE_TILE], zx[CORE_TILE], zy[CORE_TILE], ux[CORE_TILE], vx[CORE_TILE], uy[CORE_TILE], vy[CORE_TILE], d[CORE_TILE];
+			double zbdy1 = P->z.b * (dy + 1), width = T.w, height = T.h, adjust = (tsp >> 8) & 15;
+			for (unsigned i = 0; i < n; ++i) {
+				across[i] = dx[i] + 1;
+				down[i] = dx[i];
+				zx[i] = zc + za * across[i] + zbdy;
+				zy[i] = zc + za * dx[i] + zbdy1;
+			}
+			corePlaneRow(&A[0], across, dy, zx, n, ux);
+			corePlaneRow(&A[1], across, dy, zx, n, vx);
+			corePlaneRow(&A[0], down, dy + 1, zy, n, uy);
+			corePlaneRow(&A[1], down, dy + 1, zy, n, vy);
+			for (unsigned i = 0; i < n; ++i) {
+				double a = coreAbs(ux[i] - u[i]) * width, b = coreAbs(vx[i] - v[i]) * height;
+				double e = coreAbs(uy[i] - u[i]) * width, f = coreAbs(vy[i] - v[i]) * height;
+				a = b > a ? b : a;
+				a = e > a ? e : a;
+				a = f > a ? f : a;
+				d[i] = a * (adjust / 4.0);
+			}
+			unsigned most = coreBits(T.w), level[CORE_TILE];
+			uint32_t times[CORE_TILE];
+			bool thirds = filter >= 2;
+			for (unsigned i = 0; i < n; ++i) {
+				double fraction = 0;
+				level[i] = 0;
+				if (d[i] > 1) {
+					unsigned l = (unsigned) coreLog2(d[i], &fraction);
+					fraction = l >= most ? 0 : fraction;
+					level[i] = l > most ? most : l;
+				}
+				if (filter == 3 && level[i] < 10) {
+					++level[i];
+				}
+				times[i] = thirds ? (uint32_t) ((filter == 2 ? 1 - fraction : fraction) * 255 + 0.5) : 0;
+			}
+			for (unsigned i = 0, end; i < n; i = end) {
+				for (end = i + 1; end < n && level[end] == level[i]; ++end) {
+				}
+				T.level = level[i];
+				coreFilterRow(H, &T, u + i, v + i, filter != 0, end - i, texel + i);
+			}
+			if (thirds) {
+				for (unsigned i = 0; i < n; ++i) {
+					uint32_t t = texel[i], f = times[i];
+					texel[i] = coreMul16(t >> 24, f) << 24 | coreMul16(t >> 16 & 255, f) << 16 | coreMul16(t >> 8 & 255, f) << 8 | coreMul16(t & 255, f);
+				}
+			}
+		} else {
+			coreFilterRow(H, &T, u, v, filter != 0, n, texel);
+		}
+		if (tsp & (1u << 19)) {
+			for (unsigned i = 0; i < n; ++i) {
+				texel[i] |= 0xFF000000;
+			}
+		}
+		unsigned how = (tsp >> 6) & 3;
+		uint32_t alpha[CORE_TILE];
+		for (unsigned i = 0; i < n; ++i) {
+			uint32_t ta = texel[i] >> 24, ba = base[i] >> 24;
+			alpha[i] = how == 2 ? ba : how == 3 ? coreMul16(ba, ta) : ta;
+		}
+		// (each channel; the alphas' are put in after)
+		const uint8_t* restrict tb = (const uint8_t*) texel;
+		const uint8_t* restrict bb = (const uint8_t*) base;
+		const uint8_t* restrict ob = (const uint8_t*) off;
+		uint8_t* restrict to = (uint8_t*) out;
+		if (how == 0) {
+			for (unsigned i = 0; i < 4 * n; ++i) {
+				uint16_t c = (uint16_t) (tb[i] + ob[i]);
+				to[i] = (uint8_t) (c > 255 ? 255 : c);
+			}
+		} else if (how == 2) {
+			uint32_t alphas[CORE_TILE];
+			for (unsigned i = 0; i < n; ++i) {
+				alphas[i] = (texel[i] >> 24) * 0x01010101u;
+			}
+			const uint8_t* restrict ab = (const uint8_t*) alphas;
+			for (unsigned i = 0; i < 4 * n; ++i) {
+				uint16_t c = (uint16_t) (coreMul16(tb[i], ab[i]) + coreMul16(bb[i], 255 - ab[i]) + ob[i]);
+				to[i] = (uint8_t) (c > 255 ? 255 : c);
+			}
+		} else {
+			for (unsigned i = 0; i < 4 * n; ++i) {
+				uint16_t c = (uint16_t) (coreMul16(bb[i], tb[i]) + ob[i]);
+				to[i] = (uint8_t) (c > 255 ? 255 : c);
+			}
+		}
+		for (unsigned i = 0; i < n; ++i) {
+			out[i] = (out[i] & 0xFFFFFF) | alpha[i] << 24;
+		}
+	} else {
+		memcpy(out, base, n * sizeof(out[0]));
+	}
+	if (tsp & (1u << 21)) {
+		uint32_t lo = HOLLY_PVR(H, PVR_FOG_CLAMP_MIN), hi = HOLLY_PVR(H, PVR_FOG_CLAMP_MAX);
+		for (unsigned i = 0; i < n; ++i) {
+			uint32_t clamped = 0;
+			for (unsigned c = 0; c < 32; c += 8) {
+				uint32_t v = coreChannel(out[i], c);
+				v = v < coreChannel(lo, c) ? coreChannel(lo, c) : v;
+				v = v > coreChannel(hi, c) ? coreChannel(hi, c) : v;
+				clamped |= v << c;
+			}
+			out[i] = clamped;
+		}
+	}
+	unsigned fog = (tsp >> 22) & 3;
+	if (fog == 0 || (fog == 1 && offset) || fog == 3) {
+		uint32_t fc = HOLLY_PVR(H, fog == 1 ? PVR_FOG_COL_VERT : PVR_FOG_COL_RAM), f[CORE_TILE];
+		if (fog == 1) {
+			for (unsigned i = 0; i < n; ++i) {
+				f[i] = off[i] >> 24;
+			}
+		} else {
+			double scale = coreFogScale(H);
+			for (unsigned i = 0; i < n; ++i) {
+				f[i] = coreFogAt(H, z[i] * scale);
+			}
+		}
+		if (fog == 3) {
+			for (unsigned i = 0; i < n; ++i) {
+				out[i] = f[i] << 24 | (fc & 0xFFFFFF);
+			}
+		} else {
+			uint32_t r = fc >> 16 & 255, g = fc >> 8 & 255, b = fc & 255;
+			for (unsigned i = 0; i < n; ++i) {
+				uint32_t c = out[i], rest = 255 - f[i];
+				out[i] = (c & 0xFF000000) | (coreMul16(c >> 16 & 255, rest) + coreMul16(r, f[i])) << 16 | (coreMul16(c >> 8 & 255, rest) + coreMul16(g, f[i])) << 8 |
+				         (coreMul16(c & 255, rest) + coreMul16(b, f[i]));
+			}
+		}
+	}
+}
+
+// coreBlend() for n pixels that follow each other
+static void coreBlendRow(struct HollyCore* C, unsigned pixel, uint32_t tsp, const uint32_t* restrict colour, unsigned n) {
+	uint32_t* restrict to = C->colour[0] + pixel;
+	unsigned how = tsp >> 24;  // (its low two bits: the secondary buffer, as either)
+	if (how == (1u << 5 | 0u << 2)) {
+		memcpy(to, colour, n * sizeof(to[0]));
+		return;
+	}
+	const uint8_t* restrict s = (const uint8_t*) colour;
+	uint8_t* restrict d = (uint8_t*) to;
+	uint32_t alphas[CORE_TILE];
+	const uint8_t* restrict a = (const uint8_t*) alphas;
+	for (unsigned i = 0; i < n; ++i) {
+		alphas[i] = (colour[i] >> 24) * 0x01010101u;
+	}
+	if (how == (4u << 5 | 5u << 2)) {
+		for (unsigned i = 0; i < 4 * n; ++i) {
+			uint16_t v = (uint16_t) (coreMul16(s[i], a[i]) + coreMul16(d[i], 255 - a[i]));
+			d[i] = (uint8_t) (v > 255 ? 255 : v);
+		}
+	} else if (how == (4u << 5 | 1u << 2)) {
+		for (unsigned i = 0; i < 4 * n; ++i) {
+			uint16_t v = (uint16_t) (coreMul16(s[i], a[i]) + d[i]);
+			d[i] = (uint8_t) (v > 255 ? 255 : v);
+		}
+	} else if (how == (1u << 5 | 1u << 2)) {
+		for (unsigned i = 0; i < 4 * n; ++i) {
+			uint16_t v = (uint16_t) (s[i] + d[i]);
+			d[i] = (uint8_t) (v > 255 ? 255 : v);
+		}
+	} else {
+		for (unsigned i = 0; i < n; ++i) {
+			coreBlend(C, pixel + i, tsp, colour[i]);
+		}
+	}
+}
+
+// ---- The tile
 
 // The tile's samples, where the ISP takes them and where the TSP does (HALF_OFFSET bits 0 and 1)
 struct CoreTile {
 	unsigned tx, ty;
 	double isp, tsp;
 };
+
+// The tile's row y, from the first pixel the polygon covers (*x) to the last, of those from span[0] to span[2]: how
+// many they are, which of them it covers, and its Z at each. 0 for none.
+static inline unsigned coreRow(const struct HollyCorePoly* P, const struct CoreTile* T, const int span[4], unsigned y, unsigned* x, uint32_t* in, float* z) {
+	double px = T->tx * CORE_TILE + (unsigned) span[0] + T->isp, py = T->ty * CORE_TILE + y + T->isp;
+	uint32_t covered[CORE_TILE];
+	unsigned first, past;
+	if (!coreCoverRow(P, px, py, (unsigned) (span[2] - span[0]) + 1, covered, &first, &past)) {
+		return 0;
+	}
+	*x = (unsigned) span[0] + first;
+	memcpy(in, covered + first, (past - first) * sizeof(in[0]));
+	coreDepthRow(P, T->tx * CORE_TILE + *x + T->isp, py, past - first, z);
+	return past - first;
+}
+
+// Those of the n pixels from x on in the tile's row y that in[] has, shaded and blended
+static void coreDrawRow(const struct Holly* H, struct HollyCore* C, const struct HollyCorePoly* P, const struct CoreTile* T, unsigned x, unsigned y, unsigned n, const uint32_t* in) {
+	uint32_t colour[CORE_TILE];
+	for (unsigned i = 0, end; i < n; i = end) {
+		for (end = i; end < n && in[end]; ++end) {
+		}
+		if (end == i) {
+			++end;
+			continue;
+		}
+		coreShadeRow(H, P, T->tx * CORE_TILE + x + i + T->tsp, T->ty * CORE_TILE + y + T->tsp, false, end - i, colour);
+		coreBlendRow(C, y * CORE_TILE + x + i, P->tsp[0], colour, end - i);
+	}
+}
 
 // The modifier volumes' triangles first to last in C->polys: each pixel's insides counted (a triangle
 // in front of the depth in z turns it over), and at each volume's last triangle the area set from them
@@ -767,13 +1213,12 @@ static void coreVolumes(struct HollyCore* C, const struct CoreTile* T, uint32_t 
 		int span[4];
 		if (coreSpan(P, T->tx, T->ty, T->isp, span)) {
 			for (int y = span[1]; y <= span[3]; ++y) {
-				double py = T->ty * CORE_TILE + y + T->isp;
-				for (int x = span[0]; x <= span[2]; ++x) {
-					double px = T->tx * CORE_TILE + x + T->isp;
-					unsigned pixel = y * CORE_TILE + x;
-					if (coreCovers(P, px, py) && (float) corePlaneAt(&P->z, px - P->x0, py - P->y0) >= z[pixel]) {
-						C->inside[pixel] ^= 1;
-					}
+				uint32_t in[CORE_TILE];
+				float here[CORE_TILE];
+				unsigned left = 0, n = coreRow(P, T, span, y, &left, in, here), pixel = y * CORE_TILE + left;
+				coreCompareRow(6, here, z + pixel, n, in);
+				for (unsigned i = 0; i < n; ++i) {
+					C->inside[pixel + i] ^= (uint8_t) in[i];
 				}
 			}
 		}
@@ -801,37 +1246,65 @@ static void coreDepth(struct Holly* H, struct HollyCore* C, const struct CoreTil
 			continue;
 		}
 		for (int y = span[1]; y <= span[3]; ++y) {
-			double py = T->ty * CORE_TILE + y + T->isp;
-			for (int x = span[0]; x <= span[2]; ++x) {
-				double px = T->tx * CORE_TILE + x + T->isp;
-				unsigned pixel = y * CORE_TILE + x;
-				if (!coreCovers(P, px, py)) {
+			uint32_t in[CORE_TILE];
+			float z[CORE_TILE];
+			unsigned left = 0, n = coreRow(P, T, span, y, &left, in, z), pixel = y * CORE_TILE + left;
+			float* restrict depth = C->depth + pixel;
+			uint32_t* restrict tag = C->tag + pixel;
+			uint8_t* restrict dirty = C->dirty + pixel;
+			coreCompareRow(mode, z, depth, n, in);
+			for (unsigned x = 0, end; punchThrough && x < n; x = end) {
+				for (end = x; end < n && in[end]; ++end) {
+				}
+				if (end == x) {
+					++end;
 					continue;
 				}
-				float z = (float) corePlaneAt(&P->z, px - P->x0, py - P->y0);
-				if (!coreCompare(mode, z, C->depth[pixel])) {
-					continue;
+				uint32_t colour[CORE_TILE];
+				coreShadeRow(H, P, T->tx * CORE_TILE + left + x + T->tsp, T->ty * CORE_TILE + y + T->tsp, false, end - x, colour);
+				for (unsigned k = x; k < end; ++k) {
+					in[k] = colour[k - x] >> 24 >= reference;
 				}
-				if (punchThrough) {
-					double sx = T->tx * CORE_TILE + x + T->tsp, sy = T->ty * CORE_TILE + y + T->tsp;
-					if (coreShade(H, P, sx, sy, false) >> 24 < reference) {
-						continue;
-					}
-				}
-				if (write) {
-					C->depth[pixel] = z;
-				}
-				C->tag[pixel] = i;
-				C->dirty[pixel] = 1;
+			}
+			for (unsigned x = 0; write && x < n; ++x) {
+				depth[x] = in[x] ? z[x] : depth[x];
+			}
+			for (unsigned x = 0; x < n; ++x) {
+				tag[x] = in[x] ? i : tag[x];
+				dirty[x] |= (uint8_t) in[x];
 			}
 		}
 	}
+}
+
+// One row of a polygon in the tile, from the first pixel it covers there: which are in front of the depth buffer too,
+// and its Z at each
+struct CoreFound {
+	uint32_t poly;
+	uint16_t pixel, count;
+	uint32_t in[CORE_TILE];
+	float z[CORE_TILE];
+};
+
+// Room for that many rows; false where there's no memory for them
+static bool coreFoundRoom(struct HollyCore* C, uint32_t rows) {
+	if (rows > C->foundRoom) {
+		struct CoreFound* found = realloc(C->found, 2 * rows * sizeof(*found));
+		if (!found) {
+			return false;
+		}
+		C->found = found;
+		C->foundRoom = 2 * rows;
+	}
+	return true;
 }
 
 // The translucent list sorted for each pixel: chunks of ISP_FEED_CFG's cache size (in vertices, three
 // a triangle and four a quad), each drawn in layers from the back: a layer takes, in each pixel, the
 // farthest polygon (lowest Z; of two the same, the one that came first) behind none drawn yet and not
 // behind the depth buffer.
+// Nothing here writes the depth buffer, so a polygon's pixels in front of it are the same in every layer: they are found
+// once a chunk, and a row is let go when all of its pixels have been drawn.
 static void coreAutoSort(struct Holly* H, struct HollyCore* C, const struct CoreTile* T, uint32_t first, uint32_t last, uint32_t volumesFirst, uint32_t volumesLast) {
 	unsigned cache = (HOLLY_PVR(H, PVR_ISP_FEED_CFG) >> 14) & 0x3FF;
 	cache = cache < 32 ? 32 : cache;
@@ -849,40 +1322,63 @@ static void coreAutoSort(struct Holly* H, struct HollyCore* C, const struct Core
 			C->lastZ[pixel] = -1.0f / 0.0f;
 			C->lastPoly[pixel] = 0;
 		}
+		uint32_t rows = 0;
+		for (uint32_t i = start; i < end; ++i) {
+			const struct HollyCorePoly* P = &C->polys[i];
+			int span[4];
+			if (!coreSpan(P, T->tx, T->ty, T->isp, span) || !coreFoundRoom(C, rows + CORE_TILE)) {
+				continue;
+			}
+			for (int y = span[1]; y <= span[3]; ++y) {
+				struct CoreFound* F = &C->found[rows];
+				unsigned left = 0, n = coreRow(P, T, span, y, &left, F->in, F->z);
+				uint32_t some = 0;
+				F->poly = i;
+				F->pixel = (uint16_t) (y * CORE_TILE + left);
+				F->count = (uint16_t) n;
+				coreCompareRow(6, F->z, C->depth + F->pixel, n, F->in);
+				for (unsigned x = 0; x < n; ++x) {
+					some |= F->in[x];
+				}
+				rows += some;
+			}
+		}
 		for (;;) {
 			bool any = false;
 			for (unsigned pixel = 0; pixel < CORE_PIXELS; ++pixel) {
 				C->layerPoly[pixel] = HOLLY_TA_NONE;
 			}
-			for (uint32_t i = start; i < end; ++i) {
-				const struct HollyCorePoly* P = &C->polys[i];
-				int span[4];
-				if (!coreSpan(P, T->tx, T->ty, T->isp, span)) {
-					continue;
+			uint32_t kept = 0;
+			for (uint32_t k = 0; k < rows; ++k) {
+				const struct CoreFound* F = &C->found[k];
+				uint32_t const i = F->poly;
+				unsigned const n = F->count, pixel = F->pixel;
+				const uint32_t* restrict in = F->in;
+				const float* restrict z = F->z;
+				const float* restrict lastZ = C->lastZ + pixel;
+				const uint32_t* restrict lastPoly = C->lastPoly + pixel;
+				float* restrict layerZ = C->layerZ + pixel;
+				uint32_t* restrict layerPoly = C->layerPoly + pixel;
+				uint32_t some = 0, left = 0;
+				for (unsigned x = 0; x < n; ++x) {
+					// after the last layer's, and before this layer's so far
+					uint32_t after = (uint32_t) (z[x] > lastZ[x]) | ((uint32_t) (z[x] == lastZ[x]) & (uint32_t) (i > lastPoly[x]));
+					uint32_t before = (uint32_t) (layerPoly[x] == HOLLY_TA_NONE) | (uint32_t) (z[x] < layerZ[x]);
+					uint32_t take = in[x] & after & before;
+					layerZ[x] = take ? z[x] : layerZ[x];
+					layerPoly[x] = take ? i : layerPoly[x];
+					some |= take;
+					left |= in[x] & after;
 				}
-				for (int y = span[1]; y <= span[3]; ++y) {
-					double py = T->ty * CORE_TILE + y + T->isp;
-					for (int x = span[0]; x <= span[2]; ++x) {
-						double px = T->tx * CORE_TILE + x + T->isp;
-						unsigned pixel = y * CORE_TILE + x;
-						if (!coreCovers(P, px, py)) {
-							continue;
-						}
-						float z = (float) corePlaneAt(&P->z, px - P->x0, py - P->y0);
-						if (!(z >= C->depth[pixel])) {
-							continue;
-						}
-						// after the last layer's, and before this layer's so far
-						bool after = z > C->lastZ[pixel] || (z == C->lastZ[pixel] && i > C->lastPoly[pixel]);
-						bool before = C->layerPoly[pixel] == HOLLY_TA_NONE || z < C->layerZ[pixel];
-						if (after && before) {
-							C->layerZ[pixel] = z;
-							C->layerPoly[pixel] = i;
-							any = true;
-						}
+				any = any || some;
+				if (left) {
+					if (kept != k) {
+						C->found[kept] = *F;
 					}
+					++kept;
 				}
 			}
+			rows = kept;
 			if (!any) {
 				break;
 			}
@@ -890,17 +1386,26 @@ static void coreAutoSort(struct Holly* H, struct HollyCore* C, const struct Core
 				memset(C->area, 0, sizeof(C->area));
 				coreVolumes(C, T, volumesFirst, volumesLast, C->layerZ);
 			}
-			for (unsigned pixel = 0; pixel < CORE_PIXELS; ++pixel) {
+			bool volumes = volumesFirst < volumesLast;
+			for (unsigned pixel = 0, next; pixel < CORE_PIXELS; pixel = next) {
 				uint32_t i = C->layerPoly[pixel];
+				next = pixel + 1;
 				if (i == HOLLY_TA_NONE) {
 					continue;
 				}
 				const struct HollyCorePoly* P = &C->polys[i];
+				bool area = P->shadow && C->area[pixel] && volumes;
+				while (next % CORE_TILE && C->layerPoly[next] == i && (P->shadow && C->area[next] && volumes) == area) {
+					++next;
+				}
+				uint32_t colour[CORE_TILE];
 				double sx = T->tx * CORE_TILE + pixel % CORE_TILE + T->tsp, sy = T->ty * CORE_TILE + pixel / CORE_TILE + T->tsp;
-				bool area = P->shadow && C->area[pixel] && volumesFirst < volumesLast;
-				coreBlend(C, pixel, P->tsp[area && P->volumes], coreShade(H, P, sx, sy, area));
-				C->lastZ[pixel] = C->layerZ[pixel];
-				C->lastPoly[pixel] = i;
+				coreShadeRow(H, P, sx, sy, area, next - pixel, colour);
+				coreBlendRow(C, pixel, P->tsp[area && P->volumes], colour, next - pixel);
+				for (unsigned k = pixel; k < next; ++k) {
+					C->lastZ[k] = C->layerZ[k];
+					C->lastPoly[k] = i;
+				}
 			}
 		}
 		start = end;
@@ -918,23 +1423,15 @@ static void corePreSort(struct Holly* H, struct HollyCore* C, const struct CoreT
 			continue;
 		}
 		for (int y = span[1]; y <= span[3]; ++y) {
-			double py = T->ty * CORE_TILE + y + T->isp;
-			for (int x = span[0]; x <= span[2]; ++x) {
-				double px = T->tx * CORE_TILE + x + T->isp;
-				unsigned pixel = y * CORE_TILE + x;
-				if (!coreCovers(P, px, py)) {
-					continue;
-				}
-				float z = (float) corePlaneAt(&P->z, px - P->x0, py - P->y0);
-				if (!coreCompare(mode, z, C->depth[pixel])) {
-					continue;
-				}
-				if (write) {
-					C->depth[pixel] = z;
-				}
-				double sx = T->tx * CORE_TILE + x + T->tsp, sy = T->ty * CORE_TILE + y + T->tsp;
-				coreBlend(C, pixel, P->tsp[0], coreShade(H, P, sx, sy, false));
+			uint32_t in[CORE_TILE];
+			float z[CORE_TILE];
+			unsigned left = 0, n = coreRow(P, T, span, y, &left, in, z);
+			float* restrict depth = C->depth + y * CORE_TILE + left;
+			coreCompareRow(mode, z, depth, n, in);
+			for (unsigned x = 0; write && x < n; ++x) {
+				depth[x] = in[x] ? z[x] : depth[x];
 			}
+			coreDrawRow(H, C, P, T, left, y, n, in);
 		}
 	}
 }
@@ -967,6 +1464,65 @@ static void coreWritePixel(struct Holly* H, uint32_t a, bool path64, uint32_t co
 	}
 }
 
+// Pixels of a line at a (a 32-bit path offset), x0 on, those from left to right: as coreWritePixel() writes
+// each, 2 or 4 bytes at once, and what is kept about the video RAM told once for each 4 bytes
+static void coreWriteRow(struct Holly* H, uint32_t a, unsigned bytes, uint32_t control, unsigned x0, const uint32_t* line, unsigned n, unsigned left, unsigned right) {
+	uint32_t k = coreChannel(control, 8), threshold = coreChannel(control, 16), lastWord = ~0u;
+	// Where nobody has to be told of each word, and the words are one after another: the pixels packed, then written
+	unsigned from = x0 < left ? left - x0 : 0, past = right + 1 < x0 + n ? right + 1 > x0 ? right + 1 - x0 : 0 : n;
+	uint32_t first = a + (x0 + from) * bytes, end = a + (x0 + past) * bytes;
+	if (from < past && !(first & 3) && !(end & 3) && n <= CORE_SCREEN_WIDTH && end - 1 <= H->vramMask && !((first ^ (end - 1)) >> 22) && HOLLY_VRAM_ROW_WRITTEN(H, first, end - 4)) {
+		union { uint32_t words[CORE_SCREEN_WIDTH]; uint16_t halves[2 * CORE_SCREEN_WIDTH]; } packed;
+		uint32_t* restrict words = packed.words;
+		unsigned count = past - from;
+		const uint32_t* restrict c = line + from;
+		if (bytes == 2) {
+			uint16_t* restrict half = packed.halves;
+			uint16_t top = (uint16_t) ((k >> 7) << 15);
+			switch (control & 7) {
+			case 0: for (unsigned i = 0; i < count; ++i) half[i] = (uint16_t) (top | ((c[i] >> 9) & 0x7C00) | ((c[i] >> 6) & 0x3E0) | ((c[i] >> 3) & 0x1F)); break;
+			case 1: for (unsigned i = 0; i < count; ++i) half[i] = (uint16_t) (((c[i] >> 8) & 0xF800) | ((c[i] >> 5) & 0x7E0) | ((c[i] >> 3) & 0x1F)); break;
+			case 2: for (unsigned i = 0; i < count; ++i) half[i] = (uint16_t) (((c[i] >> 16) & 0xF000) | ((c[i] >> 12) & 0xF00) | ((c[i] >> 8) & 0xF0) | ((c[i] >> 4) & 0xF)); break;
+			default: for (unsigned i = 0; i < count; ++i) half[i] = (uint16_t) ((uint32_t) (c[i] >> 24 >= threshold) << 15 | ((c[i] >> 9) & 0x7C00) | ((c[i] >> 6) & 0x3E0) | ((c[i] >> 3) & 0x1F)); break;
+			}
+		} else {
+			for (unsigned i = 0; i < count; ++i) {
+				words[i] = (control & 7) == 5 ? k << 24 | (c[i] & 0xFFFFFF) : c[i];
+			}
+		}
+		uint8_t* to = H->vram + hollyVram32(first);
+		for (unsigned i = 0; i < (end - first) / 4; ++i) {
+			memcpy(to + 8 * i, &packed.words[i], 4);
+		}
+		return;
+	}
+	for (unsigned i = 0; i < n; ++i) {
+		unsigned x = x0 + i;
+		if (x < left || x > right) {
+			continue;
+		}
+		uint32_t c = line[i], at = hollyVram32((a + x * bytes) & H->vramMask), v;
+		switch (control & 7) {
+		case 0: v = (k >> 7) << 15 | ((c >> 9) & 0x7C00) | ((c >> 6) & 0x3E0) | ((c >> 3) & 0x1F); break;
+		case 1: v = ((c >> 8) & 0xF800) | ((c >> 5) & 0x7E0) | ((c >> 3) & 0x1F); break;
+		case 2: v = ((c >> 16) & 0xF000) | ((c >> 12) & 0xF00) | ((c >> 8) & 0xF0) | ((c >> 4) & 0xF); break;
+		case 3: v = (uint32_t) (c >> 24 >= threshold) << 15 | ((c >> 9) & 0x7C00) | ((c >> 6) & 0x3E0) | ((c >> 3) & 0x1F); break;
+		case 5: v = k << 24 | (c & 0xFFFFFF); break;
+		default: v = c; break;
+		}
+		if (bytes == 2) {
+			uint16_t half = (uint16_t) v;
+			memcpy(H->vram + at, &half, 2);
+		} else {
+			memcpy(H->vram + at, &v, 4);
+		}
+		if ((at & ~3u) != lastWord) {
+			lastWord = at & ~3u;
+			HOLLY_VRAM_WRITTEN(H, lastWord);
+		}
+	}
+}
+
 // A line of pixels out to the frame buffer, line y of the field: halved across with SCALER_CTL bit 16
 // (each two averaged), clipped to FB_X_CLIP and FB_Y_CLIP, from FB_W_SOF1 (FB_W_SOF2 for the second
 // field with SCALER_CTL's interlace).
@@ -980,6 +1536,10 @@ static void coreWriteLine(struct Holly* H, unsigned y, unsigned x0, const uint32
 	bool path64 = start & 0x01000000, half = scaler & 0x10000;
 	static const uint8_t size[8] = { 2, 2, 2, 2, 3, 4, 4, 4 };
 	uint32_t stride = (HOLLY_PVR(H, PVR_FB_W_LINESTRIDE) & 0x1FF) * 8, bytes = size[control & 7];
+	if (!half && !path64 && bytes != 3 && !(start & (bytes - 1))) {
+		coreWriteRow(H, (start & 0xFFFFFF) + y * stride, bytes, control, x0, line, n, xclip & 0x7FF, (xclip >> 16) & 0x7FF);
+		return;
+	}
 	for (unsigned i = 0; i < n; i += half ? 2 : 1) {
 		unsigned x = half ? (x0 + i) / 2 : x0 + i;
 		if (x < (xclip & 0x7FF) || x > ((xclip >> 16) & 0x7FF)) {
@@ -1019,13 +1579,13 @@ static void coreScale(struct Holly* H, struct HollyCore* C) {
 		const uint32_t* up = s ? mid - CORE_SCREEN_WIDTH : mid;
 		const uint32_t* down = s + 1 < height ? mid + CORE_SCREEN_WIDTH : mid;
 		uint32_t outer = coeff & 0xFF, middle = (coeff >> 8) & 0xFF;
-		for (unsigned x = 0; x < width; ++x) {
-			uint32_t c = 0;
-			for (unsigned k = 0; k < 32; k += 8) {
-				uint32_t v = (coreChannel(up[x], k) * outer + coreChannel(mid[x], k) * middle + coreChannel(down[x], k) * outer) >> 8;
-				c |= (v > 255 ? 255 : v) << k;
-			}
-			line[x] = c;
+		const uint8_t* restrict ub = (const uint8_t*) up;
+		const uint8_t* restrict mb = (const uint8_t*) mid;
+		const uint8_t* restrict db = (const uint8_t*) down;
+		uint8_t* restrict to = (uint8_t*) line;
+		for (unsigned x = 0; x < 4 * width; ++x) {
+			uint32_t v = ((uint32_t) (ub[x] + db[x]) * outer + mb[x] * middle) >> 8;
+			to[x] = (uint8_t) (v > 255 ? 255 : v);
 		}
 		coreWriteLine(H, j, 0, line, width);
 	}
@@ -1092,86 +1652,137 @@ static void hollyRegions(const struct Holly* H, struct HollyCore* C) {
 	}
 }
 
-static void hollyRender(struct Holly* H, struct HollyCore* C) {
-	uint32_t region = HOLLY_PVR(H, PVR_REGION_BASE) & 0xFFFFFC, scaler = HOLLY_PVR(H, PVR_SCALER_CTL);
+// What the walk of the region array gives for a tile: its entry's control word (its bits 28 and 30 set for one
+// the render leaves alone) and its five lists' pointers
+struct CoreEntry {
+	uint32_t control, list[5];
+};
+
+// The next entry, at *region: false when the render may read no more
+static bool coreEntryNext(const struct Holly* H, struct HollyCore* C, uint32_t* region, struct CoreEntry* E) {
+	if (C->budget < CORE_PIXELS) {
+		return false;
+	}
+	C->budget -= CORE_PIXELS;
 	bool type2 = HOLLY_PVR(H, PVR_FPU_PARAM_CFG) & (1u << 21);
-	bool scaled = (scaler & 0xFFFF) != 0x400 || (scaler & 0x20000);
-	uint32_t half = HOLLY_PVR(H, PVR_HALF_OFFSET), backDepth = HOLLY_PVR(H, PVR_ISP_BACKGND_D) & ~15u;
-	if (scaled && !C->screen) {
+	E->control = taRegion(H, *region);
+	bool others = taRegionOthers(C, *region, E->control);
+	for (unsigned i = 0; i < 5; ++i) {
+		E->list[i] = !others && (i < 4 || type2) ? taRegion(H, *region + 4 + 4 * i) : 0x80000000;
+	}
+	E->control |= others ? 0x50000000 : 0;  // (no depth clear, no flush)
+	*region += type2 ? 24 : 20;
+	return true;
+}
+
+static struct CoreTile coreTileOf(const struct Holly* H, const struct CoreEntry* E) {
+	uint32_t half = HOLLY_PVR(H, PVR_HALF_OFFSET);
+	return (struct CoreTile) { (E->control >> 2) & 63, (E->control >> 8) & 63, half & 1 ? 0.5 : 0, half & 2 ? 0.5 : 0 };
+}
+
+// A tile drawn into the accumulation buffer
+static void coreTileDraw(struct Holly* H, struct HollyCore* C, const struct CoreEntry* E) {
+	const struct CoreTile T = coreTileOf(H, E);
+	uint32_t control = E->control;
+	const uint32_t* list = E->list;
+	bool type2 = HOLLY_PVR(H, PVR_FPU_PARAM_CFG) & (1u << 21), clears = !(control & 0x40000000);
+	C->count = 0;
+	memset(C->dirty, 0, sizeof(C->dirty));
+	if (clears) {
+		// the depth clear: the background everywhere
+		int background = coreBackground(H, C);
+		float z = taFloat(HOLLY_PVR(H, PVR_ISP_BACKGND_D) & ~15u);
+		for (unsigned pixel = 0; pixel < CORE_PIXELS; ++pixel) {
+			C->depth[pixel] = z;
+			C->tag[pixel] = background < 0 ? HOLLY_TA_NONE : (uint32_t) background;
+			C->dirty[pixel] = 1;
+		}
+	}
+	// the opaque polygons, then the punch-through ones, then their modifier volumes' areas, then
+	// what they show shaded
+	uint32_t opaque = C->count;
+	coreList(H, C, list[0], TA_LIST_OPAQUE);
+	uint32_t punchThrough = C->count;
+	coreList(H, C, list[4], TA_LIST_PUNCH_THROUGH);
+	uint32_t volumes = C->count;
+	coreList(H, C, list[1], TA_LIST_OPAQUE_MODIFIER);
+	uint32_t end = C->count;
+	coreDepth(H, C, &T, opaque, punchThrough, false);
+	coreDepth(H, C, &T, punchThrough, volumes, true);
+	memset(C->area, 0, sizeof(C->area));
+	if (volumes < end) {
+		coreVolumes(C, &T, volumes, end, C->depth);
+	}
+	for (unsigned pixel = 0, next; pixel < CORE_PIXELS; pixel = next) {
+		uint32_t tag = C->tag[pixel];
+		next = pixel + 1;
+		if (!C->dirty[pixel] || tag == HOLLY_TA_NONE) {
+			C->tied = C->tied || clears;  // (it shows what the tile before left there)
+			continue;
+		}
+		const struct HollyCorePoly* P = &C->polys[tag];
+		bool area = P->shadow && C->area[pixel];
+		while (next % CORE_TILE && C->dirty[next] && C->tag[next] == tag && (P->shadow && C->area[next]) == area) {
+			++next;
+		}
+		uint32_t colour[CORE_TILE];
+		double sx = T.tx * CORE_TILE + pixel % CORE_TILE + T.tsp, sy = T.ty * CORE_TILE + pixel / CORE_TILE + T.tsp;
+		coreShadeRow(H, P, sx, sy, area, next - pixel, colour);
+		if (P->list == TA_LIST_PUNCH_THROUGH) {
+			for (unsigned i = 0; i < next - pixel; ++i) {
+				colour[i] |= 0xFF000000;  // drawn with an alpha of 1
+			}
+		}
+		uint32_t tsp = P->tsp[area && P->volumes];
+		for (unsigned i = 0; C->watch && clears && tsp >> 26 != (1u << 3) && i < next - pixel; ++i) {
+			C->tied = C->tied || !(tsp >> 26 == (4u << 3 | 5) && colour[i] >> 24 == 255);  // (blended with what the tile before left)
+		}
+		coreBlendRow(C, pixel, tsp, colour, next - pixel);
+	}
+	// the translucent polygons: pre-sorted (the region's bit 29 with type 2 entries, else
+	// ISP_FEED_CFG bit 0), or sorted here with their modifier volumes
+	bool preSort = type2 ? control & 0x20000000 : HOLLY_PVR(H, PVR_ISP_FEED_CFG) & 1;
+	uint32_t translucent = C->count;
+	coreList(H, C, list[2], TA_LIST_TRANSLUCENT);
+	uint32_t translucentVolumes = C->count;
+	if (!preSort) {
+		coreList(H, C, list[3], TA_LIST_TRANSLUCENT_MODIFIER);
+	}
+	if (preSort) {
+		corePreSort(H, C, &T, translucent, translucentVolumes);
+	} else {
+		coreAutoSort(H, C, &T, translucent, translucentVolumes, translucentVolumes, C->count);
+	}
+}
+
+static inline bool coreScaled(const struct Holly* H) {
+	uint32_t scaler = HOLLY_PVR(H, PVR_SCALER_CTL);
+	return (scaler & 0xFFFF) != 0x400 || (scaler & 0x20000);
+}
+
+// Before a render's first tile
+static uint32_t coreBegin(const struct Holly* H, struct HollyCore* C) {
+	if (coreScaled(H) && !C->screen) {
 		C->screen = calloc(CORE_SCREEN_WIDTH * CORE_SCREEN_HEIGHT, 4);
 	}
 	C->screenWidth = C->screenHeight = 0;
 	hollyRegions(H, C);
 	// as many words of object lists as video RAM holds, a region entry counting as a tile's worth
 	C->budget = (H->vramMask + 1) / 4;
-	while (C->budget >= CORE_PIXELS) {
-		C->budget -= CORE_PIXELS;
-		uint32_t control = taRegion(H, region), list[5];
-		bool others = taRegionOthers(C, region, control);
-		for (unsigned i = 0; i < 5; ++i) {
-			list[i] = !others && (i < 4 || type2) ? taRegion(H, region + 4 + 4 * i) : 0x80000000;
-		}
-		control |= others ? 0x50000000 : 0;  // (no depth clear, no flush)
-		region += type2 ? 24 : 20;
-		struct CoreTile T = { (control >> 2) & 63, (control >> 8) & 63, half & 1 ? 0.5 : 0, half & 2 ? 0.5 : 0 };
-		C->count = 0;
-		memset(C->dirty, 0, sizeof(C->dirty));
-		if (!(control & 0x40000000)) {
-			// the depth clear: the background everywhere
-			int background = coreBackground(H, C);
-			float z = taFloat(backDepth);
-			for (unsigned pixel = 0; pixel < CORE_PIXELS; ++pixel) {
-				C->depth[pixel] = z;
-				C->tag[pixel] = background < 0 ? HOLLY_TA_NONE : (uint32_t) background;
-				C->dirty[pixel] = 1;
-			}
-		}
-		// the opaque polygons, then the punch-through ones, then their modifier volumes' areas, then
-		// what they show shaded
-		uint32_t opaque = C->count;
-		coreList(H, C, list[0], TA_LIST_OPAQUE);
-		uint32_t punchThrough = C->count;
-		coreList(H, C, list[4], TA_LIST_PUNCH_THROUGH);
-		uint32_t volumes = C->count;
-		coreList(H, C, list[1], TA_LIST_OPAQUE_MODIFIER);
-		uint32_t end = C->count;
-		coreDepth(H, C, &T, opaque, punchThrough, false);
-		coreDepth(H, C, &T, punchThrough, volumes, true);
-		memset(C->area, 0, sizeof(C->area));
-		if (volumes < end) {
-			coreVolumes(C, &T, volumes, end, C->depth);
-		}
-		for (unsigned pixel = 0; pixel < CORE_PIXELS; ++pixel) {
-			if (!C->dirty[pixel] || C->tag[pixel] == HOLLY_TA_NONE) {
-				continue;
-			}
-			const struct HollyCorePoly* P = &C->polys[C->tag[pixel]];
-			bool area = P->shadow && C->area[pixel];
-			double sx = T.tx * CORE_TILE + pixel % CORE_TILE + T.tsp, sy = T.ty * CORE_TILE + pixel / CORE_TILE + T.tsp;
-			uint32_t colour = coreShade(H, P, sx, sy, area);
-			if (P->list == TA_LIST_PUNCH_THROUGH) {
-				colour |= 0xFF000000;  // drawn with an alpha of 1
-			}
-			coreBlend(C, pixel, P->tsp[area && P->volumes], colour);
-		}
-		// the translucent polygons: pre-sorted (the region's bit 29 with type 2 entries, else
-		// ISP_FEED_CFG bit 0), or sorted here with their modifier volumes
-		bool preSort = type2 ? control & 0x20000000 : HOLLY_PVR(H, PVR_ISP_FEED_CFG) & 1;
-		uint32_t translucent = C->count;
-		coreList(H, C, list[2], TA_LIST_TRANSLUCENT);
-		uint32_t translucentVolumes = C->count;
-		if (!preSort) {
-			coreList(H, C, list[3], TA_LIST_TRANSLUCENT_MODIFIER);
-		}
-		if (preSort) {
-			corePreSort(H, C, &T, translucent, translucentVolumes);
-		} else {
-			coreAutoSort(H, C, &T, translucent, translucentVolumes, translucentVolumes, C->count);
-		}
-		if (!(control & 0x10000000)) {
+	return HOLLY_PVR(H, PVR_REGION_BASE) & 0xFFFFFC;
+}
+
+static void hollyRender(struct Holly* H, struct HollyCore* C) {
+	uint32_t region = coreBegin(H, C);
+	bool scaled = coreScaled(H);
+	struct CoreEntry E;
+	while (coreEntryNext(H, C, &region, &E)) {
+		coreTileDraw(H, C, &E);
+		if (!(E.control & 0x10000000)) {
+			const struct CoreTile T = coreTileOf(H, &E);
 			coreFlush(H, C, &T, scaled && C->screen);
 		}
-		if ((control & 0x80000000) && !taRegionMore(H, C, &region)) {
+		if ((E.control & 0x80000000) && !taRegionMore(H, C, &region)) {
 			break;
 		}
 	}

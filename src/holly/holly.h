@@ -159,11 +159,19 @@ struct HollyCore {
 	uint8_t dirty[1024], area[1024], inside[1024];
 	float lastZ[1024], layerZ[1024];
 	uint32_t lastPoly[1024], layerPoly[1024];
+	struct CoreFound* found;  // coreAutoSort()'s rows
+	uint32_t foundRoom;
 	struct HollyCorePoly* polys;
 	uint32_t count, capacity;
 	uint32_t* screen;
 	unsigned screenWidth, screenHeight;
 	uint32_t budget;
+	// For the tiles drawn on threads (core-thread.inc), each with a struct HollyCore of its own: watch, whether
+	// tied is to be set when a tile isn't on its own (it reads video RAM that the render's tiles write, or
+	// shows what the tile before it left); watched, where they write, first and last plus 1, as 32-bit path
+	// offsets and as 64-bit ones
+	bool watch, tied;
+	uint32_t watched[2][2];
 	// The NAOMI 2's two region arrays, for this render (holly.inc's hollyRegions()): whether the walks
 	// go on into the second CLX2's, and the tiles the first's names (a bit for each, by row), which the
 	// second's entries leave alone

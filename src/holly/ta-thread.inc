@@ -711,6 +711,22 @@ static inline bool dcTaWritten(struct DC* dc, uint32_t at) {
 	return true;
 }
 
+// Whether words first to last (32-bit path offsets) are nothing to the thread: none of dcTaWritten()'s places
+static inline bool taSpansMeet(const struct TaSpans* S, uint32_t first, uint32_t last) {
+	for (unsigned i = 0; i < S->count; ++i) {
+		if (taMeet(first, last, S->at[i][0], S->at[i][1])) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static inline bool dcTaRowApart(struct DC* dc, uint32_t first, uint32_t last) {
+	const struct DcTaThread* T = dc->taThread;
+	return !T->feeding || (!taSpansMeet(&T->lists, first, last) && !taSpansMeet(&T->sceneAt, first, last) && !taSpansMeet(&T->params, first, last) &&
+	                       !taMeet(first, last, T->madeLow, T->madeHigh));
+}
+
 // The registers the thread changed back where a state has them; the thread's from there
 static void dcTaRegsBack(struct DC* dc) {
 	struct DcTaThread* T = dc->taThread;
@@ -917,6 +933,12 @@ void dcSceneInto(struct DC* dc, struct HollyScene* into, void (*ready)(void* use
 static inline bool dcTaWritten(struct DC* dc, uint32_t at) {
 	(void) dc;
 	(void) at;
+	return true;
+}
+static inline bool dcTaRowApart(struct DC* dc, uint32_t first, uint32_t last) {
+	(void) dc;
+	(void) first;
+	(void) last;
 	return true;
 }
 bool dcSetTaThread(struct DC* dc, bool on) {

@@ -109,6 +109,8 @@ struct DC {
 	bool leanFloat;
 	// The tile accelerator's thread (dcSetTaThread(); NULL for none), a struct DcTaQueue first
 	struct DcTaThread* taThread;
+	// The CPU's renderer's threads, when dcSetRenderThreads() turned them on (holly/core-thread.inc)
+	struct DcRenderThreads* renderThreads;
 	// The sound side's (dcSetSoundThread())
 	struct DcSoundThread* soundThread;
 	// While the recompiler goes round a loop on the exact CPU to see whether it waits (jit.c)
@@ -336,6 +338,9 @@ bool dcSetRecompiler(struct DC* dc, bool on);
 bool dcSetBlocks(struct DC* dc, bool on);
 // Main RAM at a CPU address written from outside the machine (a cheat): what was compiled or decoded from it goes
 void dcRamWritten(struct DC* dc, uint32_t address, uint32_t size);
+// The CPU's renderer draws its tiles on that many threads, the calling one among them (up to 9; 0 or 1, the
+// default, for it alone): the same pixels at the same clocks. False when they couldn't be started.
+bool dcSetRenderThreads(struct DC* dc, unsigned threads);
 // Balanced float on or off: single-precision arithmetic, FIPR and FTRV worked in the host's floating
 // point, fast but not as the chip rounds them and without its exception flags, by the interpreter and the
 // recompiler alike. It starts off (exact).
