@@ -75,7 +75,9 @@
 
 // The PowerVR2's registers read here, by their offsets (holly.inc and core.inc name them)
 enum {
-	PVR_FB_W_SOF1 = 0x060, PVR_FPU_SHAD_SCALE = 0x074, PVR_HALF_OFFSET = 0x080, PVR_FOG_COL_RAM = 0x0B0, PVR_FOG_COL_VERT = 0x0B4,
+	PVR_FB_W_CTRL = 0x048, PVR_FB_W_LINESTRIDE = 0x04C, PVR_FB_W_SOF1 = 0x060, PVR_FB_W_SOF2 = 0x064,
+	PVR_FB_Y_CLIP = 0x06C, PVR_FPU_SHAD_SCALE = 0x074, PVR_HALF_OFFSET = 0x080, PVR_FOG_COL_RAM = 0x0B0,
+	PVR_FOG_COL_VERT = 0x0B4,
 	PVR_FOG_DENSITY = 0x0B8, PVR_FOG_CLAMP_MAX = 0x0BC, PVR_FOG_CLAMP_MIN = 0x0C0, PVR_SPG_CONTROL = 0x0D0, PVR_TEXT_CONTROL = 0x0E4,
 	PVR_SCALER_CTL = 0x0F4, PVR_PT_ALPHA_REF = 0x11C, PVR_FOG_TABLE = 0x200,
 };
@@ -148,6 +150,8 @@ struct Frame {
 	unsigned width, height, across, factor;
 	uint32_t render;
 	uint64_t used;
+	// Where video RAM is to have it (32-bit path offsets), with what registers, for gpuFetch()
+	uint32_t first, end, registers[DC_DRAWN_REGS];
 };
 
 enum { DRAW_POLYGONS, DRAW_VOLUMES };
@@ -195,7 +199,8 @@ struct TextureOf {
 
 // A render as it was at STARTRENDER, for the thread that draws, with nothing of the machine's in it: the
 // scene, a texture for each volume of each polygon (NULL for none), the textures' work and its pixels, the
-// registers, and the target. A render to a texture has its pixels read back into read, as ARGB.
+// registers, and the target. A render to a texture has its pixels read back into read, as ARGB; a fetch
+// draws nothing, and has the target's (fetchWidth by fetchHeight).
 struct Job {
 	struct HollyScene scene;
 	// The scene comes later, from the tile accelerator's thread (dc.h's dcSetRendererLate()): whether it has
@@ -210,7 +215,8 @@ struct Job {
 	size_t dataCount, dataCapacity;
 	struct Registers registers;
 	int scale;
-	bool fogZero, clampNone, fastFiltering, fastShading, toTexture, readOk;
+	bool fogZero, clampNone, fastFiltering, fastShading, toTexture, fetch, readOk;
+	int fetchWidth, fetchHeight;
 	struct Tex *target, *depth;
 	struct Picture* picture;
 	void* wait;
@@ -1592,11 +1598,63 @@ static void drawPass(struct Gpu* G, const struct Job* J, int width, int height, 
 	gfxEndPass(D);
 }
 
+// The target's pixels into the job's read
+static void readBack(struct Gpu* G, struct Job* J, int width, int height) {
+	GfxDevice* D = G->device;
+	size_t bytes = (size_t) width * height * 4;
+	if (!G->readback || G->readbackSize < bytes) {
+		if (G->readback) {
+			gfxDestroyReadback(D, G->readback);
+		}
+		G->readback = gfxCreateReadback(D, bytes);
+		G->readbackSize = G->readback ? bytes : 0;
+	}
+	if (G->readback) {
+		gfxReadTexture(D, G->readback, J->target->gfx, 0, 0, width, height);
+		const uint8_t* rgba = gfxReadbackWait(D, G->readback);
+		for (size_t i = 0; rgba && i < (size_t) width * height; ++i) {
+			J->read[i] = (uint32_t) rgba[4 * i + 3] << 24 | (uint32_t) rgba[4 * i] << 16 | (uint32_t) rgba[4 * i + 1] << 8 | rgba[4 * i + 2];
+		}
+		J->readOk = rgba != NULL;
+	}
+}
+
+// The job's pass, and a render to a texture read back
+static void drawJob(struct Gpu* G, struct Job* J) {
+	GfxDevice* D = G->device;
+	const struct HollyScene* S = &J->scene;
+	int scale = J->scale, width = (int) S->width * scale, height = (int) S->height * scale;
+	// what the draws read, made and sent before the pass: the vertices and the registers
+	draws(G, S, scale);
+	GfxRef vertices = { 0 }, indices = { 0 }, uniforms = { 0 };
+	struct HollySceneVertex* v = G->indexCount ? gfxStream(D, (S->vertexCount + 3) * sizeof(*S->vertices), 16, &vertices) : NULL;
+	void* at = G->indexCount ? gfxStream(D, G->indexCount * sizeof(*G->indices), 16, &indices) : NULL;
+	struct Registers* R = gfxStream(D, sizeof(struct Registers), 256, &uniforms);
+	bool made = J->target && J->target->gfx && J->depth && J->depth->gfx && R && ((v && at) || !G->indexCount);
+	if (v && at) {
+		memcpy(v, S->vertices, S->vertexCount * sizeof(*S->vertices));
+		// (volumeGroup()'s fill)
+		float x = (float) S->width, y = (float) S->height;
+		v[S->vertexCount] = (struct HollySceneVertex) { .x = -x, .y = -y, .z = 1 };
+		v[S->vertexCount + 1] = (struct HollySceneVertex) { .x = 5 * x, .y = -y, .z = 1 };
+		v[S->vertexCount + 2] = (struct HollySceneVertex) { .x = -x, .y = 5 * y, .z = 1 };
+		memcpy(at, G->indices, G->indexCount * sizeof(*G->indices));
+	}
+	if (R) {
+		*R = J->registers;
+	}
+	if (made) {
+		drawPass(G, J, width, height, vertices, indices, uniforms);
+	}
+	if (made && J->toTexture) {
+		readBack(G, J, width, height);
+	}
+}
+
 // The job's work on the device: its textures made and filled, the pass drawn, a render to a texture read
 // back, and the textures let go
 static void run(struct Gpu* G, struct Job* J) {
 	GfxDevice* D = G->device;
-	const struct HollyScene* S = &J->scene;
 	G->job = J;
 	G->fogZero = J->fogZero;
 	G->clampNone = J->clampNone;
@@ -1624,46 +1682,10 @@ static void run(struct Gpu* G, struct Job* J) {
 		}
 		pthread_mutex_unlock(&G->lock);
 	}
-	int scale = J->scale, width = (int) S->width * scale, height = (int) S->height * scale;
-	// what the draws read, made and sent before the pass: the vertices and the registers
-	draws(G, S, scale);
-	GfxRef vertices = { 0 }, indices = { 0 }, uniforms = { 0 };
-	struct HollySceneVertex* v = G->indexCount ? gfxStream(D, (S->vertexCount + 3) * sizeof(*S->vertices), 16, &vertices) : NULL;
-	void* at = G->indexCount ? gfxStream(D, G->indexCount * sizeof(*G->indices), 16, &indices) : NULL;
-	struct Registers* R = gfxStream(D, sizeof(struct Registers), 256, &uniforms);
-	bool made = J->target && J->target->gfx && J->depth && J->depth->gfx && R && ((v && at) || !G->indexCount);
-	if (v && at) {
-		memcpy(v, S->vertices, S->vertexCount * sizeof(*S->vertices));
-		// (volumeGroup()'s fill)
-		float x = (float) S->width, y = (float) S->height;
-		v[S->vertexCount] = (struct HollySceneVertex) { .x = -x, .y = -y, .z = 1 };
-		v[S->vertexCount + 1] = (struct HollySceneVertex) { .x = 5 * x, .y = -y, .z = 1 };
-		v[S->vertexCount + 2] = (struct HollySceneVertex) { .x = -x, .y = 5 * y, .z = 1 };
-		memcpy(at, G->indices, G->indexCount * sizeof(*G->indices));
-	}
-	if (R) {
-		*R = J->registers;
-	}
-	if (made) {
-		drawPass(G, J, width, height, vertices, indices, uniforms);
-	}
-	if (made && J->toTexture) {
-		size_t bytes = (size_t) width * height * 4;
-		if (!G->readback || G->readbackSize < bytes) {
-			if (G->readback) {
-				gfxDestroyReadback(D, G->readback);
-			}
-			G->readback = gfxCreateReadback(D, bytes);
-			G->readbackSize = G->readback ? bytes : 0;
-		}
-		if (G->readback) {
-			gfxReadTexture(D, G->readback, J->target->gfx, 0, 0, width, height);
-			const uint8_t* rgba = gfxReadbackWait(D, G->readback);
-			for (size_t i = 0; rgba && i < (size_t) width * height; ++i) {
-				J->read[i] = (uint32_t) rgba[4 * i + 3] << 24 | (uint32_t) rgba[4 * i] << 16 | (uint32_t) rgba[4 * i + 1] << 8 | rgba[4 * i + 2];
-			}
-			J->readOk = rgba != NULL;
-		}
+	if (J->fetch) {
+		readBack(G, J, J->fetchWidth, J->fetchHeight);
+	} else {
+		drawJob(G, J);
 	}
 	for (uint32_t i = 0; i < J->opCount; ++i) {
 		if (J->ops[i].kind == OP_DROP) {
@@ -1696,6 +1718,91 @@ static void sceneReady(void* user, struct HollyScene* scene) {
 	pthread_mutex_unlock(&G->lock);
 }
 
+static void give(struct Gpu* G, struct Job* J) {
+	if (!G->threaded) {
+		run(G, J);
+		++G->given;
+		++G->done;
+	} else {
+		pthread_mutex_lock(&G->lock);
+		++G->given;
+		pthread_cond_broadcast(&G->changed);
+		pthread_mutex_unlock(&G->lock);
+	}
+}
+
+static bool readRoom(struct Job* J, size_t count) {
+	if (count > J->readCapacity) {
+		free(J->read);
+		J->read = malloc(count * sizeof(*J->read));
+		J->readCapacity = J->read ? count : 0;
+	}
+	return J->read;
+}
+
+// The console is about to read or write a frame that video RAM doesn't have yet: each such one at the
+// console's own size, the oldest first (they may share memory). One that something else has written over
+// since stays as video RAM has it, as in gpuShow().
+void gpuFetch(void* user, struct DC* dc) {
+	struct Gpu* G = user;
+	bool here[FRAMES];
+	for (unsigned i = 0; i < FRAMES; ++i) {
+		const struct Frame* F = &G->frames[i];
+		here[i] = F->picture && F->end > F->first && dcDrawnHere(dc, F->first, F->end) &&
+		          !dcDrawnOverSince(dc, F->first, F->end, F->render);
+	}
+	for (;;) {
+		struct Frame* F = NULL;
+		for (unsigned i = 0; i < FRAMES; ++i) {
+			if (here[i] && (!F || (int32_t) (G->frames[i].render - F->render) < 0)) {
+				F = &G->frames[i];
+			}
+		}
+		if (!F) {
+			return;
+		}
+		here[F - G->frames] = false;
+		waitFor(G, G->given);
+		struct Job* J = making(G);
+		unsigned width = (unsigned) F->picture->width, height = (unsigned) F->picture->height, scale = width / F->width;
+		if (!F->picture->texture || !F->picture->texture->gfx || !readRoom(J, (size_t) width * height)) {
+			continue;
+		}
+		J->fetch = true;
+		J->toTexture = J->late = false;
+		J->target = F->picture->texture;
+		J->picture = NULL;
+		J->fetchWidth = (int) width;
+		J->fetchHeight = (int) height;
+		give(G, J);
+		waitFor(G, G->given);
+		if (!J->readOk) {
+			continue;
+		}
+		for (unsigned y = 0; scale > 1 && y < F->height; ++y) {
+			for (unsigned x = 0; x < F->width; ++x) {
+				J->read[(size_t) y * F->width + x] = J->read[(size_t) (y * scale + scale / 2) * width + x * scale + scale / 2];
+			}
+		}
+		dcWriteDrawn(dc, J->read, F->width, F->height, F->registers, F->first, F->end);
+	}
+}
+
+// Where the frame goes in video RAM, for gpuFetch()
+static void frameDrawn(struct DC* dc, struct Frame* F) {
+	memcpy(F->registers, &PVR(dc, PVR_FB_W_CTRL), sizeof(F->registers));
+	uint32_t scaler = PVR(dc, PVR_SCALER_CTL), last = (PVR(dc, PVR_FB_Y_CLIP) >> 16) & 0x3FF;
+	uint32_t lines = (uint32_t) (((uint64_t) F->height * 0x400 + F->factor - 1) / F->factor), stride = (PVR(dc, PVR_FB_W_LINESTRIDE) & 0x1FF) * 8;
+	lines = scaler & 0x20000 ? (lines + 1) / 2 : lines;
+	lines = lines < last + 1 ? lines : last + 1;
+	F->first = PVR(dc, (scaler & 0x60000) == 0x60000 ? PVR_FB_W_SOF2 : PVR_FB_W_SOF1) & dc->holly.vramMask;
+	F->end = F->first + lines * stride;
+	// (not a NAOMI 2's, whose second CLX2 has video RAM of its own)
+	if (F->end > F->first && !dc->holly.vramB) {
+		dcDrawn(dc, F->first, F->end);
+	}
+}
+
 bool gpuRender(void* user, struct DC* dc) {
 	struct Gpu* G = user;
 	bool late = dc->late.on;
@@ -1722,6 +1829,7 @@ bool gpuRender(void* user, struct DC* dc) {
 	G->render = dc->core.renders;
 	J->scale = scale;
 	J->toTexture = toTexture;
+	J->fetch = false;
 	J->fastFiltering = G->wantFiltering;
 	J->fastShading = G->wantShading;
 	// The scene: its polygons are the job's from here, and the machine gets the ones of the job before
@@ -1775,11 +1883,7 @@ bool gpuRender(void* user, struct DC* dc) {
 			G->copyHeight = height;
 		}
 		J->target = G->copy;
-		if ((size_t) width * height > J->readCapacity) {
-			free(J->read);
-			J->read = malloc((size_t) width * height * sizeof(*J->read));
-			J->readCapacity = J->read ? (size_t) width * height : 0;
-		}
+		readRoom(J, (size_t) width * height);
 	} else {
 		F = frameFor(G, sof1 & dc->holly.vramMask, width, height);
 		J->target = F ? F->picture->texture : NULL;
@@ -1804,20 +1908,12 @@ bool gpuRender(void* user, struct DC* dc) {
 		F->across = scaler & 0x10000 ? 2 : 1;
 		F->factor = scaler & 0xFFFF ? scaler & 0xFFFF : 0x400;
 		F->render = G->render;
+		frameDrawn(dc, F);
 	}
 	if (late) {
 		dcSceneInto(dc, &J->scene, sceneReady, G);
 	}
-	if (!G->threaded) {
-		run(G, J);
-		++G->given;
-		++G->done;
-	} else {
-		pthread_mutex_lock(&G->lock);
-		++G->given;
-		pthread_cond_broadcast(&G->changed);
-		pthread_mutex_unlock(&G->lock);
-	}
+	give(G, J);
 	if (toTexture) {
 		// (into video RAM, as the CPU's renderer writes it, which the console sees at once)
 		waitFor(G, G->given);
@@ -1922,19 +2018,20 @@ bool gpuPixels(struct Gpu* G, GfxTexture* target, const uint32_t* from, unsigned
 		}
 		G->pictureWidth = (int) width > G->pictureWidth ? (int) width : G->pictureWidth;
 		G->pictureHeight = (int) height > G->pictureHeight ? (int) height : G->pictureHeight;
-		G->picture = gfxCreateTexture(D, &(struct GfxTextureInfo) { G->pictureWidth, G->pictureHeight, GFX_FORMAT_BGRA8, GFX_TEXTURE_SAMPLED, 1 });
+		G->picture = gfxCreateTexture(D, &(struct GfxTextureInfo) { G->pictureWidth, G->pictureHeight, GFX_FORMAT_RGBA8, GFX_TEXTURE_SAMPLED, 1 });
 		if (!G->picture) {
 			return false;
 		}
 	}
-	// (opaque: the frontend may mind the alpha)
+	// (opaque: the frontend may mind the alpha; and as RGBA, since OpenGL's blit would swap BGRA's red and blue)
 	uint32_t* p = malloc((size_t) width * height * sizeof(*p));
 	if (!p) {
 		return false;
 	}
 	for (unsigned y = 0; y < height; ++y) {
 		for (unsigned x = 0; x < width; ++x) {
-			p[(size_t) y * width + x] = from[y * pitch + x] | 0xFF000000;
+			uint32_t c = from[y * pitch + x];
+			p[(size_t) y * width + x] = 0xFF000000 | (c & 0xFF) << 16 | (c & 0xFF00) | ((c >> 16) & 0xFF);
 		}
 	}
 	gfxUploadTexture(D, G->picture, 0, 0, (int) width, (int) height, p, 0);

@@ -665,6 +665,7 @@ int main(int argc, char** argv) {
 		gpuSetFastFiltering(gpu, fastGpu);
 		gpuSetFastShading(gpu, fastShading);
 		dcSetRenderer(dc, gpuRender, gpu);
+		dcSetRendererFetch(dc, gpuFetch);
 	}
 #else
 	if (gpuName) {

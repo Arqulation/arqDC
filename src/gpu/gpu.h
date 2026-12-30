@@ -51,6 +51,8 @@ void gpuSetFastFiltering(struct Gpu* gpu, bool fast);
 void gpuSetFastShading(struct Gpu* gpu, bool fast);
 // dcSetRenderer()'s draw, with the struct Gpu: the render in dc->scene.
 bool gpuRender(void* gpu, struct DC* dc);
+// dcSetRendererFetch()'s fetch: the frames the console's own accesses to video RAM need there.
+void gpuFetch(void* gpu, struct DC* dc);
 // The picture the video output shows, scale times its size (dcFramebuffer()'s), drawn into target from
 // the GPU's render of the frame buffer it reads where there is one, else from video RAM. False when the
 // output is off.

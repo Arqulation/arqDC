@@ -220,6 +220,18 @@ static inline uint32_t dcRead(struct DC* dc, uint32_t a, unsigned size);
 // first), then the G2 bus's expansion devices (H'01000000-H'01FFFFFF: none here, so nothing answers,
 // as on a NAOMI that isn't linked to other boards); area 1 the video RAM by its two paths; area 3 the
 // RAM, mirrored.
+// The console reads or writes video RAM where a render is still only on the GPU: all such renders written
+// there first
+static __attribute__((noinline, cold)) void dcFetchDrawn(struct DC* dc) {
+	if (dc->rendererFetch) {
+		dc->rendererFetch(dc->rendererUser, dc);
+	}
+	// (what is left had no picture any more)
+	for (uint32_t i = 0; i < sizeof(dc->drawn); ++i) {
+		dc->drawn[i] &= 2;
+	}
+}
+
 static inline uint8_t* dcMemory(struct DC* dc, uint32_t a, bool write) {
 	switch (a >> 26) {
 	case 0:
@@ -240,7 +252,12 @@ static inline uint8_t* dcMemory(struct DC* dc, uint32_t a, bool write) {
 		uint32_t offset = a & dc->holly.vramMask;
 		// (H'06000000 on: the NAOMI 2's second CLX2's own, elsewhere the same)
 		uint8_t* vram = (a & 0x02000000) && dc->holly.vramB ? dc->holly.vramB : dc->holly.vram;
-		return vram + ((a >> 24) & 1 ? hollyVram32(offset) : offset);
+		bool path32 = (a >> 24) & 1;
+		uint32_t at = path32 ? offset : (offset & 0x800000) | (offset & 4) << 20 | ((offset >> 1) & 0x3FFFFC);
+		if (dc->drawn[at >> 11] == 1) {
+			dcFetchDrawn(dc);
+		}
+		return vram + (path32 ? hollyVram32(offset) : offset);
 	}
 	case 2:
 		// the NAOMI 2's Elan's RAM
@@ -1204,6 +1221,8 @@ static void dcResetParts(struct DC* dc) {
 	for (unsigned i = 0; i < HOLLY_VRAM_MAX >> 12; ++i) {
 		dc->core.written[i] = dc->core.renders;
 	}
+	memset(dc->drawn, 0, sizeof(dc->drawn));
+	memset(dc->drawnBack, 0, sizeof(dc->drawnBack));
 	hollyTaRunsDrop(&dc->taRuns);
 }
 
@@ -1351,12 +1370,30 @@ static void dcTakeRam(struct DC* dc, const uint8_t* from) {
 static void dcTakeHolly(struct DC* dc, const uint8_t* from) {
 	dcTaSync(dc);
 	const uint8_t* vram = from + offsetof(struct Holly, vram);
+	uint64_t now = dc->cpu.cycles;
+	bool back = false;
 	for (uint32_t page = 0; page < (dc->holly.vramMask + 1) >> 12; ++page) {
-		if (memcmp(dc->holly.vram + (page << 12), vram + (page << 12), 1u << 12)) {
+		bool differs = memcmp(dc->holly.vram + (page << 12), vram + (page << 12), 1u << 12);
+		if (differs) {
 			dc->core.written[page] = dc->core.renders;
 			memcpy(dc->holly.vram + (page << 12), vram + (page << 12), 1u << 12);
 		}
+		// a render on the GPU (dcDrawn()): written here since the state was made, it's only there again, and
+		// as good; drawn since, it isn't the state's
+		for (uint32_t i = (page & 0x800) << 1 | (page & 0x7FF), b = 0; b < 2; ++b, i += 0x800) {
+			if (!dc->drawn[i]) {
+				continue;
+			}
+			if (now < dc->drawnAt[i] || (dc->drawn[i] == 1 && differs)) {
+				dc->drawn[i] = 0;
+			} else if (dc->drawn[i] == 2 && now < dc->fetchedAt[i]) {
+				dc->drawn[i] = 1;
+				dc->drawnBack[page] = dc->core.written[page];
+				back = true;
+			}
+		}
 	}
+	dc->core.renders += back;  // (so that a write from here on tells from drawnBack[]'s)
 	uint8_t* vramB = dc->holly.vramB;
 	memcpy(&dc->holly, from, offsetof(struct Holly, vram));
 	dc->holly.vramB = vramB;
@@ -2129,6 +2166,45 @@ static void dcRender(struct DC* dc) {
 void dcSetRenderer(struct DC* dc, bool (*draw)(void* user, struct DC* dc), void* user) {
 	dc->renderer = draw;
 	dc->rendererUser = user;
+	dc->rendererFetch = NULL;
+	memset(dc->drawn, 0, sizeof(dc->drawn));
+}
+
+void dcSetRendererFetch(struct DC* dc, void (*fetch)(void* user, struct DC* dc)) {
+	dc->rendererFetch = fetch;
+}
+
+void dcDrawn(struct DC* dc, uint32_t first, uint32_t end) {
+	for (uint32_t page = first >> 11; page <= (end - 1) >> 11; ++page) {
+		uint32_t i = page & (dc->holly.vramMask >> 11);
+		dc->drawn[i] = 1;
+		dc->drawnAt[i] = dc->cpu.cycles;
+	}
+}
+
+bool dcDrawnHere(const struct DC* dc, uint32_t first, uint32_t end) {
+	for (uint32_t page = first >> 11; page <= (end - 1) >> 11; ++page) {
+		if (dc->drawn[page & (dc->holly.vramMask >> 11)] == 1) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void dcWriteDrawn(struct DC* dc, const uint32_t* pixels, unsigned width, unsigned height, const uint32_t* registers, uint32_t first, uint32_t end) {
+	uint32_t* at = &HOLLY_PVR(&dc->holly, PVR_FB_W_CTRL);
+	uint32_t now[DC_DRAWN_REGS], written[HOLLY_VRAM_MAX >> 12];
+	memcpy(now, at, sizeof(now));
+	memcpy(written, dc->core.written, sizeof(written));
+	memcpy(at, registers, sizeof(now));
+	hollyWriteRender(&dc->holly, &dc->core, pixels, width, height);
+	memcpy(at, now, sizeof(now));
+	memcpy(dc->core.written, written, sizeof(written));
+	for (uint32_t page = first >> 11; page <= (end - 1) >> 11; ++page) {
+		uint32_t i = page & (dc->holly.vramMask >> 11);
+		dc->drawn[i] = 2;
+		dc->fetchedAt[i] = dc->cpu.cycles;
+	}
 }
 
 void dcSetRendererLate(struct DC* dc, bool on) {
@@ -2143,17 +2219,22 @@ void dcTextureSpan(const struct DC* dc, uint32_t tcw, uint32_t tsp, uint32_t* fi
 	hollyTextureSpan(&dc->holly, tcw, tsp, first, end);
 }
 
-bool dcVramWrittenSince(const struct DC* dc, uint32_t first, uint32_t end, uint32_t render) {
+static bool dcWrittenSince(const struct DC* dc, uint32_t first, uint32_t end, uint32_t render, const uint32_t* but) {
 	uint32_t size = dc->holly.vramMask + 1;
 	if (end - first >= size) {
 		end = first + size;
 	}
 	for (uint32_t page = first >> 12; page <= (end - 1) >> 12; ++page) {
-		if ((int32_t) (dc->core.written[page & (dc->holly.vramMask >> 12)] - render) >= 0) {
+		uint32_t at = page & (dc->holly.vramMask >> 12), written = dc->core.written[at];
+		if ((int32_t) (written - render) >= 0 && !(but && but[at] == written)) {
 			return true;
 		}
 	}
 	return false;
+}
+
+bool dcVramWrittenSince(const struct DC* dc, uint32_t first, uint32_t end, uint32_t render) {
+	return dcWrittenSince(dc, first, end, render, NULL);
 }
 
 // Where a 32-bit path offset's word is by the 64-bit path, near enough to say which pages a span takes:
@@ -2163,20 +2244,24 @@ static uint32_t path64(uint32_t a) {
 	return (a & 0xFF800000u) | ((a & 0x3FFFFFu) << 1);
 }
 
-// Only the 4 KB pages that are all the frame buffer's count: the ones it begins and ends in are shared, and
+// Only the 4 KB pages that are all the picture's count: the ones it begins and ends in are shared, and
 // KallistiOS's first texture begins in the last, so a render to it would lose the screen's picture
+bool dcDrawnOverSince(const struct DC* dc, uint32_t first, uint32_t end, uint32_t render) {
+	uint32_t from = path64(first), to = path64(end - 1) + 8;
+	uint32_t whole = (from + 0xFFF) & ~0xFFFu, wholeEnd = to & ~0xFFFu;
+	if (whole < wholeEnd) {  // (else too short to have a page of its own)
+		from = whole;
+		to = wholeEnd;
+	}
+	return dcWrittenSince(dc, from, to, render, dc->drawnBack);
+}
+
 bool dcFramebufferWrittenSince(const struct DC* dc, uint32_t render) {
 	bool interlaced = HOLLY_PVR(&dc->holly, PVR_SPG_CONTROL) & 0x10;
 	for (unsigned field = 0; field <= (interlaced ? 1u : 0u); ++field) {
 		uint32_t first, end;
 		dcFramebufferSpan(dc, field, &first, &end);
-		uint32_t from = path64(first), to = path64(end - 1) + 8;
-		uint32_t whole = (from + 0xFFF) & ~0xFFFu, wholeEnd = to & ~0xFFFu;
-		if (whole < wholeEnd) {  // (else too short to have a page of its own)
-			from = whole;
-			to = wholeEnd;
-		}
-		if (dcVramWrittenSince(dc, from, to, render)) {
+		if (dcDrawnOverSince(dc, first, end, render)) {
 			return true;
 		}
 	}

@@ -419,6 +419,7 @@ static void gpuStart(GfxDevice* made, const char* error) {
 	}
 	if (dc) {
 		dcSetRenderer(dc, gpuRender, gpu);
+		dcSetRendererFetch(dc, gpuFetch);
 		dcSetRendererLate(dc, egl != NULL);
 	}
 }

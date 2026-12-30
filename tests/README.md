@@ -182,3 +182,9 @@ headers made for those that keep only the user data.
 arqDC's own boot ROM (`src/bios`), used without a `dc_boot.bin`: its font is unpacked and drawn, and with
 no disc it starts and sets the addresses of the services games call. It needs nothing outside the
 repository.
+
+## drawntest
+
+A render to the screen that is only on the GPU: video RAM gets it at the console's first read or write
+there, with the registers it was drawn with, and once; and again after a state from before that, but not
+after one from since. It needs nothing outside the repository.

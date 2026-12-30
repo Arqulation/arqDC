@@ -181,6 +181,14 @@ struct DC {
 	} late;
 	bool (*renderer)(void* user, struct DC* dc);
 	void* rendererUser;
+	// Its renders that are still only on the GPU (dcDrawn()): for each 2 KB of video RAM by its 32-bit path
+	// offset, 1 for one there, 2 for one that has been written here since; and the CPU's clocks at both
+	void (*rendererFetch)(void* user, struct DC* dc);
+	uint8_t drawn[HOLLY_VRAM_MAX >> 11];
+	uint64_t drawnAt[HOLLY_VRAM_MAX >> 11], fetchedAt[HOLLY_VRAM_MAX >> 11];
+	// core.written[]'s count for a 4 KB page where that was a state putting back what was there before such a
+	// render was written, which so is still good
+	uint32_t drawnBack[HOLLY_VRAM_MAX >> 12];
 	// (called with no sector to fill when a read is about to start there: gdImageRead())
 	bool (*discRead)(void* user, uint32_t fad, uint8_t* sector);
 	void* discUser;
@@ -369,6 +377,18 @@ void dcTextureSpan(const struct DC* dc, uint32_t tcw, uint32_t tsp, uint32_t* fi
 bool dcVramWrittenSince(const struct DC* dc, uint32_t first, uint32_t end, uint32_t render);
 bool dcFramebufferWrittenSince(const struct DC* dc, uint32_t render);
 void dcPalette(const struct DC* dc, uint32_t* out);
+// A render to the screen stays on the GPU, and video RAM has it only once something of the console's reads
+// or writes there. dcDrawn() says where one is (32-bit path offsets, first and end). At the first such
+// access fetch is called, to write each that dcDrawnHere() still has there with dcWriteDrawn(): its pixels
+// as dcWriteRender()'s, and the DC_DRAWN_REGS registers from FB_W_CTRL on as they were at its STARTRENDER.
+// The pages don't count as written since. dcDrawnOverSince() is dcVramWrittenSince() for such a render's
+// own memory (32-bit path offsets). dcSetRenderer() forgets fetch.
+enum { DC_DRAWN_REGS = 53 };
+void dcSetRendererFetch(struct DC* dc, void (*fetch)(void* user, struct DC* dc));
+void dcDrawn(struct DC* dc, uint32_t first, uint32_t end);
+bool dcDrawnOverSince(const struct DC* dc, uint32_t first, uint32_t end, uint32_t render);
+bool dcDrawnHere(const struct DC* dc, uint32_t first, uint32_t end);
+void dcWriteDrawn(struct DC* dc, const uint32_t* pixels, unsigned width, unsigned height, const uint32_t* registers, uint32_t first, uint32_t end);
 void dcWriteRender(struct DC* dc, const uint32_t* pixels, unsigned width, unsigned height);
 // For the runner's trace: the instruction at a virtual address, and its name.
 uint16_t dcPeek(struct DC* dc, uint32_t address);
