@@ -191,6 +191,12 @@ struct DC {
 	// core.written[]'s count for a 4 KB page where that was a state putting back what was there before such a
 	// render was written, which so is still good
 	uint32_t drawnBack[HOLLY_VRAM_MAX >> 12];
+	// And its renders' count for each 2 KB where a state took a render away, or what was written over one
+	uint32_t drawnLost[HOLLY_VRAM_MAX >> 11];
+	// Such renders as dcStateSaveWhole() last had them for its states, where they'd be in video RAM, and for
+	// each 2 KB drawnAt[] of the one there plus 1
+	uint8_t* drawnCopy;
+	uint64_t drawnCopyAt[HOLLY_VRAM_MAX >> 11];
 	// (called with no sector to fill when a read is about to start there: gdImageRead())
 	bool (*discRead)(void* user, uint32_t fad, uint8_t* sector);
 	void* discUser;
@@ -271,6 +277,9 @@ void dcReset(struct DC* dc);
 // has its changed flag set, for the frontend to write.
 size_t dcStateSize(const struct DC* dc);
 void dcStateSave(const struct DC* dc, void* data);
+// The same with the renders that are only on the GPU (dcDrawn()) in the state's video RAM, for one that isn't
+// loaded again at once: the picture on screen stays until the next render. The machine is left as it was.
+void dcStateSaveWhole(struct DC* dc, void* data);
 bool dcStateLoad(struct DC* dc, const void* data, size_t size);
 // The Maple devices in a state (NULL when it isn't one), to look at before loading it.
 const struct Maple* dcStateMaple(const struct DC* dc, const void* data, size_t size);
@@ -387,7 +396,7 @@ void dcPalette(const struct DC* dc, uint32_t* out);
 // access fetch is called, to write each that dcDrawnHere() still has there with dcWriteDrawn(): its pixels
 // as dcWriteRender()'s, and the DC_DRAWN_REGS registers from FB_W_CTRL on as they were at its STARTRENDER.
 // The pages don't count as written since. dcDrawnOverSince() is dcVramWrittenSince() for such a render's
-// own memory (32-bit path offsets). dcSetRenderer() forgets fetch.
+// own memory, by 32-bit path offsets and without the pages it shares. dcSetRenderer() forgets fetch.
 enum { DC_DRAWN_REGS = 53 };
 void dcSetRendererFetch(struct DC* dc, void (*fetch)(void* user, struct DC* dc));
 void dcDrawn(struct DC* dc, uint32_t first, uint32_t end);

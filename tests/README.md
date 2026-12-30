@@ -187,4 +187,5 @@ repository.
 
 A render to the screen that is only on the GPU: video RAM gets it at the console's first read or write
 there, with the registers it was drawn with, and once; and again after a state from before that, but not
-after one from since. It needs nothing outside the repository.
+after one from since. A state made to be loaded later has the picture. It needs nothing outside the
+repository.

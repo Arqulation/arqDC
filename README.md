@@ -194,8 +194,16 @@ files are left as they are. A state loads into a build of the same layout (its t
 which). Loading one keeps the recompiler's code and the GPU's textures for what didn't change, so
 run-ahead costs little more than its second frame (on the desktop, 2.9 ms to save and 4.2 ms to load),
 and gives the same frames as running without it (checked over 1200 frames: RAM and pictures, both
-renderers, the recompiler and the interpreter). dcrun saves one with `--state-save frame:file`, starts
-from one with `--state-load file`, and runs as run-ahead does with `--runahead`.
+renderers, the recompiler and the interpreter).
+
+A picture drawn by the GPU is only there until the game reads it, so an ordinary save reads it back into
+the state, for the screen to be right when the state is loaded later. That can take longer than a frame,
+so run-ahead's and netplay's states go without. So do rewind's: states that keep coming, each within 60
+frames of the last, are saved without it from the third on. A state saved by hand while rewind is on may
+then show a wrong picture after loading, until the game draws its next one; nothing else in it differs.
+
+dcrun saves a state with `--state-save frame:file`, starts from one with `--state-load file`, runs as
+run-ahead does with `--runahead`, and with `--save-every n` saves one every n frames and drops it.
 
 ## Cheats
 

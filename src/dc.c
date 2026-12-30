@@ -229,12 +229,6 @@ static uint64_t dcSerialByte(const struct DC* dc);
 static inline uint32_t dcRead(struct DC* dc, uint32_t a, unsigned size);
 #include "board/elan.inc"
 
-// Where a physical address (29 bits) lands in the machine's memory, or NULL for a register or what
-// isn't there. Area 0 (its upper half a copy of the lower) holds the boot ROM, the flash, the registers
-// and the sound RAM (H'00800000-H'00FFFFFF, which goes through the AICA, for its ARM to catch up
-// first), then the G2 bus's expansion devices (H'01000000-H'01FFFFFF: none here, so nothing answers,
-// as on a NAOMI that isn't linked to other boards); area 1 the video RAM by its two paths; area 3 the
-// RAM, mirrored.
 // The console reads or writes video RAM where a render is still only on the GPU: all such renders written
 // there first
 static __attribute__((noinline, cold)) void dcFetchDrawn(struct DC* dc) {
@@ -247,6 +241,12 @@ static __attribute__((noinline, cold)) void dcFetchDrawn(struct DC* dc) {
 	}
 }
 
+// Where a physical address (29 bits) lands in the machine's memory, or NULL for a register or what
+// isn't there. Area 0 (its upper half a copy of the lower) holds the boot ROM, the flash, the registers
+// and the sound RAM (H'00800000-H'00FFFFFF, which goes through the AICA, for its ARM to catch up
+// first), then the G2 bus's expansion devices (H'01000000-H'01FFFFFF: none here, so nothing answers,
+// as on a NAOMI that isn't linked to other boards); area 1 the video RAM by its two paths; area 3 the
+// RAM, mirrored.
 static inline uint8_t* dcMemory(struct DC* dc, uint32_t a, bool write) {
 	switch (a >> 26) {
 	case 0:
@@ -269,7 +269,7 @@ static inline uint8_t* dcMemory(struct DC* dc, uint32_t a, bool write) {
 		uint8_t* vram = (a & 0x02000000) && dc->holly.vramB ? dc->holly.vramB : dc->holly.vram;
 		bool path32 = (a >> 24) & 1;
 		uint32_t at = path32 ? offset : (offset & 0x800000) | (offset & 4) << 20 | ((offset >> 1) & 0x3FFFFC);
-		if (dc->drawn[at >> 11] == 1) {
+		if (dc->drawn[at >> 11] == 1 && vram == dc->holly.vram) {
 			dcFetchDrawn(dc);
 		}
 		return vram + (path32 ? hollyVram32(offset) : offset);
@@ -1127,6 +1127,7 @@ void dcDestroy(struct DC* dc) {
 		free(dc->core.polys);
 		free(dc->core.found);
 		free(dc->core.screen);
+		free(dc->drawnCopy);
 		free(dc->scene.polys);
 		free(dc->scene.vertices);
 		free(dc->scene.seen);
@@ -1239,7 +1240,9 @@ static void dcResetParts(struct DC* dc) {
 		dc->core.written[i] = dc->core.renders;
 	}
 	memset(dc->drawn, 0, sizeof(dc->drawn));
+	memset(dc->drawnCopyAt, 0, sizeof(dc->drawnCopyAt));
 	memset(dc->drawnBack, 0, sizeof(dc->drawnBack));
+	memset(dc->drawnLost, 0, sizeof(dc->drawnLost));
 	hollyTaRunsDrop(&dc->taRuns);
 }
 
@@ -1359,6 +1362,77 @@ void dcStateSave(const struct DC* dc, void* data) {
 	}
 }
 
+// A 4 KB page of video RAM holds two 2 KB halves by the 32-bit path, a word of each in turn: a page's halves
+// are dcDrawnHalf() and 0x800 on
+static uint32_t dcDrawnHalf(uint32_t page) {
+	return (page & 0x800) << 1 | (page & 0x7FF);
+}
+
+static void dcHalfCopy(uint8_t* to, const uint8_t* from, unsigned half) {
+	for (uint32_t at = half * 4; at < 1u << 12; at += 8) {
+		memcpy(to + at, from + at, 4);
+	}
+}
+
+static bool dcHalfDiffers(const uint8_t* a, const uint8_t* b, unsigned half) {
+	for (uint32_t at = half * 4; at < 1u << 12; at += 8) {
+		if (memcmp(a + at, b + at, 4)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// The renders that are only on the GPU into drawnCopy, by way of video RAM, which is then as it was: before
+// has it
+static bool dcCopyDrawn(struct DC* dc, const uint8_t* before) {
+	if (!dc->drawnCopy) {
+		dc->drawnCopy = calloc(1, HOLLY_VRAM_MAX);
+		if (!dc->drawnCopy) {
+			return false;
+		}
+	}
+	uint8_t drawn[sizeof(dc->drawn)];
+	uint64_t fetchedAt[sizeof(dc->fetchedAt) / sizeof(dc->fetchedAt[0])];
+	memcpy(drawn, dc->drawn, sizeof(drawn));
+	memcpy(fetchedAt, dc->fetchedAt, sizeof(fetchedAt));
+	dcFetchDrawn(dc);
+	for (uint32_t page = 0; page < (dc->holly.vramMask + 1) >> 12; ++page) {
+		uint8_t* now = dc->holly.vram + (page << 12);
+		for (uint32_t half = 0, i = dcDrawnHalf(page); half < 2; ++half, i += 0x800) {
+			if (drawn[i] == 1) {
+				dcHalfCopy(dc->drawnCopy + (page << 12), now, half);
+				dc->drawnCopyAt[i] = dc->drawnAt[i] + 1;
+			}
+		}
+		if (memcmp(now, before + (page << 12), 1u << 12)) {
+			memcpy(now, before + (page << 12), 1u << 12);
+		}
+	}
+	memcpy(dc->drawn, drawn, sizeof(drawn));
+	memcpy(dc->fetchedAt, fetchedAt, sizeof(fetchedAt));
+	return true;
+}
+
+void dcStateSaveWhole(struct DC* dc, void* data) {
+	dcStateSave(dc, data);
+	uint8_t* vram = (uint8_t*) data + sizeof(dcStateTag) + sizeof(dc->cpu) + sizeof(struct DCStateClocks) + offsetof(struct Holly, vram);
+	bool have = true;
+	for (uint32_t i = 0; i < sizeof(dc->drawn) && have; ++i) {
+		have = dc->drawn[i] != 1 || dc->drawnCopyAt[i] == dc->drawnAt[i] + 1;
+	}
+	if (!have && !dcCopyDrawn(dc, vram)) {
+		return;
+	}
+	for (uint32_t page = 0; page < (dc->holly.vramMask + 1) >> 12; ++page) {
+		for (uint32_t half = 0, i = dcDrawnHalf(page); half < 2; ++half, i += 0x800) {
+			if (dc->drawn[i] == 1) {
+				dcHalfCopy(vram + (page << 12), dc->drawnCopy + (page << 12), half);
+			}
+		}
+	}
+}
+
 // The RAM from a state: the compiled code made from a word that changes goes (what didn't change keeps
 // its code, so run-ahead doesn't compile everything again every frame).
 static void dcTakeRam(struct DC* dc, const uint8_t* from) {
@@ -1390,24 +1464,49 @@ static void dcTakeHolly(struct DC* dc, const uint8_t* from) {
 	uint64_t now = dc->cpu.cycles;
 	bool back = false;
 	for (uint32_t page = 0; page < (dc->holly.vramMask + 1) >> 12; ++page) {
-		bool differs = memcmp(dc->holly.vram + (page << 12), vram + (page << 12), 1u << 12);
-		if (differs) {
-			dc->core.written[page] = dc->core.renders;
-			memcpy(dc->holly.vram + (page << 12), vram + (page << 12), 1u << 12);
-		}
-		// a render on the GPU (dcDrawn()): written here since the state was made, it's only there again, and
-		// as good; drawn since, it isn't the state's
-		for (uint32_t i = (page & 0x800) << 1 | (page & 0x7FF), b = 0; b < 2; ++b, i += 0x800) {
-			if (!dc->drawn[i]) {
-				continue;
+		uint8_t* here = dc->holly.vram + (page << 12);
+		const uint8_t* there = vram + (page << 12);
+		bool same = !memcmp(here, there, 1u << 12), differs[2] = { false }, lost[2] = { false }, good[2] = { false };
+		for (uint32_t half = 0, i = dcDrawnHalf(page); half < 2; ++half, i += 0x800) {
+			// (a render that's still on the GPU and in the state is no difference)
+			if (!same && !(dc->drawn[i] == 1 && now >= dc->drawnAt[i] && dc->drawnCopyAt[i] == dc->drawnAt[i] + 1 &&
+			               !dcHalfDiffers(dc->drawnCopy + (page << 12), there, half))) {
+				differs[half] = dcHalfDiffers(here, there, half);
 			}
-			if (now < dc->drawnAt[i] || (dc->drawn[i] == 1 && differs)) {
+			if (differs[half]) {
+				dcHalfCopy(here, there, half);
+			}
+			lost[half] = differs[half];
+			// a render on the GPU (dcDrawn()): written here since the state was made, it's only there again, and
+			// as good; drawn since, it isn't the state's, and is only still shown if the state has none
+			// (dcStateSave()'s: the next render is soon there)
+			if (dc->drawn[i] && now < dc->drawnAt[i]) {
+				dc->drawn[i] = 0;
+			} else if (dc->drawn[i] == 1 && differs[half]) {
 				dc->drawn[i] = 0;
 			} else if (dc->drawn[i] == 2 && now < dc->fetchedAt[i]) {
 				dc->drawn[i] = 1;
-				dc->drawnBack[page] = dc->core.written[page];
-				back = true;
+				lost[half] = false;
+				good[half] = true;
 			}
+		}
+		// The page counts as written if it differs, for the textures; for the renders, drawnLost[] has it from
+		// here, by the halves: two frame buffers, one in each bank, share their pages
+		uint32_t written = dc->core.written[page];
+		bool counts = written != dc->drawnBack[page], put = differs[0] || differs[1] || good[0] || good[1];
+		for (uint32_t half = 0, i = dcDrawnHalf(page); half < 2; ++half, i += 0x800) {
+			if (lost[half]) {
+				dc->drawnLost[i] = dc->core.renders;
+			} else if (put && !good[half] && counts && (int32_t) (written - dc->drawnLost[i]) > 0) {
+				dc->drawnLost[i] = written;
+			}
+		}
+		if (differs[0] || differs[1]) {
+			dc->core.written[page] = dc->core.renders;
+		}
+		if (put) {
+			dc->drawnBack[page] = dc->core.written[page];
+			back = true;
 		}
 	}
 	dc->core.renders += back;  // (so that a write from here on tells from drawnBack[]'s)
@@ -2208,6 +2307,7 @@ void dcSetRenderer(struct DC* dc, bool (*draw)(void* user, struct DC* dc), void*
 	dc->rendererUser = user;
 	dc->rendererFetch = NULL;
 	memset(dc->drawn, 0, sizeof(dc->drawn));
+	memset(dc->drawnCopyAt, 0, sizeof(dc->drawnCopyAt));
 }
 
 void dcSetRendererFetch(struct DC* dc, void (*fetch)(void* user, struct DC* dc)) {
@@ -2293,7 +2393,17 @@ bool dcDrawnOverSince(const struct DC* dc, uint32_t first, uint32_t end, uint32_
 		from = whole;
 		to = wholeEnd;
 	}
-	return dcWrittenSince(dc, from, to, render, dc->drawnBack);
+	if (dcWrittenSince(dc, from, to, render, dc->drawnBack)) {
+		return true;
+	}
+	whole = (first + 0x7FF) >> 11;
+	wholeEnd = end >> 11;
+	for (uint32_t i = whole < wholeEnd ? whole : first >> 11, last = whole < wholeEnd ? wholeEnd : ((end - 1) >> 11) + 1; i < last; ++i) {
+		if ((int32_t) (dc->drawnLost[i & (dc->holly.vramMask >> 11)] - render) >= 0) {
+			return true;
+		}
+	}
+	return false;
 }
 
 bool dcFramebufferWrittenSince(const struct DC* dc, uint32_t render) {

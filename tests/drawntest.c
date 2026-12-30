@@ -139,6 +139,54 @@ int main(void) {
 	CHECK("the earlier state loads", dcStateLoad(dc, state, dcStateSize(dc)), 1);
 	CHECK("the render isn't the state's", word(dc, 0xA5000000 + FIRST + 4 * 12), 0x33000000 + 12);
 
+	// a state to be loaded later has the picture, and one drawn since isn't shown for it
+	dcRunFrame(dc);
+	drawn(dc, 0x55000000);
+	dcStateSaveWhole(dc, state);
+	CHECK("fetched for the state", fetches, 5);
+	CHECK("but not there", *(uint32_t*) (dc->holly.vram + START + 8 * 12), 0x33000000 + 12);
+	CHECK("the render stays", dcDrawnHere(dc, FIRST, END), 1);
+	CHECK("and is good", dcDrawnOverSince(dc, FIRST, END, render), 0);
+	dcStateSaveWhole(dc, state);
+	CHECK("not fetched twice", fetches, 5);
+	dcRunFrame(dc);
+	CHECK("back to it", dcStateLoad(dc, state, dcStateSize(dc)), 1);
+	CHECK("the render is still there", dcDrawnHere(dc, FIRST, END), 1);
+	CHECK("and still good", dcDrawnOverSince(dc, FIRST, END, render), 0);
+	CHECK("and video RAM without it", *(uint32_t*) (dc->holly.vram + START + 8 * 12), 0x33000000 + 12);
+	dcRunFrame(dc);
+	drawn(dc, 0x66000000);
+	CHECK("the state with the picture loads", dcStateLoad(dc, state, dcStateSize(dc)), 1);
+	CHECK("the one drawn since isn't shown", dcDrawnOverSince(dc, FIRST, END, render), 1);
+	CHECK("the state's is there", word(dc, 0xA5000000 + FIRST + 4 * 12), 0x55000000 + 12);
+	drawn(dc, 0x77000000);
+	CHECK("the next one is", dcDrawnOverSince(dc, FIRST, END, render), 0);
+
+	// two frame buffers, one in each bank, share their pages: going back again and again to a state from
+	// between their renders, as run-ahead does, keeps the earlier one
+	enum { OTHER = FIRST + 0x400000, OTHER_END = END + 0x400000 };
+	unsigned other = ++dc->core.renders;
+	dcDrawn(dc, OTHER, OTHER_END);
+	dcRunFrame(dc);
+	dcStateSave(dc, state);
+	for (int i = 0; i < 3; ++i) {
+		dcRunFrame(dc);
+		drawn(dc, 0x88000000);
+		CHECK("both are good", dcDrawnOverSince(dc, OTHER, OTHER_END, other) || dcDrawnOverSince(dc, FIRST, END, render), 0);
+		CHECK("the state between them loads", dcStateLoad(dc, state, dcStateSize(dc)), 1);
+		CHECK("the later one isn't the console's", dcDrawnHere(dc, FIRST, END), 0);
+		CHECK("but shown for want of another", dcDrawnOverSince(dc, FIRST, END, render), 0);
+		CHECK("the earlier one stays", dcDrawnOverSince(dc, OTHER, OTHER_END, other), 0);
+	}
+	// but not once the CPU has written there, nor by a load after that
+	store(dc, 0xA5000000 + OTHER + 0x1000, 0x12345678);
+	drawn(dc, 0x99000000);
+	dcStateSave(dc, state);
+	dcRunFrame(dc);
+	CHECK("a state after a write loads", dcStateLoad(dc, state, dcStateSize(dc)), 1);
+	CHECK("what was written over stays so", dcDrawnOverSince(dc, OTHER, OTHER_END, other), 1);
+	CHECK("and the one drawn after it good", dcDrawnOverSince(dc, FIRST, END, render), 0);
+
 	printf("drawntest: %d checks, %d failed\n", checks, failures);
 	free(state);
 	dcDestroy(dc);

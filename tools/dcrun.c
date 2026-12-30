@@ -5,7 +5,7 @@
 // dcrun --bios folder [--disc image] [--frames n] [--trace n] [--trace-regs n] [--shot file.ppm] [--packets]
 //       [--press button@frame ...] [--clock now|seconds] [--device port=kind ...] [--socket A1=kind ...]
 //       [--vmu A1=file ...] [--lcd] [--flash file] [--wav file.wav] [--aica-writes n] [--jit] [--hashes n]
-//       [--gpu vulkan|gl] [--fast-gpu] [--fast-shading] [--lean-float] [--ta-thread] [--scale n] [--state-save frame:file] [--state-load file] [--runahead] [--io-from frame]
+//       [--gpu vulkan|gl] [--fast-gpu] [--fast-shading] [--lean-float] [--ta-thread] [--scale n] [--state-save frame:file] [--save-every n] [--state-load file] [--runahead] [--io-from frame]
 //       [--region auto|japan|usa|europe] [--tv auto|ntsc|pal] [--reset frame]
 // Runs the Dreamcast headless from its boot ROM (dc_boot.bin, and dc_flash.bin if it is there, in the
 // folder given), with a disc in the drive if one is given (src/disc/gdimage.h's kinds), and says where
@@ -372,12 +372,12 @@ static void showAicaWrite(void* user, uint32_t r, unsigned size, uint32_t v, boo
 }
 
 // Writes the machine's state to path, saying so with the frame.
-static void saveState(const struct DC* dc, const char* path, long frame) {
+static void saveState(struct DC* dc, const char* path, long frame) {
 	size_t size = dcStateSize(dc);
 	uint8_t* state = malloc(size);
 	FILE* out = state ? fopen(path, "wb") : NULL;
 	if (out) {
-		dcStateSave(dc, state);
+		dcStateSaveWhole(dc, state);
 		bool ok = fwrite(state, 1, size, out) == size;
 		ok = fclose(out) == 0 && ok;
 		printf("state: %s %s at frame %ld (%zu bytes)\n", ok ? "saved in" : "couldn't write", path, frame, size);
@@ -412,6 +412,8 @@ int main(int argc, char** argv) {
 	const char* stateLoad = NULL;
 	const char* stateSave = NULL;
 	long stateSaveAt = 0;
+	// --save-every n: a state saved and dropped every n frames, which should change nothing
+	long saveEvery = 0;
 	// --runahead: each frame is run, taken back with a state and run again, as a frontend's run-ahead does
 	bool runAhead = false;
 	// --io-from frame: the machine's registers' accesses counted from then on
@@ -488,6 +490,8 @@ int main(int argc, char** argv) {
 		} else if (!strcmp(argv[i], "--state-save") && i + 1 < argc && strchr(argv[i + 1], ':')) {
 			stateSaveAt = strtol(argv[++i], NULL, 0);
 			stateSave = strchr(argv[i], ':') + 1;
+		} else if (!strcmp(argv[i], "--save-every") && i + 1 < argc) {
+			saveEvery = strtol(argv[++i], NULL, 0);
 		} else if (!strcmp(argv[i], "--shot") && i + 1 < argc) {
 			shot = argv[++i];
 		} else if (!strcmp(argv[i], "--shots") && i + 1 < argc) {
@@ -506,7 +510,7 @@ int main(int argc, char** argv) {
 		fprintf(stderr, "usage: dcrun --bios folder [--disc image] [--frames n] [--trace n] [--trace-regs n] [--shot file.ppm] [--packets] [--press button@frame ...] [--clock now|seconds]\n"
 			"             [--device A=controller|arcade|twin|racing|pedals|fishing|gun|mouse|keyboard|none ...] [--socket A1=vmu|pack|empty ...] [--vmu A1=file ...] [--lcd] [--flash file] [--wav file.wav] [--aica-writes n] [--jit] [--no-blocks] [--hashes n]\n"
 			"             [--region auto|japan|usa|europe] [--tv auto|ntsc|pal] [--reset frame]\n"
-			"             [--gpu vulkan|gl] [--fast-gpu] [--fast-shading] [--lean-float] [--scale n] [--state-save frame:file] [--state-load file] [--runahead] [--io-from frame]\n");
+			"             [--gpu vulkan|gl] [--fast-gpu] [--fast-shading] [--lean-float] [--scale n] [--state-save frame:file] [--save-every n] [--state-load file] [--runahead] [--io-from frame]\n");
 		return 2;
 	}
 	struct DC* dc = dcCreate();
@@ -822,6 +826,13 @@ int main(int argc, char** argv) {
 			} else
 #endif
 			saveShot(dc, shot, f + 1);
+		}
+		if (saveEvery > 0 && (f + 1) % saveEvery == 0) {
+			static void* dropped;
+			dropped = dropped ? dropped : malloc(dcStateSize(dc));
+			if (dropped) {
+				dcStateSaveWhole(dc, dropped);
+			}
 		}
 		if (stateSave && f + 1 == stateSaveAt) {
 			saveState(dc, stateSave, f + 1);

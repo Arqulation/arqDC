@@ -200,7 +200,7 @@ struct TextureOf {
 // A render as it was at STARTRENDER, for the thread that draws, with nothing of the machine's in it: the
 // scene, a texture for each volume of each polygon (NULL for none), the textures' work and its pixels, the
 // registers, and the target. A render to a texture has its pixels read back into read, as ARGB; a fetch
-// draws nothing, and has the target's (fetchWidth by fetchHeight).
+// draws nothing, and has the target's (fetchWidth by fetchHeight, fetchScale as large there).
 struct Job {
 	struct HollyScene scene;
 	// The scene comes later, from the tile accelerator's thread (dc.h's dcSetRendererLate()): whether it has
@@ -216,7 +216,7 @@ struct Job {
 	struct Registers registers;
 	int scale;
 	bool fogZero, clampNone, fastFiltering, fastShading, toTexture, fetch, readOk;
-	int fetchWidth, fetchHeight;
+	int fetchWidth, fetchHeight, fetchScale;
 	struct Tex *target, *depth;
 	struct Picture* picture;
 	void* wait;
@@ -279,9 +279,9 @@ struct Gpu {
 	GfxProgram *polygons[GPU_VARIANTS], *fastPolygons[GPU_VARIANTS], *volumes;
 	// the depth from the corners, in 32-bit float depth (pvr.glsl's ARQ_DC_LINEAR_DEPTH)
 	bool linearDepth, floatDepth;
-	GfxTexture *blank, *picture;
+	GfxTexture *blank, *picture, *small;
 	struct Tex *depth, *palette, *copy;
-	int depthWidth, depthHeight, pictureWidth, pictureHeight, copyWidth, copyHeight;
+	int depthWidth, depthHeight, pictureWidth, pictureHeight, copyWidth, copyHeight, smallWidth, smallHeight;
 	GfxReadback* readback;
 	size_t readbackSize;
 	uint32_t paletteWords[1024], fogWords[128];
@@ -504,6 +504,9 @@ static void end(struct Gpu* G) {
 	texFree(G, G->depth);
 	texFree(G, G->palette);
 	texFree(G, G->copy);
+	if (G->small) {
+		gfxDestroyTexture(D, G->small);
+	}
 	if (G->blank) {
 		gfxDestroyTexture(D, G->blank);
 	}
@@ -1598,8 +1601,8 @@ static void drawPass(struct Gpu* G, const struct Job* J, int width, int height, 
 	gfxEndPass(D);
 }
 
-// The target's pixels into the job's read
-static void readBack(struct Gpu* G, struct Job* J, int width, int height) {
+// A texture's pixels into the job's read
+static void readBack(struct Gpu* G, struct Job* J, GfxTexture* from, int width, int height) {
 	GfxDevice* D = G->device;
 	size_t bytes = (size_t) width * height * 4;
 	if (!G->readback || G->readbackSize < bytes) {
@@ -1610,12 +1613,35 @@ static void readBack(struct Gpu* G, struct Job* J, int width, int height) {
 		G->readbackSize = G->readback ? bytes : 0;
 	}
 	if (G->readback) {
-		gfxReadTexture(D, G->readback, J->target->gfx, 0, 0, width, height);
+		gfxReadTexture(D, G->readback, from, 0, 0, width, height);
 		const uint8_t* rgba = gfxReadbackWait(D, G->readback);
 		for (size_t i = 0; rgba && i < (size_t) width * height; ++i) {
 			J->read[i] = (uint32_t) rgba[4 * i + 3] << 24 | (uint32_t) rgba[4 * i] << 16 | (uint32_t) rgba[4 * i + 1] << 8 | rgba[4 * i + 2];
 		}
 		J->readOk = rgba != NULL;
+	}
+}
+
+// The target's pixels at the console's own size into the job's read: a larger one's are the middle one of each
+// square, taken on the GPU, as reading them all takes long
+static void fetchBack(struct Gpu* G, struct Job* J) {
+	int width = J->fetchWidth, height = J->fetchHeight, from[4] = { 0, 0, width * J->fetchScale, height * J->fetchScale };
+	if (J->fetchScale == 1) {
+		readBack(G, J, J->target->gfx, width, height);
+		return;
+	}
+	GfxDevice* D = G->device;
+	if (!G->small || G->smallWidth != width || G->smallHeight != height) {
+		if (G->small) {
+			gfxDestroyTexture(D, G->small);
+		}
+		G->small = makeTexture(G, width, height, GFX_FORMAT_RGBA8, GFX_TEXTURE_TARGET | GFX_TEXTURE_SAMPLED);
+		G->smallWidth = width;
+		G->smallHeight = height;
+	}
+	if (G->small) {
+		gfxBlitTexture(D, G->small, (int[4]) { 0, 0, width, height }, J->target->gfx, from, GFX_NEAREST);
+		readBack(G, J, G->small, width, height);
 	}
 }
 
@@ -1647,7 +1673,7 @@ static void drawJob(struct Gpu* G, struct Job* J) {
 		drawPass(G, J, width, height, vertices, indices, uniforms);
 	}
 	if (made && J->toTexture) {
-		readBack(G, J, width, height);
+		readBack(G, J, J->target->gfx, width, height);
 	}
 }
 
@@ -1683,7 +1709,7 @@ static void run(struct Gpu* G, struct Job* J) {
 		pthread_mutex_unlock(&G->lock);
 	}
 	if (J->fetch) {
-		readBack(G, J, J->fetchWidth, J->fetchHeight);
+		fetchBack(G, J);
 	} else {
 		drawJob(G, J);
 	}
@@ -1764,25 +1790,20 @@ void gpuFetch(void* user, struct DC* dc) {
 		here[F - G->frames] = false;
 		waitFor(G, G->given);
 		struct Job* J = making(G);
-		unsigned width = (unsigned) F->picture->width, height = (unsigned) F->picture->height, scale = width / F->width;
-		if (!F->picture->texture || !F->picture->texture->gfx || !readRoom(J, (size_t) width * height)) {
+		if (!F->picture->texture || !F->picture->texture->gfx || !readRoom(J, (size_t) F->width * F->height)) {
 			continue;
 		}
 		J->fetch = true;
 		J->toTexture = J->late = false;
 		J->target = F->picture->texture;
 		J->picture = NULL;
-		J->fetchWidth = (int) width;
-		J->fetchHeight = (int) height;
+		J->fetchWidth = (int) F->width;
+		J->fetchHeight = (int) F->height;
+		J->fetchScale = F->picture->width / (int) F->width;
 		give(G, J);
 		waitFor(G, G->given);
 		if (!J->readOk) {
 			continue;
-		}
-		for (unsigned y = 0; scale > 1 && y < F->height; ++y) {
-			for (unsigned x = 0; x < F->width; ++x) {
-				J->read[(size_t) y * F->width + x] = J->read[(size_t) (y * scale + scale / 2) * width + x * scale + scale / 2];
-			}
 		}
 		dcWriteDrawn(dc, J->read, F->width, F->height, F->registers, F->first, F->end);
 	}
@@ -1797,8 +1818,7 @@ static void frameDrawn(struct DC* dc, struct Frame* F) {
 	lines = lines < last + 1 ? lines : last + 1;
 	F->first = PVR(dc, (scaler & 0x60000) == 0x60000 ? PVR_FB_W_SOF2 : PVR_FB_W_SOF1) & dc->holly.vramMask;
 	F->end = F->first + lines * stride;
-	// (not a NAOMI 2's, whose second CLX2 has video RAM of its own)
-	if (F->end > F->first && !dc->holly.vramB) {
+	if (F->end > F->first) {
 		dcDrawn(dc, F->first, F->end);
 	}
 }

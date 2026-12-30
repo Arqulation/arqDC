@@ -902,7 +902,11 @@ static bool showLater(double seconds) {
 }
 #endif
 
+// The frames run so far, for wholeState()
+static unsigned runs;
+
 void retro_run(void) {
+	++runs;
 #ifdef ARQ_DC_GPU
 	double began = secondsNow();
 #endif
@@ -991,11 +995,36 @@ size_t retro_serialize_size(void) {
 	return dc ? dcStateSize(dc) : 0;
 }
 
+// Run-ahead goes back to its states at once and draws again whatever it went past, and netplay's go to
+// another machine every frame: neither needs the picture that is only on the GPU, whose reading back takes
+// longer than a frame on slow devices. Any other state does, and any of a frontend that doesn't say, but for
+// rewind, whose states are given as normal ones: from the third state on, each within a second of the last,
+// they come as it makes them, and it goes back to them while the GPU may still have the picture.
+static bool wholeState(void) {
+	int context = RETRO_SAVESTATE_CONTEXT_NORMAL;
+	if (environ_cb(RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT, &context) && context != RETRO_SAVESTATE_CONTEXT_NORMAL) {
+		return false;
+	}
+	static unsigned savedAt, following;
+	following = runs - savedAt <= 60 ? following + 1 : 0;
+	savedAt = runs;
+	return following < 2;
+}
+
 bool retro_serialize(void* data, size_t size) {
 	if (!dc || size < dcStateSize(dc)) {
 		return false;
 	}
-	dcStateSave(dc, data);
+	if (wholeState()) {
+		dcStateSaveWhole(dc, data);
+#ifdef ARQ_DC_GPU
+		if (gpu && !egl && hw.context_type != RETRO_HW_CONTEXT_VULKAN) {
+			gfxGlPresent(device);  // (the frontend's context is its own again)
+		}
+#endif
+	} else {
+		dcStateSave(dc, data);
+	}
 	return true;
 }
 
