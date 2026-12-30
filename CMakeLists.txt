@@ -134,12 +134,16 @@ target_compile_options(gdromtest PRIVATE -Wno-unused-function)
 # gdimagetest: the disc image reader, with a .gdi it writes in the build folder
 add_executable(gdimagetest tests/gdimagetest.c)
 target_link_libraries(gdimagetest arq_dc_disc)
+# screentest: whether the frame buffer was written since a render, on the whole machine
+add_executable(screentest tests/screentest.c)
+target_link_libraries(screentest arq_dc)
 # biostest: arqDC's own boot ROM and its font
 add_executable(biostest tests/biostest.c)
 target_link_libraries(biostest arq_dc arq_dc_disc)
 enable_testing()
 add_test(NAME sh4test COMMAND sh4test)
 add_test(NAME hollytest COMMAND hollytest)
+add_test(NAME screentest COMMAND screentest)
 add_test(NAME coretest COMMAND coretest)
 add_test(NAME aicatest COMMAND aicatest)
 add_test(NAME mapletest COMMAND mapletest)

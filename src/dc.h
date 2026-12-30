@@ -358,6 +358,7 @@ void dcSceneInto(struct DC* dc, struct HollyScene* into, void (*ready)(void* use
 void dcTextureLevel(const struct DC* dc, uint32_t tcw, uint32_t tsp, unsigned level, uint32_t* out, unsigned pitch);
 void dcTextureSpan(const struct DC* dc, uint32_t tcw, uint32_t tsp, uint32_t* first, uint32_t* end);
 bool dcVramWrittenSince(const struct DC* dc, uint32_t first, uint32_t end, uint32_t render);
+bool dcFramebufferWrittenSince(const struct DC* dc, uint32_t render);
 void dcPalette(const struct DC* dc, uint32_t* out);
 void dcWriteRender(struct DC* dc, const uint32_t* pixels, unsigned width, unsigned height);
 // For the runner's trace: the instruction at a virtual address, and its name.
