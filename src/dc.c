@@ -95,6 +95,10 @@ static void dcTaStrobe(struct DC* dc, uint32_t r);
 #define HOLLY_TA_STROBE(H, r) dcTaStrobe(DC_OF_HOLLY(H), r)
 #define HOLLY_TA_REGS(H) (DC_OF_HOLLY(H)->taRegs)
 #define HOLLY_VRAM_WRITTEN(H, at) dcVramWritten(DC_OF_HOLLY(H), at)
+// Words that follow each other on the 32-bit path (offsets, in one bank) about to be written, all told at once: false
+// when it isn't so simple, and each has to be
+static inline bool dcVramRowWritten(struct DC* dc, uint32_t first, uint32_t last);
+#define HOLLY_VRAM_ROW_WRITTEN(H, first, last) dcVramRowWritten(DC_OF_HOLLY(H), first, last)
 #define HOLLY_TA_RUNS(H) (&DC_OF_HOLLY(H)->taRuns)
 #define HOLLY_GD_DMA(H) dcGdDma(DC_OF_HOLLY(H))
 static void dcGdDma(struct DC* dc);
@@ -112,6 +116,16 @@ static inline void dcVramWritten(struct DC* dc, uint32_t at) {
 	if (!dc->taThread || dcTaWritten(dc, at)) {
 		hollyTaRunsWritten(&dc->taRuns, at);
 	}
+}
+
+static inline bool dcVramRowWritten(struct DC* dc, uint32_t first, uint32_t last) {
+	if ((dc->taThread && !dcTaRowApart(dc, first, last)) || !hollyTaRunsApart(&dc->taRuns, first, last)) {
+		return false;
+	}
+	for (uint32_t page = hollyVram32(first) >> 12; page <= hollyVram32(last) >> 12; ++page) {
+		dc->core.written[page] = dc->core.renders;
+	}
+	return true;
 }
 #define AICA_NOW(A) (DC_OF_AICA(A)->cpu.cycles)
 #define AICA_HZ DC_CPU_HZ

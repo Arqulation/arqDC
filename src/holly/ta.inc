@@ -231,6 +231,20 @@ static inline void hollyTaRunsWritten(struct HollyTaRuns* R, uint32_t at) {
 	taRunsSpan(R);
 }
 
+// Whether words first to last (32-bit path offsets) can be written without a change to any run
+static inline bool hollyTaRunsApart(struct HollyTaRuns* R, uint32_t first, uint32_t last) {
+	if (!taMeet(first, last, R->low, R->high) && !taMeet(first, last, R->madeLow, R->madeHigh)) {
+		return true;
+	}
+	for (unsigned l = 0; l < 10; ++l) {
+		const struct HollyTaRun* N = &R->run[l];
+		if ((N->madeOk && taMeet(first, last, N->paramLow, N->paramHigh)) || (N->usable && (taMeet(first, last, N->low, N->high) || taMeet(first, last, N->moreLow, N->moreHigh)))) {
+			return false;
+		}
+	}
+	return true;
+}
+
 // Every run let go: a state loaded, the machine reset
 static inline void hollyTaRunsDrop(struct HollyTaRuns* R) {
 	for (unsigned l = 0; l < 10; ++l) {

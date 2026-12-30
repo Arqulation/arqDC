@@ -24,6 +24,8 @@
 //                         its registers give it, and says how many of the CPU's clocks that takes
 //   HOLLY_VRAM_WRITTEN(H, at)  Holly wrote the video RAM's byte at at (a 64-bit path offset): textures
 //                         and the frame buffer through the tile accelerator's paths, the renderer's pixels
+//   HOLLY_VRAM_ROW_WRITTEN(H, first, last)  the same of the words from first to last (32-bit path offsets,
+//                         in one bank), all at once; false to be told of each with HOLLY_VRAM_WRITTEN()
 //   HOLLY_TA_RUNS(H)      the machine's struct HollyTaRuns (holly.h), or NULL to keep none
 //   HOLLY_TA_FEED(H, b)   whether something else takes the FIFO's 32 bytes b (ta-thread.inc);
 //                         HOLLY_TA_READ(H, r) is a register the accelerator changes, once it has
@@ -41,6 +43,10 @@
 #endif
 #ifndef HOLLY_VRAM_WRITTEN
 #define HOLLY_VRAM_WRITTEN(H, at) ((void) 0)
+#define HOLLY_VRAM_ROW_WRITTEN(H, first, last) true
+#endif
+#ifndef HOLLY_VRAM_ROW_WRITTEN
+#define HOLLY_VRAM_ROW_WRITTEN(H, first, last) false
 #endif
 #ifndef HOLLY_TA_FEED
 #define HOLLY_TA_FEED(H, block) false
