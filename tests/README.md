@@ -42,6 +42,15 @@ The last line has a hash of every state the interpreter left: x86-64 and AArch64
 qemu-aarch64) give the same one, `997908DF2EB9C41A` for the commit above. FSCA's file is all **flags**:
 the same values as the set, which never raises FSCA's inexact.
 
+## blockstest
+
+The interpreter's blocks (`src/sh4/blocks.inc`) against the interpreter an instruction at a time: random programs,
+each run on two machines from the same state, and after each the registers, the clock, the on-chip modules, the
+store queues and the memory compared. The programs use every instruction, write over their own code, take
+interrupts and exceptions, and have the MMU on for some; then loops that wait for something, and programs with
+the tile accelerator on its thread. `blockstest <first> <count>` runs others than ctest's 20000. It needs nothing
+outside the repository.
+
 ## fscatest
 
 FSCA (`src/sh4/sh4fipr.h`) against the sines a console's FSCA gives: `fscatest <file>`, the file being 32768

@@ -801,8 +801,11 @@ bool retro_load_game(const struct retro_game_info* game) {
 	dcSetLeanFloat(dc, !modeIs("Exact"));
 	dcSetTaThread(dc, modeIs("Fast") && !getenv("ARQDC_NOTATHREAD"));
 	dcSetSoundThread(dc, modeIs("Fast") && !getenv("ARQDC_NOSOUNDTHREAD"));
-	if (!optionIs(environ_cb, "arq_dc_cpu", "Interpreter") && !dcSetRecompiler(dc, true) && log_cb) {
-		log_cb(RETRO_LOG_INFO, "arqDC: no recompiler for this CPU; the interpreter runs the games\n");
+	if (!optionIs(environ_cb, "arq_dc_cpu", "Interpreter") && !dcSetRecompiler(dc, true)) {
+		bool blocks = dcSetBlocks(dc, true);
+		if (log_cb) {
+			log_cb(RETRO_LOG_INFO, "arqDC: no recompiler for this CPU; the interpreter runs the games%s\n", blocks ? ", from blocks decoded once" : "");
+		}
 	}
 	dcReset(dc);
 	dcSetClock(dc, dcLocalTime(time(NULL)));
@@ -1043,8 +1046,8 @@ static void cheatsApply(void) {
 			(uint8_t) (w->value >> 24) };
 		if (memcmp(dc->ram + offset, bytes, w->size)) {
 			memcpy(dc->ram + offset, bytes, w->size);
-			// The recompiler drops code built from these bytes, as for any write by the CPU
-			jitInvalidate(dc, 0x0C000000 + offset, w->size);
+			// What was compiled or decoded from these bytes goes, as for any write by the CPU
+			dcRamWritten(dc, 0x0C000000 + offset, w->size);
 		}
 	}
 }

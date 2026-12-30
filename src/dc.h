@@ -79,6 +79,9 @@ struct DC {
 	// here: not part of the machine's state. Compiled code finds these from the machine, so they sit
 	// next to the CPU, where ARM64 code reaches them with one instruction; ramCode is at the end.
 	struct Jit* jit;
+	// The interpreter's decoded blocks, when dcSetBlocks() turned them on (sh4/blocks.inc)
+	struct Blocks* blocks;
+	uint32_t blockFloor;  // where the RAM starts that they reach without the MMU
 	struct LookupEntry* lookup;
 	// The recompiler's fast map of the guest's 4 GB (jit.c), or NULL; and ramCode, for compiled stores
 	// to check
@@ -319,6 +322,12 @@ void dcStep(struct DC* dc);
 // The SH-4 recompiler (src/jit) on or off: dcRunFrame() then runs compiled code where it can. False
 // when it can't be turned on (a host it doesn't compile for, or no executable memory). It starts off.
 bool dcSetRecompiler(struct DC* dc, bool on);
+// The SH-4 interpreted from blocks of instructions decoded once, while the recompiler is off: the same results
+// as an instruction at a time, sooner. False without the memory for them, or with the recompiler on (turning
+// that on turns this off). It starts off.
+bool dcSetBlocks(struct DC* dc, bool on);
+// Main RAM at a CPU address written from outside the machine (a cheat): what was compiled or decoded from it goes
+void dcRamWritten(struct DC* dc, uint32_t address, uint32_t size);
 // Balanced float on or off: single-precision arithmetic, FIPR and FTRV worked in the host's floating
 // point, fast but not as the chip rounds them and without its exception flags, by the interpreter and the
 // recompiler alike. It starts off (exact).

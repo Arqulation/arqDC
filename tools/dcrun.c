@@ -37,6 +37,7 @@
 // the VMU sits upside down in a controller).
 // --jit runs the SH-4 recompiler (src/jit) where it can; --hashes shows, every n frames, the clocks, the
 // PC and a hash of main RAM and video RAM, to set a run with the recompiler beside one without.
+// --no-blocks runs the interpreter an instruction at a time, as before it had blocks (sh4/blocks.inc).
 // --gpu draws the renders on the GPU (src/gpu) with Vulkan or GL (a GLES 3.0 context of EGL's own, with
 // no window), at --scale times the console's resolution; --shot then gives the GPU's picture, that many
 // times as big.
@@ -402,7 +403,7 @@ int main(int argc, char** argv) {
 	bool traceRegs = false;
 	long traceUntil = -1;  // --trace-until: the trace stops at this PC, only its last lines printed
 	bool lcd = false;
-	bool jit = false;
+	bool jit = false, noBlocks = false;
 	bool leanFloat = false, taThread = false, fastGpu = false, fastShading = false;
 	long hashes = 0;
 	const char* gpuName = NULL;
@@ -446,6 +447,8 @@ int main(int argc, char** argv) {
 			lcd = true;
 		} else if (!strcmp(argv[i], "--jit")) {
 			jit = true;
+		} else if (!strcmp(argv[i], "--no-blocks")) {
+			noBlocks = true;
 		} else if (!strcmp(argv[i], "--fast-gpu")) {
 			fastGpu = true;
 		} else if (!strcmp(argv[i], "--fast-shading")) {
@@ -501,7 +504,7 @@ int main(int argc, char** argv) {
 	}
 	if (!bios) {
 		fprintf(stderr, "usage: dcrun --bios folder [--disc image] [--frames n] [--trace n] [--trace-regs n] [--shot file.ppm] [--packets] [--press button@frame ...] [--clock now|seconds]\n"
-			"             [--device A=controller|arcade|twin|racing|pedals|fishing|gun|mouse|keyboard|none ...] [--socket A1=vmu|pack|empty ...] [--vmu A1=file ...] [--lcd] [--flash file] [--wav file.wav] [--aica-writes n] [--jit] [--hashes n]\n"
+			"             [--device A=controller|arcade|twin|racing|pedals|fishing|gun|mouse|keyboard|none ...] [--socket A1=vmu|pack|empty ...] [--vmu A1=file ...] [--lcd] [--flash file] [--wav file.wav] [--aica-writes n] [--jit] [--no-blocks] [--hashes n]\n"
 			"             [--region auto|japan|usa|europe] [--tv auto|ntsc|pal] [--reset frame]\n"
 			"             [--gpu vulkan|gl] [--fast-gpu] [--fast-shading] [--lean-float] [--scale n] [--state-save frame:file] [--state-load file] [--runahead] [--io-from frame]\n");
 		return 2;
@@ -631,6 +634,9 @@ int main(int argc, char** argv) {
 	dcSetRendererLate(dc, taThread);  // (its polygons are made ahead then, as the libretro core's are)
 	if (jit && !dcSetRecompiler(dc, true)) {
 		fprintf(stderr, "dcrun: the recompiler can't run on this host; the interpreter runs everything\n");
+	}
+	if (!dc->jit && !noBlocks) {
+		dcSetBlocks(dc, true);
 	}
 	if (clock) {
 		dcSetClock(dc, strcmp(clock, "now") ? (uint32_t) strtoul(clock, NULL, 0) : dcLocalTime(time(NULL)));
