@@ -1,7 +1,7 @@
 # Open questions
 
 Where the manuals leave something open or say two things, what arqDC does now, and what would settle
-it. `docs/STRUCTURE.md` in Arqulators asks for every such case to go to Jake. Items 1-10 are the SH-4's
+it. `docs/STRUCTURE.md` in Arqulators asks for every such case to go to the maintainer. Items 1-10 are the SH-4's
 (section numbers are the SH-4 Software Manual's, REJ09B0318-0600); 11 on are the rest of the machine,
 where no manual is public at all.
 
@@ -31,7 +31,7 @@ where no manual is public at all.
 6. **FSCA's values: settled.** The SH7091's method is Hitachi's (US patent 6,327,605): 64 nodes a turn,
    a 17-word table of sines, and a cubic in the offset from the nearest node, evaluated on FIPR's
    truncated multipliers, then rounded once to single precision by FPSCR.RM. `src/sh4/sh4fipr.h` follows
-   Stefanos Kornilios Mitsis Poiitidis's bit-exact model of it (MIT; Jake's decision, 7 December 2026,
+   Stefanos Kornilios Mitsis Poiitidis's bit-exact model of it (MIT; the maintainer's decision, 7 December 2026,
    after our own fit had reproduced the first node's constants from the dump but not the multiplier's
    truncation), and matches the console's table of 32768 sines (`fsca-table.bin`) bit for bit
    (`tests/fscatest.c`). From the same model, measured on a console: the cosine is the sine a quarter
@@ -40,7 +40,7 @@ where no manual is public at all.
    (checked on a console by its author); the table only covers rounding to nearest and the sines.
 7. **FSRRA's values: settled.** The chip's is an approximation whose error the manual doesn't give;
    Flycast gives 1/sqrt(x) rounded to nearest (single precision on the host). `src/sh4/sh4fipr.h` follows
-   the same model's FSRRA (Jake's decision, 7 December 2026, the same as FSCA's): 17 nodes for each
+   the same model's FSRRA (the maintainer's decision, 7 December 2026, the same as FSCA's): 17 nodes for each
    parity of the exponent, a 34-word table, and a cubic in the offset from the nearest node on the same
    multipliers, rounded by FPSCR.RM. Its author checked it on a console against every positive normal
    operand rounding to nearest, and [1, 4) rounding toward zero. Measured with it: a positive normal
@@ -50,7 +50,7 @@ where no manual is public at all.
    every FSRRA traps, whatever it raised.
 8. **FIPR and FTRV: settled** (9.31, 9.47). The manual describes the steps (products cut to 28 bits,
    aligned, added, rounded) and says the result differs from FMUL and FADD, but not exactly how.
-   `src/sh4/sh4fipr.h` follows the same model's FIPR and FTRV (Jake's decision, 7 December 2026), which
+   `src/sh4/sh4fipr.h` follows the same model's FIPR and FTRV (the maintainer's decision, 7 December 2026), which
    its author checked on a console over tens of millions of operands, both rounding modes and DN set and
    clear: each product from a truncated radix-4 Booth multiplier kept to 28 bits, the products aligned to
    the largest by truncation, added exactly and rounded once; a product whose exponents add up to 75 or
