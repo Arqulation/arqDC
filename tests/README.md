@@ -195,3 +195,9 @@ repository.
 What the NAOMI 2's Elan hands the tile accelerator for a model's textured triangle, with the Shadow and
 Volume bits the model's, the shape's, both or neither: the parameters' size, the object list's entry and
 where each corner is.
+
+## gputest
+
+The GPU renderer's textures as it keeps them between renders, without a GPU: a scene of thousands is
+found again by the next render, what isn't used is let go, and a broken scene's textures stop at a
+limit. Built with the GPU renderer.

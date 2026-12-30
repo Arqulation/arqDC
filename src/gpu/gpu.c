@@ -84,8 +84,11 @@ enum {
 #define PVR(dc, r) ((dc)->holly.pvr[(r) >> 2])
 
 enum {
-	// textures kept at most, and the renders one may go unused before it is let go when that fills
-	TEXTURES_MOST = 1024, TEXTURES_IDLE = 120,
+	// textures kept at most, their texels together (128 MB), and the renders one may go unused before it is
+	// let go when either fills. What one render uses past them is drawn blank: only a broken scene does.
+	TEXTURES_MOST = 8192, TEXELS_MOST = 1 << 25, TEXTURES_IDLE = 120,
+	// where they are found by their keys
+	TEXTURES_AT = 1 << 14,
 	// renders kept for the video output to show
 	FRAMES = 4,
 	// pvr.frag's flags
@@ -127,7 +130,7 @@ struct Texture {
 	uint64_t key;
 	struct Tex* texture;
 	uint32_t first, end;
-	uint32_t made, used, checked;
+	uint32_t made, used, checked, texels;
 };
 
 // A render's picture: its texture and, with a thread that draws, the job that draws it, the fence set after
@@ -292,7 +295,8 @@ struct Gpu {
 	// the render's colour clamp is to the whole range: a polygon's Colour Clamp bit changes nothing
 	bool clampNone;
 	struct Texture textures[TEXTURES_MOST];
-	uint32_t textureCount;
+	uint32_t textureCount, texels;
+	uint16_t textureAt[TEXTURES_AT];  // (by textureSlot(): one more than its place in textures, 0 for none)
 	struct Frame frames[FRAMES];
 	// (one for each frame, one held to be shown and one to draw meanwhile)
 	struct Picture pictures[FRAMES + 2];
@@ -779,12 +783,20 @@ static void waitFor(struct Gpu* G, uint64_t jobs) {
 
 // ---- Textures
 
+// A texture's size as the GPU has it, with its mipmaps beside it: whether it has them
+static bool textureSize(uint32_t tcw, uint32_t tsp, unsigned* width, unsigned* height) {
+	unsigned w = 8u << ((tsp >> 3) & 7), h = 8u << (tsp & 7);
+	bool mip = (tcw & 0x80000000) && (((tcw >> 27) & 7) >= 5 || !(tcw & 0x04000000));
+	*width = mip ? 2 * w : w;
+	*height = mip && w > h ? w : h;
+	return mip;
+}
+
 // Each level as video RAM stores it, side by side: level 0 at the left, the smaller ones down its right
 // (level n at x = w, y = w - (w >> (n - 1))), as pvr.frag finds them
 static bool makeFrom(struct Gpu* G, struct DC* dc, struct Texture* T, uint32_t tcw, uint32_t tsp) {
-	unsigned w = 8u << ((tsp >> 3) & 7), h = 8u << (tsp & 7), format = (tcw >> 27) & 7;
-	bool mip = (tcw & 0x80000000) && (format >= 5 || !(tcw & 0x04000000));
-	unsigned width = mip ? 2 * w : w, height = mip && w > h ? w : h;
+	unsigned w = 8u << ((tsp >> 3) & 7), width, height;
+	bool mip = textureSize(tcw, tsp, &width, &height);
 	if (!T->texture) {
 		T->texture = texMake(G, (int) width, (int) height, GFX_FORMAT_BGRA8, GFX_TEXTURE_SAMPLED);
 		if (!T->texture) {
@@ -807,25 +819,30 @@ static bool makeFrom(struct Gpu* G, struct DC* dc, struct Texture* T, uint32_t t
 	return true;
 }
 
-// The textures not used lately let go, and all of them if that isn't enough (after the pass: the
-// render's draws so far may use some)
-static void forget(struct Gpu* G) {
+// A key's slot: where its texture is, or an empty one
+static uint32_t textureSlot(const struct Gpu* G, uint64_t key) {
+	uint32_t at = (uint32_t) ((key * 0x9E3779B97F4A7C15u) >> 50);
+	while (G->textureAt[at] && G->textures[G->textureAt[at] - 1].key != key) {
+		at = (at + 1) & (TEXTURES_AT - 1);
+	}
+	return at;
+}
+
+// The textures not used for idle renders let go (1: all this one hasn't used)
+static void forget(struct Gpu* G, uint32_t idle) {
 	uint32_t kept = 0;
+	memset(G->textureAt, 0, sizeof(G->textureAt));
 	for (uint32_t i = 0; i < G->textureCount; ++i) {
 		struct Texture* T = &G->textures[i];
-		if (G->render - T->used < TEXTURES_IDLE) {
-			G->textures[kept++] = *T;
+		if (G->render - T->used < idle) {
+			G->textures[kept] = *T;
+			G->textureAt[textureSlot(G, T->key)] = (uint16_t) ++kept;
 		} else {
+			G->texels -= T->texels;
 			texDrop(G, T->texture);
 		}
 	}
 	G->textureCount = kept;
-	if (kept > TEXTURES_MOST / 2) {
-		for (uint32_t i = 0; i < kept; ++i) {
-			texDrop(G, G->textures[i].texture);
-		}
-		G->textureCount = 0;
-	}
 }
 
 // The texture for a polygon's TCW and TSP: kept, made again if its video RAM was written since, or made.
@@ -833,11 +850,9 @@ static void forget(struct Gpu* G) {
 static struct Tex* textureFor(struct Gpu* G, struct DC* dc, uint32_t tcw, uint32_t tsp) {
 	bool stride = (tcw & 0x04000000) && (tcw & 0x02000000) && !(tcw & 0x40000000);
 	uint64_t key = tcw | (uint64_t) (tsp & 0x3F) << 32 | (uint64_t) (stride ? PVR(dc, PVR_TEXT_CONTROL) & 31 : 0) << 38;
-	for (uint32_t i = 0; i < G->textureCount; ++i) {
-		struct Texture* T = &G->textures[i];
-		if (T->key != key) {
-			continue;
-		}
+	uint32_t slot = textureSlot(G, key);
+	if (G->textureAt[slot]) {
+		struct Texture* T = &G->textures[G->textureAt[slot] - 1];
 		if (T->checked != G->render) {
 			T->checked = G->render;
 			if (dcVramWrittenSince(dc, T->first, T->end, T->made) && !makeFrom(G, dc, T, tcw, tsp)) {
@@ -845,16 +860,18 @@ static struct Tex* textureFor(struct Gpu* G, struct DC* dc, uint32_t tcw, uint32
 			}
 		}
 		T->used = G->render;
-		// (found, it goes to the front: the next look finds it sooner)
-		if (i > 0) {
-			struct Texture t = *T;
-			G->textures[i] = G->textures[0];
-			G->textures[0] = t;
-		}
-		return G->textures[0].texture;
+		return T->texture;
 	}
-	if (G->textureCount == TEXTURES_MOST) {
-		forget(G);
+	unsigned width, height;
+	textureSize(tcw, tsp, &width, &height);
+	if (G->textureCount == TEXTURES_MOST || G->texels + width * height > TEXELS_MOST) {
+		forget(G, TEXTURES_IDLE);
+		if (G->textureCount > TEXTURES_MOST / 2 || G->texels + width * height > TEXELS_MOST) {
+			forget(G, 1);
+		}
+		if (G->textureCount == TEXTURES_MOST || G->texels + width * height > TEXELS_MOST) {
+			return NULL;
+		}
 	}
 	struct Texture* T = &G->textures[G->textureCount];
 	memset(T, 0, sizeof(*T));
@@ -864,7 +881,10 @@ static struct Tex* textureFor(struct Gpu* G, struct DC* dc, uint32_t tcw, uint32
 		return NULL;
 	}
 	T->used = T->checked = G->render;
+	T->texels = width * height;
+	G->texels += T->texels;
 	++G->textureCount;
+	G->textureAt[textureSlot(G, key)] = (uint16_t) G->textureCount;
 	return T->texture;
 }
 
