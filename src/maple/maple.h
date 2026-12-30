@@ -117,6 +117,7 @@ struct MapleMicrophone {
 
 struct MapleSocket {
 	uint8_t device;  // MAPLE_EMPTY and the others
+	uint8_t swap;    // the frames the frontend still leaves it empty, between two devices
 	struct MapleVibration vibration;
 	struct MapleVmu vmu;
 	struct MapleMicrophone microphone;

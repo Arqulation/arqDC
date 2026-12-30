@@ -3,11 +3,11 @@
 arqDC is written from scratch. Flycast is read for notes: what the hardware does where the manuals are
 silent, what the BIOS and the games need, and where Flycast takes a shortcut. Our code comes from the
 manuals and from these notes in our own words, never from Flycast's code, copied or translated. Where
-Flycast and a manual disagree, `docs/OPEN.md` asks Jake. Flycast's behaviour isn't evidence of the
+Flycast and a manual disagree, `docs/OPEN.md` asks the maintainer. Flycast's behaviour isn't evidence of the
 hardware's: a test on a console, or data read from one, is.
 
 Read from the libretro build's sources at commit `c57b2e1aa775c21f6ddcd090607f4b3ba1a1baa1` (on this
-machine under `/home/jake/distribution/sources/flycast-lr/`). Paths below are under its `core/`.
+machine under `distribution/sources/flycast-lr/`). Paths below are under its `core/`.
 
 ## The SH-4 (`hw/sh4/`)
 

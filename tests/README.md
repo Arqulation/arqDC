@@ -167,3 +167,9 @@ as a version 2 `.cdi` (an audio track with 16 bytes of subchannel a sector, a Mo
 sectors with its pregap, a Form 1 track of 2048-byte ones) in the folder it is given (ctest gives
 `gdimagetest-disc` in the build folder). It checks the tables of contents and the sectors, with the
 headers made for those that keep only the user data.
+
+## biostest
+
+arqDC's own boot ROM (`src/bios`), used without a `dc_boot.bin`: its font is unpacked and drawn, and with
+no disc it starts and sets the addresses of the services games call. It needs nothing outside the
+repository.

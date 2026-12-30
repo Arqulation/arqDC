@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #include "vmu.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -18,6 +19,8 @@ static char paths[MAPLE_PORTS][MAPLE_SOCKETS][4096];
 // Written since the file was, and the frames since the last write
 static bool dirty[MAPLE_PORTS][MAPLE_SOCKETS];
 static unsigned quiet[MAPLE_PORTS][MAPLE_SOCKETS];
+// A state loaded while the VMU wasn't in use left it an older copy than its file
+static bool older[MAPLE_PORTS][MAPLE_SOCKETS];
 static retro_log_printf_t logged;
 
 static void makeFolder(const char* path) {
@@ -26,6 +29,50 @@ static void makeFolder(const char* path) {
 #else
 	mkdir(path, 0755);
 #endif
+}
+
+// A file that isn't a VMU's is kept under the first free name of .kept, .kept2 to .kept9, given in aside.
+// Returns whether its own name is free.
+static bool setAside(const char* path, char aside[4096 + 8]) {
+	for (unsigned i = 1; i < 10; ++i) {
+		snprintf(aside, 4096 + 8, i == 1 ? "%s.kept" : "%s.kept%u", path, i);
+		struct stat there;
+		if (stat(aside, &there)) {
+			return errno == ENOENT && !rename(path, aside);
+		}
+	}
+	return false;
+}
+
+// The socket's VMU from its file, or a new one when there is none. A file that can't be read is never
+// written over: it is set aside, or else this VMU has no file.
+static void readFile(struct DC* dc, unsigned port, unsigned socket) {
+	char* path = paths[port][socket];
+	struct MapleVmu* V = dcVmu(dc, port, socket);
+	errno = 0;
+	FILE* f = path[0] ? fopen(path, "rb") : NULL;
+	bool there = f || (path[0] && errno != ENOENT);
+	size_t got = f ? fread(V->flash, 1, sizeof(V->flash), f) : 0;
+	if (f) {
+		fclose(f);
+	}
+	if (got != sizeof(V->flash)) {
+		if (there) {
+			char aside[4096 + 8];
+			bool moved = setAside(path, aside);
+			if (logged && moved) {
+				logged(RETRO_LOG_WARN, "arqDC: %s can't be read as a VMU's 128 KB; it is kept as %s, and a new VMU is in its place\n", path, aside);
+			} else if (logged) {
+				logged(RETRO_LOG_WARN, "arqDC: %s can't be read as a VMU's 128 KB; it is left as it is, and this VMU won't be saved\n", path);
+			}
+			if (!moved) {
+				path[0] = 0;
+			}
+		}
+		dcFormatVmu(dc, port, socket);
+	}
+	V->changed = false;
+	older[port][socket] = false;
 }
 
 void vmuOpen(struct DC* dc, retro_environment_t environment, retro_log_printf_t log, const char* game) {
@@ -47,19 +94,28 @@ void vmuOpen(struct DC* dc, retro_environment_t environment, retro_log_printf_t 
 					path[0] = 0;
 				}
 			}
+			readFile(dc, port, socket);
+		}
+	}
+}
+
+void vmuPutIn(struct DC* dc, unsigned port, unsigned socket) {
+	if (older[port][socket] && paths[port][socket][0]) {
+		readFile(dc, port, socket);
+	}
+}
+
+void vmuStateLoaded(struct DC* dc, bool used[MAPLE_PORTS][MAPLE_SOCKETS]) {
+	for (unsigned port = 0; port < MAPLE_PORTS; ++port) {
+		for (unsigned socket = 0; socket < MAPLE_SOCKETS; ++socket) {
 			struct MapleVmu* V = dcVmu(dc, port, socket);
-			FILE* f = path[0] ? fopen(path, "rb") : NULL;
-			size_t got = f ? fread(V->flash, 1, sizeof(V->flash), f) : 0;
-			if (f) {
-				fclose(f);
+			if (used[port][socket]) {
+				V->changed |= older[port][socket];
+				older[port][socket] = false;
+			} else if (V->changed) {
+				V->changed = false;
+				older[port][socket] = true;
 			}
-			if (got != sizeof(V->flash)) {
-				if (f && log) {
-					log(RETRO_LOG_WARN, "arqDC: %s isn't a VMU's 128 KB; a new VMU in its place\n", path);
-				}
-				dcFormatVmu(dc, port, socket);
-			}
-			V->changed = false;
 		}
 	}
 }

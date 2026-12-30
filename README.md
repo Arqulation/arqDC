@@ -142,8 +142,8 @@ gives it each render as a job with copies of what it needs, so the picture is th
 
 ## The BIOS
 
-The core reads `dc/dc_boot.bin` (the Dreamcast's 2 MB boot ROM, needed) and `dc/dc_flash.bin` (its
-128 KB flash, optional) from the frontend's system folder (on ROCKNIX `/storage/roms/bios`), or the
+The core reads `dc/dc_boot.bin` (the Dreamcast's 2 MB boot ROM) and `dc/dc_flash.bin` (its 128 KB flash)
+from the frontend's system folder (on ROCKNIX `/storage/roms/bios`), or the
 same names in the system folder itself when they aren't in its `dc` folder. What the console then writes to the flash
 (its settings: the date, the language, the sound) is kept in the saves folder, `arqDC/dc_flash.bin`,
 and read from there in place of the system folder's from then on; the system folder's file is never
@@ -152,6 +152,14 @@ the date last set (measured: 20 days after it, nothing; 24 days after, it saves 
 new one; 30 days after, it asks), so the real date set once holds while the core is started now and
 then. dcrun reads the same two files from the folder it is given, or the flash from `--flash <file>`,
 which it writes back when the console has changed it:
+
+Both are optional. Without `dc_boot.bin` arqDC uses a boot ROM of its own (`src/bios`), with a new flash:
+it starts the disc straight away, with no logo, menu, date screen or VMU file manager of its own, and
+answers the services games call, the font among them. Its characters are drawn from Noto Sans Mono CJK JP,
+so text in the console's font looks a little different, and the console's 32x32 VMU icons are blank.
+A `dc_boot.bin` is always used when there is one, and is still what games run most faithfully with.
+`tools/mkbios.sh` builds the ROM (it needs an SH-4 compiler) and `tools/mkfont.py` the font (Pillow and
+the font's file); both results are kept in `src/bios`, so building arqDC needs neither.
 
 The console's region and TV standard are in the flash too. A console starts only the discs made for its
 region (the disc's IP.BIN says which), and shows its standard's video. The core's System options set
@@ -181,7 +189,8 @@ The core saves and loads states, so the frontend's run-ahead, rewind and netplay
 whole machine as it stands, 28,968,424 bytes: the CPU, Holly with the video RAM, the AICA with its RAM,
 the drive, the Maple devices with the VMUs, the RAM and the flash. The VMUs and the flash are in it
 because the game's RAM holds what it read from them, so loading a state also takes back what was saved
-since (a VMU every game shares included). A state loads into a build of the same layout (its tag says
+since (a VMU every game shares included), in the sockets that hold a VMU then and now; the other VMUs'
+files are left as they are. A state loads into a build of the same layout (its tag says
 which). Loading one keeps the recompiler's code and the GPU's textures for what didn't change, so
 run-ahead costs little more than its second frame (on the desktop, 2.9 ms to save and 4.2 ms to load),
 and gives the same frames as running without it (checked over 1200 frames: RAM and pictures, both
@@ -218,9 +227,16 @@ controller (the bottom face button is A, the right B, the left X, the top Y):
 The core's options (Input) put a VMU, a vibration pack or nothing in each device's sockets: a VMU in the
 first and a vibration pack in the second to start with. A VMU is kept in the saves folder as
 `arqDC/vmu_A1.bin` (port A, socket 1) to `vmu_D2.bin`, the flash's 128 KB as the console reads it, and is
-formatted as a new one when there is no file; Media and Saves can give each game a set of its own. Video
-has the cable (Composite, RGB or VGA) and the VMU's screen: port A's first VMU's, in a corner of the
-picture or beside it.
+formatted as a new one when there is no file (a file that isn't a VMU's is kept beside it, as `.kept`);
+Media and Saves can give each game a set of its own. A device changed while a game runs is taken out, and
+the next one goes in a second later, so that the game notices.
+
+Up to version 1.1 every socket got what Port A Socket 1 was set to, so the second sockets held a VMU too.
+They now hold a Vibration Pack unless told otherwise. If a game's saves seem to be missing, they may be on
+the second VMU: set **Port A Socket 2** (in Input) to **VMU** to see them. Their file is kept either way.
+
+The Video options have the cable (Composite, RGB or VGA) and the VMU's screen: port A's first VMU's, in a
+corner of the picture or beside it.
 
 dcrun takes the same devices: `--device B=gun` (controller, arcade, twin, racing, pedals, fishing, gun,
 mouse, keyboard or none), `--socket A1=vmu` (vmu, pack or empty; dcrun's sockets are empty unless told),
@@ -235,9 +251,10 @@ Architecture" manual (segaretro.org), as do Holly's system block's registers (§
 drive Sega's "GD-ROM Protocol SPI (Sega Packet Interface) Specifications" (segaretro.org). How the
 system block is used comes from KallistiOS's drivers (BSD-3-Clause) and the community's notes, with
 Flycast and MAME read as places to look; the
-AICA from Sega's AICA manual (`tests/README.md`) and KallistiOS's sound drivers. The one exception is
+AICA from Sega's AICA manual (`tests/README.md`) and KallistiOS's sound drivers. One exception is
 `src/sh4/sh4fipr.h`, the values of FIPR, FTRV, FSCA and FSRRA, which follows Stefanos Kornilios Mitsis
 Poiitidis's bit-exact models of the chip (`sh4_fpu_approx.h`, https://gist.github.com/skmp/4bd7b38149fc455978b5104201573236) and is MIT,
-under their notice (in the file). The Arqulators submodule is
+under their notice (in the file). `src/bios/font.inc`, the font of arqDC's own boot ROM, is made from Noto Sans
+Mono CJK JP and stays under the SIL Open Font License 1.1 (`src/bios/font-OFL.txt`). The Arqulators submodule is
 GPL-2.0-or-later, with the licenses of its own third-party parts in its `LICENSES` folder. The
 SingleStepTests set the tests use is MIT and is not part of this repository.

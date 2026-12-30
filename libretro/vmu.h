@@ -19,6 +19,12 @@ void vmuOpen(struct DC* dc, retro_environment_t environment, retro_log_printf_t 
 // Every frame (now false): a VMU written to is saved once it has been left alone for two seconds; on
 // unloading (now true), at once.
 void vmuSave(struct DC* dc, bool now);
+// Before a VMU is put in a socket while a game runs: read from its file again, if a state has left an
+// older copy in the machine.
+void vmuPutIn(struct DC* dc, unsigned port, unsigned socket);
+// After a state is loaded: used says which sockets' VMUs it brings back. The others' files are left as
+// they are.
+void vmuStateLoaded(struct DC* dc, bool used[MAPLE_PORTS][MAPLE_SOCKETS]);
 
 // A file written whole, through a second file (path.part) so that a write cut short leaves the old
 // one (the flash's file too). False when it couldn't be.

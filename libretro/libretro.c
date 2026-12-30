@@ -24,8 +24,8 @@
 #include "gpu/gpu.h"
 #endif
 
-// The libretro core. For now it boots the Dreamcast's BIOS from the system folder (dc/dc_boot.bin,
-// and dc/dc_flash.bin if it is there, or those files in the system folder itself) and runs the machine a frame at a time, with the devices the
+// The libretro core. It boots the Dreamcast's BIOS from the system folder (dc/dc_boot.bin, and
+// dc/dc_flash.bin if it is there, or those files in the system folder itself), or arqDC's own, and runs the machine a frame at a time, with the devices the
 // frontend chose in the ports (controls.c) and the VMUs and vibration packs the options put in their
 // sockets (vmu.c keeps the VMUs' files), with the disc it was given in the drive (src/disc/gdimage.h's
 // kinds; none: the BIOS's own screens). The picture is the framebuffer as it stands in video RAM, which
@@ -245,8 +245,46 @@ static unsigned cableOption(void) {
 	return (unsigned) optionChoice(environ_cb, "arq_dc_cable", cables, 3, DC_CABLE_COMPOSITE);
 }
 
-// The options read (every frame: the frontend says when one changed): the VMU's screen, and what is in
-// the sockets (a VMU taken out saved first)
+// What a socket's option puts in it
+static unsigned socketOption(unsigned port, unsigned socket) {
+	// (names that last: optionValue keeps their addresses)
+	static const char* const keys[MAPLE_PORTS][MAPLE_SOCKETS] = {
+		{ "arq_dc_socket_A1", "arq_dc_socket_A2" }, { "arq_dc_socket_B1", "arq_dc_socket_B2" },
+		{ "arq_dc_socket_C1", "arq_dc_socket_C2" }, { "arq_dc_socket_D1", "arq_dc_socket_D2" },
+	};
+	static const struct OptionChoice devices[] = { { "VMU", MAPLE_VMU }, { "Vibration Pack", MAPLE_VIBRATION }, { "Empty", MAPLE_EMPTY } };
+	return (unsigned) optionChoice(environ_cb, keys[port][socket], devices, 3, socket ? MAPLE_VIBRATION : MAPLE_VMU);
+}
+
+// The sockets follow their options. While a game runs, a device is taken out (a VMU saved first) and the
+// next put in a second later, as a player would: a game asks what is in a socket only after it has seen
+// it empty. The frames left are in the machine's state, so run-ahead, rewind and netplay keep them.
+enum { SWAP_FRAMES = 60 };
+static void readSockets(bool running) {
+	// (an arcade board's controls have no sockets)
+	for (unsigned port = 0; port < MAPLE_PORTS && !arcadeLoaded(); ++port) {
+		for (unsigned socket = 0; socket < MAPLE_SOCKETS; ++socket) {
+			struct MapleSocket* K = &dc->maple.port[port].socket[socket];
+			unsigned device = socketOption(port, socket);
+			if (K->swap && --K->swap) {
+				continue;
+			}
+			if (device == K->device) {
+				continue;
+			}
+			if (running && K->device != MAPLE_EMPTY) {
+				vmuSave(dc, true);
+				K->swap = SWAP_FRAMES;
+				device = MAPLE_EMPTY;
+			} else if (device == MAPLE_VMU) {
+				vmuPutIn(dc, port, socket);
+			}
+			dcSetSocket(dc, port, socket, device);
+		}
+	}
+}
+
+// The options read (every frame: the frontend says when one changed): the VMU's screen
 static void readOptions(void) {
 	optionsRefresh(environ_cb);
 	static const struct OptionChoice places[] = {
@@ -254,21 +292,8 @@ static void readOptions(void) {
 		{ "Bottom Left", VMU_SCREEN_BOTTOM_LEFT }, { "Bottom Right", VMU_SCREEN_BOTTOM_RIGHT }, { "Beside", VMU_SCREEN_BESIDE },
 	};
 	static const struct OptionChoice sizes[] = { { "Small", VMU_SCREEN_SMALL }, { "Medium", VMU_SCREEN_MEDIUM }, { "Large", VMU_SCREEN_LARGE } };
-	static const struct OptionChoice sockets[] = { { "VMU", MAPLE_VMU }, { "Vibration Pack", MAPLE_VIBRATION }, { "Empty", MAPLE_EMPTY } };
 	vmuPlace = (unsigned) optionChoice(environ_cb, "arq_dc_vmu_screen", places, 6, VMU_SCREEN_OFF);
 	vmuSize = (unsigned) optionChoice(environ_cb, "arq_dc_vmu_screen_size", sizes, 3, VMU_SCREEN_MEDIUM);
-	// (an arcade board's controls have no sockets)
-	for (unsigned port = 0; port < MAPLE_PORTS && !arcadeLoaded(); ++port) {
-		for (unsigned socket = 0; socket < MAPLE_SOCKETS; ++socket) {
-			char key[32];
-			snprintf(key, sizeof(key), "arq_dc_socket_%c%u", 'A' + port, socket + 1);
-			unsigned device = (unsigned) optionChoice(environ_cb, key, sockets, 3, socket ? MAPLE_VIBRATION : MAPLE_VMU);
-			if (device != dc->maple.port[port].socket[socket].device) {
-				vmuSave(dc, true);
-				dcSetSocket(dc, port, socket, device);
-			}
-		}
-	}
 }
 
 // The Mode's parts: Balanced and Fast work floats in the host's; Fast filters and shades in the GPU's own
@@ -738,12 +763,13 @@ bool retro_load_game(const struct retro_game_info* game) {
 	} else {
 		uint8_t* bios = systemFile("dc_boot.bin", &size);
 		if (!bios || !dcLoadBios(dc, bios, size)) {
-			arqLoadError(environ_cb, log_cb, "arqDC", bios ? "dc_boot.bin isn't 2 MB"
-			             : "dc_boot.bin, the Dreamcast's BIOS, isn't in the system folder's dc folder or in the system folder itself");
-			free(bios);
-			dcDestroy(dc);
-			dc = NULL;
-			return false;
+			if (log_cb) {
+				log_cb(bios ? RETRO_LOG_WARN : RETRO_LOG_INFO, "arqDC: %s; arqDC's own BIOS is used\n",
+				       bios ? "dc_boot.bin isn't 2 MB" : "no dc_boot.bin in the system folder");
+			}
+			dcOwnBios(dc);
+			dcSetClock(dc, dcLocalTime(time(NULL)));  // (the date the new flash says was set)
+			dcNewFlash(dc);
 		}
 		free(bios);
 	}
@@ -770,6 +796,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 		dcInsertDisc(dc, gdImageToc(disc), readSector, disc);
 	}
 	readOptions();
+	readSockets(false);
 	dc->cable = (uint8_t) cableOption();
 	dcSetLeanFloat(dc, !modeIs("Exact"));
 	dcSetTaThread(dc, modeIs("Fast") && !getenv("ARQDC_NOTATHREAD"));
@@ -877,6 +904,7 @@ void retro_run(void) {
 	input_poll_cb();
 	if (dc) {
 		readOptions();
+		readSockets(true);
 		controlsRead(dc, input_state_cb, shown);
 		arcadeRead(dc, input_state_cb);
 		cheatsApply();
@@ -967,7 +995,27 @@ bool retro_serialize(void* data, size_t size) {
 }
 
 bool retro_unserialize(const void* data, size_t size) {
-	return dc && dcStateLoad(dc, data, size);
+	const struct Maple* M = dc && !arcadeLoaded() ? dcStateMaple(dc, data, size) : NULL;
+	if (!M) {
+		return dc && dcStateLoad(dc, data, size);
+	}
+	// A state's VMU replaces a socket's, and its file, only where the state has a VMU in that socket and the
+	// option still puts one there. What a VMU that isn't in use then holds is an older copy than its file.
+	bool used[MAPLE_PORTS][MAPLE_SOCKETS], leaves = false;
+	for (unsigned port = 0; port < MAPLE_PORTS; ++port) {
+		for (unsigned socket = 0; socket < MAPLE_SOCKETS; ++socket) {
+			used[port][socket] = M->port[port].socket[socket].device == MAPLE_VMU && socketOption(port, socket) == MAPLE_VMU;
+			leaves |= !used[port][socket] && dc->maple.port[port].socket[socket].device == MAPLE_VMU;
+		}
+	}
+	if (leaves) {
+		vmuSave(dc, true);
+	}
+	if (!dcStateLoad(dc, data, size)) {
+		return false;
+	}
+	vmuStateLoaded(dc, used);
+	return true;
 }
 
 // Cheats from the frontend: writes to system RAM, made again before every frame. A code is one or more

@@ -557,8 +557,13 @@ int main(int argc, char** argv) {
 	uint8_t* data = setPath ? NULL : readFile(bios, "dc_boot.bin", &size);
 	if (setPath) {
 		// (an arcade board's battery-backed RAM starts cleared)
-	} else if (!data || !dcLoadBios(dc, data, size)) {
-		fprintf(stderr, "dcrun: %s/dc_boot.bin isn't there or isn't 2 MB\n", bios);
+	} else if (!data) {
+		fprintf(stderr, "dcrun: no dc_boot.bin in %s: arqDC's own is used\n", bios);
+		dcOwnBios(dc);
+		dcSetClock(dc, dcLocalTime(time(NULL)));  // (the date the new flash says was set)
+		dcNewFlash(dc);
+	} else if (!dcLoadBios(dc, data, size)) {
+		fprintf(stderr, "dcrun: %s/dc_boot.bin isn't 2 MB\n", bios);
 		return 1;
 	}
 	free(data);
