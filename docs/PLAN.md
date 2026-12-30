@@ -16,7 +16,7 @@ This file is the plan for what it is based on and the order it is built in.
 | Redream (its open years), WashingtonDC | GPL-3.0 | | Can't join GPL-2.0-or-later |
 | From scratch | ours | Hitachi's SH-4 manuals are public; Sega's hardware documents are not, nothing at all describes the Elan, and the cartridge encryption is known only from MAME | **Chosen.** More work; the Elan is the risk |
 
-**Decision (Jake, 7 December 2026): written from scratch, in C11, taking notes from Flycast.** Flycast
+**Decision (the maintainer, 7 December 2026): written from scratch, in C11, taking notes from Flycast.** Flycast
 is not copied, blindly or otherwise: it is read for what the hardware does where the manuals are silent,
 what the BIOS and games need, and where it takes shortcuts, and that goes into `docs/notes/flycast.md` in
 our own words. The code is written from the manuals and those notes, and no other emulator's code is
@@ -31,7 +31,7 @@ copied or translated. The sources, in the order `docs/STRUCTURE.md` gives them:
    commands, Maple, JVS): KallistiOS's drivers (BSD-3-Clause) and the community's notes.
 
 Flycast's notes, and MAME's, Redream's and the others' where they help, show where to look; they are not
-evidence of the hardware. Where they disagree with each other or with a manual, Jake decides
+evidence of the hardware. Where they disagree with each other or with a manual, the maintainer decides
 (`docs/OPEN.md`). Arqulators' shared code is still used where it fits:
 `cpu/arm` for the AICA's ARM, `disc/`, `gfx/`, `emit/`, `libretro/`, `app/`, and arqSAT's 315-5881
 once it is moved there.
