@@ -281,8 +281,39 @@ static void waitingInterrupt(void) {
 	put16(handler + 2, 0x0009);
 }
 
-// Programs first to first + count - 1; waits: loops that wait; thread: the tile accelerator on its thread
-static uint64_t programs(uint64_t first, uint64_t count, bool waits, bool thread, bool show) {
+// A loop that maps a page to one place in RAM and then the other, and calls what is there, which goes on through a
+// second page: the blocks have to notice, and mark both fetches
+static void remapping(struct SH4* S) {
+	uint32_t const at[3] = { aBase + 0x9000, aBase + 0xA000, aBase + 0xB000 }, va = chance(50) ? 0x30000000 : 0xC0000000;
+	static const uint16_t loop[] = { 0x2212, 0x213A, 0x0038, 0x0009, 0x6942, 0x6A62, 0x470B, 0x0009, 0x440B, 0x0009, 0x4510, 0x8BF3, 0xAFFE, 0x0009 };
+	// MOV.L R1,@R2 (PTEL); XOR R3,R1; LDTLB; MOV.L @R4,R9; MOV.L @R6,R10; JSR @R7; JSR @R4; DT R5; BF
+	for (unsigned i = 0; i < 14; ++i) put16(codeAt + 2 * i, loop[i]);
+	for (unsigned k = 0; k < 3; ++k) {
+		unsigned len = rnd() % 6;
+		for (unsigned i = 0; i < len; ++i) put16(at[k] + 2 * i, (uint16_t) (0x7000 | (8 + rnd() % 7) << 8 | (rnd() & 0xFF)));  // ADD
+		put16(at[k] + 2 * len, k == 2 ? 0x000B : 0x462B);  // RTS, or JMP @R6
+		put16(at[k] + 2 * len + 2, 0x0009);
+		put16(at[k] + 0x40, 0x000B);  // (another place in the page, called first: after it the ITLB has the page)
+		put16(at[k] + 0x42, (uint16_t) (0x7800 | (rnd() & 0xFF)));
+	}
+	memset(S->utlb, 0, sizeof(S->utlb));
+	S->mmucr = SH4_MMUCR_AT | (rnd() % 60) << 10;
+	S->utlb[60 + rnd() % 4] = (struct SH4Tlb) { va + 0x1000, (0x0C000000 + at[2]) | 0x174, 0 };
+	S->pteh = va;
+	S->regs.sr = SH4_SR_MD | (rnd() & 0x3F3);
+	S->regs.r[1] = (0x0C000000 + at[0]) | 0x174;
+	S->regs.r[2] = 0xFF000004;
+	S->regs.r[3] = at[0] ^ at[1];
+	S->regs.r[4] = va;
+	S->regs.r[5] = 2 + rnd() % 30;
+	S->regs.r[6] = va + 0x1000;
+	S->regs.r[7] = va + 0x40;
+	S->regs.pc = 0x8C000000 + codeAt;
+}
+
+// Programs first to first + count - 1; waits: loops that wait; thread: the tile accelerator on its thread; remaps:
+// loops that map their code elsewhere
+static uint64_t programs(uint64_t first, uint64_t count, bool waits, bool thread, bool remaps, bool show) {
 	uint64_t clocks = 0, wrong = 0;
 	A = dcCreate();
 	B = dcCreate();
@@ -344,7 +375,7 @@ static uint64_t programs(uint64_t first, uint64_t count, bool waits, bool thread
 			S.regs.fr[i] = number();
 			S.regs.xf[i] = number();
 		}
-		S.regs.sr = (chance(97) ? SH4_SR_MD : 0) | (chance(30) ? SH4_SR_RB : 0) | (chance(20) ? SH4_SR_BL : 0) | (chance(20) ? SH4_SR_FD : 0) | (rnd() & 0x3F3);
+		S.regs.sr = (chance(n % 4 ? 97 : 40) ? SH4_SR_MD : 0) | (chance(30) ? SH4_SR_RB : 0) | (chance(20) ? SH4_SR_BL : 0) | (chance(20) ? SH4_SR_FD : 0) | (rnd() & 0x3F3);
 		S.regs.gbr = address();
 		S.regs.vbr = 0x8C000000 + vbr;
 		S.regs.ssr = SH4_SR_MD | (chance(20) ? SH4_SR_FD : 0) | (rnd() & 0x3F3);  // (RTE turns the FPU on and off)
@@ -369,9 +400,32 @@ static uint64_t programs(uint64_t first, uint64_t count, bool waits, bool thread
 			static const uint32_t sizes[4] = { 0x00, 0x10, 0x80, 0x90 };
 			uint32_t at = chance(60) ? 0x0C000000 + aBase + rnd() % WINDOW : chance(50) ? 0xE0000000 + (chance(50) ? codeAt : rnd() & 0x3FFFFFF) : address() & 0x7FFFFFFF;
 			uint32_t to = chance(60) ? 0x0C000000 + aBase + rnd() % WINDOW : chance(50) ? 0x10000000 : chance(60) ? 0x05000000 + rnd() % 0x800000 : rnd();
-			S.utlb[i] = (struct SH4Tlb) { (at & 0xFFFFFC00) | (chance(90) ? 0 : 1), (to & 0x1FFFFC00) | (chance(85) ? 0x100 : 0) | (chance(85) ? 0x64 : rnd() & 0x66) | sizes[rnd() % 4], 0 };
+			S.utlb[i] = (struct SH4Tlb) { (at & 0xFFFFFC00) | (chance(90) ? 0 : 1), (to & 0x1FFFFC00) | (chance(85) ? 0x100 : 0) | (chance(n % 4 ? 85 : 50) ? 0x64 : rnd() & 0x66) | sizes[rnd() % 4], 0 };
 		}
 		S.pteh = 0;
+		// Some run from pages the MMU translates: where the RAM is, or at an address of their own
+		if ((S.mmucr & SH4_MMUCR_AT) && S.regs.pc >> 26 != 0x28 && chance(60)) {
+			uint32_t const to = 0x0C000000 + codeAt, at = chance(50) ? to : (chance(50) ? 0x30000000 : 0xC0000000) + (to & 0xFFFFF);
+			bool const small = chance(50);  // 1 KB, or 4
+			uint32_t const page = small ? 0x400 : 0x1000;
+			for (unsigned i = 0; i < 3; ++i) {
+				if (i == 0 || chance(80)) {
+					S.utlb[rnd() % 64] = (struct SH4Tlb) { (at & -page) + i * page, ((to & -page) + i * page) | 0x164 | (small ? 0 : 0x10), 0 };
+				}
+			}
+			S.regs.pc = at;
+			S.regs.pr = chance(50) ? at + 2 * (rnd() % CODE) : S.regs.pr;
+		}
+		if (!(S.regs.sr & SH4_SR_MD) && (S.mmucr & SH4_MMUCR_AT) && chance(50)) {  // a page user mode may only read
+			S.utlb[rnd() % 64] = (struct SH4Tlb) { 0x20000000, (0x0C008000 + aBase) | 0x154, 0 };
+			for (unsigned i = 0; i < 16; ++i) {
+				S.regs.r[i] = chance(40) ? 0x20000000 + (rnd() & 0xFFC) : S.regs.r[i];
+			}
+		}
+		if (!(S.regs.sr & SH4_SR_MD) && S.regs.pc >> 26 == 0x23 && chance(85)) {  // (user mode has no P1)
+			S.regs.pc &= 0x1FFFFFFF;
+			S.regs.pr &= 0x1FFFFFFF;
+		}
 		if (waits) {
 			S.regs.sr = SH4_SR_MD | (chance(10) ? 0xF0 : 0) | (rnd() & 0x303);
 			// Some look at the RAM through the MMU: one page of 1 MB, as it is, which moves URC on every time
@@ -395,8 +449,12 @@ static uint64_t programs(uint64_t first, uint64_t count, bool waits, bool thread
 			if (pollAt) S.regs.rbank[2] = pollAt;
 			S.regs.pc = 0x8C000000 + codeAt;
 		}
+		if (remaps) {
+			remapping(&S);
+		}
 		S.sleeping = false;
 		both(0, &S, sizeof(S));
+		blocksTlbChanged(B);
 		bool lean = chance(50);
 		dcSetLeanFloat(A, lean);
 		dcSetLeanFloat(B, lean);
@@ -449,7 +507,7 @@ static uint64_t programs(uint64_t first, uint64_t count, bool waits, bool thread
 			both(0, &A->cpu, sizeof(A->cpu));
 		}
 	}
-	printf("%s %llu to %llu: %llu clocks, %llu differ\n", waits ? "loops that wait," : thread ? "programs, the tile accelerator on a thread," : "programs", (unsigned long long) first, (unsigned long long) (first + count - 1), (unsigned long long) clocks, (unsigned long long) wrong);
+	printf("%s %llu to %llu: %llu clocks, %llu differ\n", waits ? "loops that wait," : remaps ? "loops that map their code elsewhere," : thread ? "programs, the tile accelerator on a thread," : "programs", (unsigned long long) first, (unsigned long long) (first + count - 1), (unsigned long long) clocks, (unsigned long long) wrong);
 	if (show) {
 		unsigned never = 0;
 		for (unsigned i = 1; i < OPS; ++i) {
@@ -465,8 +523,9 @@ static uint64_t programs(uint64_t first, uint64_t count, bool waits, bool thread
 
 int main(int argc, char** argv) {
 	uint64_t first = argc > 1 ? strtoull(argv[1], NULL, 0) : 0, count = argc > 2 ? strtoull(argv[2], NULL, 0) : 20000;
-	uint64_t wrong = programs(first, count, false, false, argc > 3);
-	wrong += programs(first, count / 10, true, false, false);
-	wrong += programs(first + count, count / 4, false, true, false);
+	uint64_t wrong = programs(first, count, false, false, false, argc > 3);
+	wrong += programs(first, count / 10, true, false, false, false);
+	wrong += programs(first + count, count / 4, false, true, false, false);
+	wrong += programs(first, count / 10, false, false, true, false);
 	return wrong != 0;
 }

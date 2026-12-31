@@ -19,9 +19,9 @@
 // brought up to date, and dcRun() does it; one that may have moved the next event or raised an interrupt
 // (the tile accelerator's store queues) leaves it just after.
 //
-// Blocks are made for privileged mode, and for how FPSCR stands (PR, SZ, and whether an FPU exception can be
-// taken). With the FPU off (SR.FD) they are blocks of their own, and its instructions dcRun()'s, for the
-// exception. With the MMU on, only for code at H'80000000-H'BFFFFFFF, which it leaves alone.
+// Blocks are made for privileged or user mode, and for how FPSCR stands (PR, SZ, and whether an FPU exception
+// can be taken). With the FPU off (SR.FD) they are blocks of their own, and its instructions dcRun()'s, for the
+// exception. One at an address the MMU translates stays in a page, and starts with the fetch from it.
 // Anything else is dcRun()'s.
 
 enum {
@@ -41,6 +41,11 @@ enum {
 #define BLOCK_TAIL __attribute__((musttail))
 #define BLOCK_CHAINS 1
 #endif
+#endif
+// (a GCC without it makes these calls jumps at -O2 and up, which this file is always built with)
+#if !defined(BLOCK_TAIL) && defined(__GNUC__) && !defined(__clang__) && defined(__OPTIMIZE__)
+#define BLOCK_TAIL
+#define BLOCK_CHAINS 1
 #endif
 #ifndef BLOCK_TAIL
 #define BLOCK_TAIL  // (a block is short enough for its calls to nest, if the compiler doesn't make them jumps)
@@ -69,6 +74,7 @@ struct BlockNote {
 
 struct Block {
 	uint32_t pc;  // (BLOCK_NOWHERE once its code was written over)
+	uint32_t at;  // where its code is: the PC, or, where the MMU translates that, the same place in P1
 	uint32_t clocks;  // the most it takes
 	const union BlockOp* ops;
 	uint32_t mode;
@@ -95,7 +101,16 @@ struct BlockWait {
 	} seen[BLOCK_WAIT_SEEN];
 };
 
+// The UTLB's entry for a 1 KB page: its address, with bit 0 set and bit 1 in privileged mode
+enum { BLOCK_ENTRIES = 256 };
+struct BlockEntry {
+	uint32_t key, entry;
+};
+
 struct Blocks {
+	struct BlockEntry entries[BLOCK_ENTRIES];
+	struct SH4Tlb seenTlb[64];  // the UTLB they are from, and the ASID and MMUCR.SV
+	uint32_t seenSpace;
 	struct BlockWait waits[BLOCK_WAITS];  // by PC
 	struct BlockWait wait;  // the one being looked at
 	bool waitBad;  // it does something else
@@ -155,7 +170,7 @@ static inline bool blockInSlot(struct DC* dc, const union BlockOp* o) {
 // ---- Memory
 
 // Main RAM, aligned: what nearly every access is. At H'80000000-H'BFFFFFFF, and under that too while the MMU
-// is off (dc->blockFloor).
+// is off (dc->blockFloor); in user mode never, as what may be reached is looked at first.
 #define BLOCK_IN_RAM(a, size) (((a) & (0x5C000000u | ((size) - 1u))) == 0x0C000000u && (a) >= dc->blockFloor)
 #define BLOCK_ON_CODE(at, size) (dc->ramCode[(at) >> 2] || ((size) == 8 && dc->ramCode[((at) >> 2) + 1]))
 
@@ -164,71 +179,69 @@ static inline bool blockMapped(const struct SH4* S, uint32_t a) {
 	return (S->mmucr & SH4_MMUCR_AT) && (a >> 26 == 0x38 || sh4Translated(a));
 }
 
-// Where one is that takes no exception (sh4UtlbAccess()'s sum), nothing changed yet. What the access changes
-// (the count in MMUCR) is left to sh4UtlbFind(), once it is known to be done here.
-static uint32_t blockPhysical(const struct SH4* S, uint32_t a) {
-	uint32_t data = S->utlb[sh4UtlbPeek(S, a)].data, offset = sh4TlbOffset(data);
-	return (data & 0x1FFFFC00 & ~offset) | (a & offset);
+// The UTLB's entry for an address (sh4UtlbPeek()'s), from those found since the TLB last changed
+static inline int blockEntry(struct DC* dc, uint32_t a) {
+	struct SH4* S = &dc->cpu;
+	if (sh4TlbMatches(S, &S->utlb[S->utlbLast & 63], a)) {
+		return (int) (S->utlbLast & 63);
+	}
+	struct BlockEntry* e = &dc->blocks->entries[(a >> 10) % BLOCK_ENTRIES];
+	uint32_t const key = (a & 0xFFFFFC00) | (S->regs.sr & SH4_SR_MD ? 3 : 1);
+	if (e->key != key) {
+		int const i = sh4UtlbPeek(S, a);
+		if (i < 0) {
+			return i;
+		}
+		*e = (struct BlockEntry) { key, (uint32_t) i };
+	}
+	return (int) e->entry;
 }
 
-// The other reads that change nothing: the RAM by its other addresses, the video RAM, the boot ROM, the
-// operand cache's RAM. False for anything else, which is dcRun()'s.
-static __attribute__((noinline)) bool blockReadSlow(struct DC* dc, uint32_t a, unsigned size) {
+// The entry for a data access at an address of blockMapped()'s, and where it is; -1 when it takes an exception.
+// Nothing changes yet: what the access does change (the count in MMUCR) is blockCounted()'s, once it is known to
+// be done here.
+static inline int blockTranslate(struct DC* dc, uint32_t a, unsigned size, bool write, uint32_t* physical) {
+	struct SH4* S = &dc->cpu;
+	int const i = sh4DataFaults(S, a, size) ? -1 : blockEntry(dc, a);
+	if (i < 0) {
+		return -1;
+	}
+	uint32_t const data = S->utlb[i].data, pr = (data >> 5) & 3, offset = sh4TlbOffset(data);
+	bool const allowed = !(S->regs.sr & SH4_SR_MD) ? pr >= 2 && (!write || pr == 3) : !write || (pr & 1);
+	*physical = (data & 0x1FFFFC00 & ~offset) | (a & offset);
+	return allowed && (!write || (data & SH4_TLB_D)) ? i : -1;
+}
+
+// sh4UtlbFind()'s changes, the entry known
+static inline void blockCounted(struct SH4* S, int entry) {
+	uint32_t const urc = ((S->mmucr >> 10) + 1) & 63, urb = (S->mmucr >> 18) & 63;
+	S->mmucr = (S->mmucr & ~0xFC00u) | (urb && urc == urb ? 0 : urc) << 10;
+	S->utlbLast = (uint32_t) entry;
+}
+
+enum { BLOCK_REFUSED, BLOCK_DONE, BLOCK_DISTURBED };
+
+// An access that may be seen: made at its own clock. BLOCK_DISTURBED when the block has to be left after it.
+static inline int blockReadAt(struct DC* dc, const union BlockOp* o, uint32_t a, unsigned size) {
 	struct SH4* S = &dc->cpu;
 	uint64_t* v = &dc->blocks->value;
-	uint32_t const from = a;
-	bool const mapped = blockMapped(S, a);
-	if (a >= 0xE0000000 || sh4DataWouldFault(S, a, size, false)) {
-		return false;
-	}
-	a = mapped ? blockPhysical(S, a) : a;
-	uint32_t p = a & 0x1FFFFFFF;
-	if ((mapped || !sh4OcRam(S, a)) && p >> 26 != 1 && p >> 26 != 3 && p >= DC_BIOS_SIZE) {
-		return false;
-	}
-	if (mapped) {
-		sh4UtlbFind(S, from);
-	}
+	uint64_t const next = S->nextEvent, cycles = S->cycles;
+	unsigned const level = S->interruptLevel;
+	S->cycles += dc->blocks->notes[o - dc->blocks->ops].at;
 	switch (size) {
 	case 1: *v = sh4Rd8(S, a); break;
 	case 2: *v = sh4Rd16(S, a); break;
 	case 4: *v = sh4Rd32(S, a); break;
 	default: *v = sh4Rd64(S, a); break;
 	}
-	return true;
+	S->cycles = cycles;
+	return S->nextEvent != next || S->interruptLevel != level ? BLOCK_DISTURBED : BLOCK_DONE;
 }
 
-enum { BLOCK_REFUSED, BLOCK_DONE, BLOCK_DISTURBED };
-
-// The other writes: the RAM by its other addresses, the store queues, the video RAM, the operand cache's
-// RAM. BLOCK_DISTURBED when the block has to be left after it.
-static __attribute__((noinline)) int blockWriteSlow(struct DC* dc, const union BlockOp* o, uint32_t a, unsigned size, uint64_t v) {
+static inline int blockWriteAt(struct DC* dc, const union BlockOp* o, uint32_t a, unsigned size, uint64_t v) {
 	struct SH4* S = &dc->cpu;
-	uint32_t const to = a;
-	bool const mapped = blockMapped(S, a);
-	if (a >= 0xE4000000 || sh4DataWouldFault(S, a, size, true)) {
-		return BLOCK_REFUSED;
-	}
-	if (a >= 0xE0000000) {
-		if (mapped) {
-			sh4UtlbFind(S, to);
-		}
-		S->sq[(a >> 5) & 1][(a >> 2) & 7] = (uint32_t) v;
-		if (size == 8) {
-			S->sq[(a >> 5) & 1][((a >> 2) & 7) + 1] = (uint32_t) (v >> 32);
-		}
-		return BLOCK_DONE;
-	}
-	a = mapped ? blockPhysical(S, a) : a;
-	uint32_t p = a & 0x1FFFFFFF;
-	if ((mapped || !sh4OcRam(S, a)) && p >> 26 != 1 && (p >> 26 != 3 || BLOCK_ON_CODE(p & dc->ramMask, size))) {
-		return BLOCK_REFUSED;
-	}
-	if (mapped) {
-		sh4UtlbFind(S, to);
-	}
-	uint64_t next = S->nextEvent, cycles = S->cycles;
-	unsigned level = S->interruptLevel;
+	uint64_t const next = S->nextEvent, cycles = S->cycles;
+	unsigned const level = S->interruptLevel;
 	S->cycles += dc->blocks->notes[o - dc->blocks->ops].at;
 	switch (size) {
 	case 1: sh4Wr8(S, a, (uint32_t) v); break;
@@ -240,6 +253,78 @@ static __attribute__((noinline)) int blockWriteSlow(struct DC* dc, const union B
 	return S->nextEvent != next || S->interruptLevel != level ? BLOCK_DISTURBED : BLOCK_DONE;
 }
 
+static inline void blockToQueue(struct SH4* S, uint32_t a, unsigned size, uint64_t v) {
+	S->sq[(a >> 5) & 1][(a >> 2) & 7] = (uint32_t) v;
+	if (size == 8) {
+		S->sq[(a >> 5) & 1][((a >> 2) & 7) + 1] = (uint32_t) (v >> 32);
+	}
+}
+
+// Those at addresses the MMU translates (functions of their own, or the others are slower)
+static __attribute__((noinline)) int blockReadMapped(struct DC* dc, const union BlockOp* o, uint32_t from, unsigned size, bool any) {
+	uint32_t a;
+	int const entry = from >= 0xE0000000 ? -1 : blockTranslate(dc, from, size, false, &a);
+	if (entry < 0 || (a >> 26 != 1 && a >> 26 != 3 && a >= DC_BIOS_SIZE && (!any || a >= 0x1C000000))) {
+		return BLOCK_REFUSED;
+	}
+	blockCounted(&dc->cpu, entry);
+	if (a >> 26 == 3) {
+		memcpy(&dc->blocks->value, dc->ram + (a & dc->ramMask), size);
+		return BLOCK_DONE;
+	}
+	return blockReadAt(dc, o, a, size);
+}
+
+static __attribute__((noinline)) int blockWriteMapped(struct DC* dc, const union BlockOp* o, uint32_t to, unsigned size, uint64_t v) {
+	uint32_t a;
+	int const entry = blockTranslate(dc, to, size, true, &a);
+	if (entry < 0 || (to < 0xE0000000 && a >> 26 != 1 && (a >> 26 != 3 || BLOCK_ON_CODE(a & dc->ramMask, size)))) {
+		return BLOCK_REFUSED;
+	}
+	blockCounted(&dc->cpu, entry);
+	if (to >= 0xE0000000) {
+		blockToQueue(&dc->cpu, to, size, v);
+		return BLOCK_DONE;
+	}
+	if (a >> 26 == 3) {
+		memcpy(dc->ram + (a & dc->ramMask), &v, size);
+		return BLOCK_DONE;
+	}
+	return blockWriteAt(dc, o, a, size, v);
+}
+
+// The other reads: the RAM by its other addresses, the video RAM, the boot ROM, the operand cache's RAM and, for
+// those with any, the machine's registers
+static __attribute__((noinline)) int blockReadSlow(struct DC* dc, const union BlockOp* o, uint32_t a, unsigned size, bool any) {
+	struct SH4* S = &dc->cpu;
+	uint32_t const p = a & 0x1FFFFFFF;
+	bool const known = a < 0xE0000000 && (sh4OcRam(S, a) || p >> 26 == 1 || p >> 26 == 3 || p < DC_BIOS_SIZE);
+	if ((!known && (!any || (a >= 0xE0000000 && a < 0xFF000000))) || sh4DataWouldFault(S, a, size, false)) {
+		return BLOCK_REFUSED;
+	}
+	return blockReadAt(dc, o, a, size);
+}
+
+// The other writes: the RAM by its other addresses, the store queues, the video RAM, the operand cache's RAM
+static __attribute__((noinline)) int blockWriteSlow(struct DC* dc, const union BlockOp* o, uint32_t a, unsigned size, uint64_t v) {
+	struct SH4* S = &dc->cpu;
+	uint32_t const p = a & 0x1FFFFFFF;
+	if (a >= 0xE4000000 || sh4DataWouldFault(S, a, size, true)) {
+		return BLOCK_REFUSED;
+	}
+	if (a >= 0xE0000000) {
+		blockToQueue(S, a, size, v);
+		return BLOCK_DONE;
+	}
+	if (!sh4OcRam(S, a) && p >> 26 != 1 && (p >> 26 != 3 || BLOCK_ON_CODE(p & dc->ramMask, size))) {
+		return BLOCK_REFUSED;
+	}
+	return blockWriteAt(dc, o, a, size, v);
+}
+
+#define BLOCK_READ(a, size, any) (blockMapped(&dc->cpu, a) ? blockReadMapped : blockReadSlow)(dc, o, a, size, any)
+#define BLOCK_WRITE(a, size, v) (blockMapped(&dc->cpu, a) ? blockWriteMapped : blockWriteSlow)(dc, o, a, size, v)
+
 // v is set to what a holds, or the block is left
 #define READ(type, size, a, v)                                  \
 	do {                                                        \
@@ -248,12 +333,37 @@ static __attribute__((noinline)) int blockWriteSlow(struct DC* dc, const union B
 			type t_;                                            \
 			memcpy(&t_, ram + (a_ & dc->ramMask), sizeof(t_));  \
 			v = t_;                                             \
-		} else if (blockReadSlow(dc, a_, size)) {               \
+		} else if (BLOCK_READ(a_, size, false)) {               \
 			v = (type) dc->blocks->value;                       \
 		} else {                                                \
 			STEP;                                               \
 		}                                                       \
 	} while (0)
+
+// The same for a load, which may be from a register of the machine's: LOADED goes on to the next, or out
+#define LOAD(type, size, a, v)                                         \
+	bool left_ = false;                                                \
+	do {                                                               \
+		uint32_t a_ = (a);                                             \
+		if (__builtin_expect(BLOCK_IN_RAM(a_, size), 1)) {             \
+			type t_;                                                   \
+			memcpy(&t_, ram + (a_ & dc->ramMask), sizeof(t_));         \
+			v = t_;                                                    \
+		} else {                                                       \
+			int done_ = BLOCK_READ(a_, size, true);                    \
+			if (done_ == BLOCK_REFUSED) {                              \
+				STEP;                                                  \
+			}                                                          \
+			v = (type) dc->blocks->value;                              \
+			left_ = done_ == BLOCK_DISTURBED && !blockInSlot(dc, o);   \
+		}                                                              \
+	} while (0)
+#define LOADED                          \
+	if (left_) {                        \
+		blockLeaveAt(dc, o + 1, sr);    \
+		return;                         \
+	}                                   \
+	NEXT
 
 // Stores v at a, or the block is left before the instruction; then what else the instruction does, and on
 // to the next or out
@@ -266,7 +376,7 @@ static __attribute__((noinline)) int blockWriteSlow(struct DC* dc, const union B
 			also;                                                                       \
 			NEXT;                                                                       \
 		}                                                                               \
-		int done_ = blockWriteSlow(dc, o, a_, size, v_);                                \
+		int done_ = BLOCK_WRITE(a_, size, v_);                                          \
 		if (done_ == BLOCK_REFUSED) {                                                   \
 			STEP;                                                                       \
 		}                                                                               \
@@ -278,16 +388,19 @@ static __attribute__((noinline)) int blockWriteSlow(struct DC* dc, const union B
 		NEXT;                                                                           \
 	} while (0)
 
-OP(LoadB) { uint32_t v; READ(int8_t, 1, RM + IMM, v); RN = v; NEXT; }
-OP(LoadW) { uint32_t v; READ(int16_t, 2, RM + IMM, v); RN = v; NEXT; }
-OP(LoadL) { uint32_t v; READ(uint32_t, 4, RM + IMM, v); RN = v; NEXT; }
-OP(LoadB0) { uint32_t v; READ(int8_t, 1, RM + R0, v); RN = v; NEXT; }
-OP(LoadW0) { uint32_t v; READ(int16_t, 2, RM + R0, v); RN = v; NEXT; }
-OP(LoadL0) { uint32_t v; READ(uint32_t, 4, RM + R0, v); RN = v; NEXT; }
+OP(LoadB) { uint32_t v; LOAD(int8_t, 1, RM + IMM, v); RN = v; LOADED; }
+OP(LoadW) { uint32_t v; LOAD(int16_t, 2, RM + IMM, v); RN = v; LOADED; }
+OP(LoadL) { uint32_t v; LOAD(uint32_t, 4, RM + IMM, v); RN = v; LOADED; }
+OP(LoadB0) { uint32_t v; LOAD(int8_t, 1, RM + R0, v); RN = v; LOADED; }
+OP(LoadW0) { uint32_t v; LOAD(int16_t, 2, RM + R0, v); RN = v; LOADED; }
+OP(LoadL0) { uint32_t v; LOAD(uint32_t, 4, RM + R0, v); RN = v; LOADED; }
 // (from memory going up; into its own address register, what was read is what stays)
-OP(LoadBP) { uint32_t v; READ(int8_t, 1, RM, v); RM += 1; RN = v; NEXT; }
-OP(LoadWP) { uint32_t v; READ(int16_t, 2, RM, v); RM += 2; RN = v; NEXT; }
-OP(LoadLP) { uint32_t v; READ(uint32_t, 4, RM, v); RM += 4; RN = v; NEXT; }
+OP(LoadBP) { uint32_t v; LOAD(int8_t, 1, RM, v); RM += 1; RN = v; LOADED; }
+OP(LoadWP) { uint32_t v; LOAD(int16_t, 2, RM, v); RM += 2; RN = v; LOADED; }
+OP(LoadLP) { uint32_t v; LOAD(uint32_t, 4, RM, v); RM += 4; RN = v; LOADED; }
+// (from beside the code, where the MMU translates it)
+OP(LoadWAt) { uint32_t v; READ(int16_t, 2, IMM, v); RN = v; NEXT; }
+OP(LoadLAt) { uint32_t v; READ(uint32_t, 4, IMM, v); RN = v; NEXT; }
 OP(StoreB) { WRITE(uint8_t, 1, RN + IMM, RM, ); }
 OP(StoreW) { WRITE(uint16_t, 2, RN + IMM, RM, ); }
 OP(StoreL) { WRITE(uint32_t, 4, RN + IMM, RM, ); }
@@ -340,11 +453,14 @@ OP(Pref) {
 	unsigned q = (a >> 5) & 1;
 	uint32_t to = (S->qacr[q] & 0x1C) << 24 | (a & 0x03FFFFE0);
 	bool const mapped = blockMapped(S, a);
+	int entry = 0;
 	if (mapped) {
-		if (sh4DataWouldFault(S, a & ~3u, 4, false)) {
+		if ((entry = blockTranslate(dc, a & ~3u, 4, false, &to)) < 0) {
 			STEP;
 		}
-		to = blockPhysical(S, a) & 0x1FFFFFE0;
+		to &= 0x1FFFFFE0;
+	} else if (!(S->regs.sr & SH4_SR_MD) && sh4DataFaults(S, a & ~3u, 4)) {
+		STEP;
 	}
 	uint64_t next = S->nextEvent;
 	unsigned level = S->interruptLevel;
@@ -358,7 +474,7 @@ OP(Pref) {
 		STEP;
 	}
 	if (mapped) {
-		sh4UtlbFind(S, a);
+		blockCounted(S, entry);
 	}
 	uint64_t cycles = S->cycles;
 	S->cycles += dc->blocks->notes[o - dc->blocks->ops].at;
@@ -555,7 +671,50 @@ OP(FsChg) { dc->cpu.regs.fpscr ^= SH4_FPSCR_SZ; NEXT; }
 OP(LdsFpscr) { sh4SetFPSCR(&dc->cpu, RN); NEXT; }
 OP(LdsMFpscr) { uint32_t v; READ(uint32_t, 4, RM, v); RM += 4; sh4SetFPSCR(&dc->cpu, v); NEXT; }
 
+OP(LdcSr) {
+	uint32_t const v = RN;
+	dc->cpu.regs.sr = sr;
+	sh4SetSR(&dc->cpu, v);
+	sr = dc->cpu.regs.sr;
+	NEXT;
+}
+
+// The first of a block at an address the MMU translates: the fetch, through the ITLB (filled from the UTLB when it
+// hasn't the page), while the page is where it was (imm) when the block was made
+OP(Fetch) {
+	struct SH4* S = &dc->cpu;
+	uint32_t const pc = S->regs.pc;
+	const struct SH4Tlb* e = NULL;
+	unsigned i = 0;
+	while (i < 4 && !sh4TlbMatches(S, &S->itlb[i], pc)) {
+		++i;
+	}
+	if (i < 4) {
+		e = &S->itlb[i];
+	} else {
+		int const entry = blockEntry(dc, pc);
+		e = entry < 0 ? NULL : &S->utlb[entry];
+	}
+	uint32_t const data = e ? e->data : 0, offset = sh4TlbOffset(data);
+	if (e && ((sr & SH4_SR_MD) || (data & 0x40)) && ((data & 0x1FFFFC00 & ~offset) | (pc & offset)) == IMM) {
+		if (i < 4) {
+			sh4ItlbUsed(S, i);
+		} else {
+			uint32_t at;
+			sh4ItlbAccess(S, pc, pc, &at);  // (it can't fail)
+		}
+		NEXT;
+	}
+	(void) ram;
+	blockLeaveAt(dc, o, sr);
+}
+
 // ---- A block's end
+
+// Whether SR lets in the interrupt that waits (sh4Interrupt()'s test, the CPU not asleep)
+static inline bool blockTakes(unsigned level, uint32_t sr) {
+	return level && !(sr & SH4_SR_BL) && (level > ((sr >> 4) & 15) || level >= 16);
+}
 
 // Out of the block, for the run loop to find the one at the PC. The link it is noted in is the first when the
 // PC is where the branch goes (imm), and the second otherwise.
@@ -574,7 +733,7 @@ static __attribute__((noinline)) void blockOut(struct DC* dc, const union BlockO
 		uint64_t now_ = dc->cpu.cycles + (clocks_);                                                               \
 		dc->cpu.regs.pc = pc_;                                                                                    \
 		dc->cpu.cycles = now_;                                                                                    \
-		if (BLOCK_CHAINS && b_ && b_->pc == pc_ && now_ + b_->clocks < dc->cpu.nextEvent && !dc->cpu.interruptLevel) { \
+		if (BLOCK_CHAINS && b_ && b_->pc == pc_ && now_ + b_->clocks < dc->cpu.nextEvent && !blockTakes(dc->cpu.interruptLevel, sr)) { \
 			BLOCK_TAIL return b_->ops->run(dc, b_->ops, ram, sr);                                                 \
 		}                                                                                                         \
 		BLOCK_TAIL return blockOut(dc, o, ram, sr);                                                               \
@@ -626,16 +785,23 @@ OP(EndMode) {
 	dc->cpu.regs.sr = sr;
 	dc->blocks->from = NULL;
 }
+// SR was written: straight on when the blocks there are for how it stands (m: with the FPU off)
+OP(EndSr) {
+	if ((sr & SH4_SR_MD) && !(sr & SH4_SR_FD) == !o->m) {
+		GO(IMM, o->n, 0);
+	}
+	BLOCK_TAIL return blockEndMode(dc, o, ram, sr);
+}
 
 // ---- Decoding
 
 // No FPU exception can be taken; the MMU is on (so a block for H'00000000 up isn't gone on to then); with
 // SH4_FPSCR_PR and SH4_FPSCR_SZ
-enum { BLOCK_MODE_PLAIN = 1, BLOCK_MODE_MMU = 2, BLOCK_MODE_NO_FPU = 4 };
+enum { BLOCK_MODE_PLAIN = 1, BLOCK_MODE_MMU = 2, BLOCK_MODE_NO_FPU = 4, BLOCK_MODE_USER = 8 };
 
 static inline uint32_t blockMode(const struct SH4* S) {
 	uint32_t const fpscr = S->regs.fpscr, enables = 0x1Fu << SH4_FPSCR_ENABLE_SHIFT;
-	return (S->mmucr & SH4_MMUCR_AT ? BLOCK_MODE_MMU : 0) | (S->regs.sr & SH4_SR_FD ? BLOCK_MODE_NO_FPU : 0) | (fpscr & (SH4_FPSCR_PR | SH4_FPSCR_SZ)) | ((fpscr & (enables | SH4_FPSCR_DN)) == SH4_FPSCR_DN ? BLOCK_MODE_PLAIN : 0);
+	return (S->mmucr & SH4_MMUCR_AT ? BLOCK_MODE_MMU : 0) | (S->regs.sr & SH4_SR_FD ? BLOCK_MODE_NO_FPU : 0) | (S->regs.sr & SH4_SR_MD ? 0 : BLOCK_MODE_USER) | (fpscr & (SH4_FPSCR_PR | SH4_FPSCR_SZ)) | ((fpscr & (enables | SH4_FPSCR_DN)) == SH4_FPSCR_DN ? BLOCK_MODE_PLAIN : 0);
 }
 
 struct BlockMaker {
@@ -647,6 +813,7 @@ struct BlockMaker {
 	unsigned index, clocks, at;  // the instruction being decoded, as its BlockNote will have them
 	uint32_t last;  // the highest RAM offset taken
 	bool inRam;
+	bool mapped;  // the MMU translates its address
 };
 
 static void blockPut(struct BlockMaker* K, BlockFn* run, unsigned n, unsigned m, uint32_t imm) {
@@ -692,7 +859,7 @@ static bool blockDecode(struct BlockMaker* K, uint32_t pc, uint32_t op, unsigned
 	unsigned const pn = (n & 1 ? xf : fr) + (n & 14), pm = (m & 1 ? xf : fr) + (m & 14);
 	bool const pr = K->mode & SH4_FPSCR_PR, sz = K->mode & SH4_FPSCR_SZ, lean = dc->leanFloat && !pr;
 	*extra = 0;
-	if ((K->mode & BLOCK_MODE_NO_FPU) && (sh4OpInfo[id].flags & SH4_F_FPU)) {
+	if (((K->mode & BLOCK_MODE_NO_FPU) && (sh4OpInfo[id].flags & SH4_F_FPU)) || ((K->mode & BLOCK_MODE_USER) && (sh4OpInfo[id].flags & SH4_F_PRIV))) {
 		return false;
 	}
 	if (id == SH4_OP_ILLEGAL || (slot && (sh4OpInfo[id].flags & (SH4_F_DELAYED | SH4_F_JUMP | SH4_F_PCREL)))) {
@@ -705,6 +872,10 @@ static bool blockDecode(struct BlockMaker* K, uint32_t pc, uint32_t op, unsigned
 	case SH4_OP_MOVLPC: {
 		// a constant beside the code: taken now, and the block goes if it is written over
 		bool wide = id == SH4_OP_MOVLPC;
+		if (K->mapped) {  // (read each time: that moves the MMU's counter on)
+			blockPut(K, wide ? blockLoadLAt : blockLoadWAt, n, 0, wide ? ((pc + 4) & ~3u) + (uimm << 2) : pc + 4 + (uimm << 1));
+			return true;
+		}
 		uint32_t a = wide ? ((pc + 4) & ~3u) + (uimm << 2) : pc + 4 + (uimm << 1), at, v;
 		const uint8_t* p = blockCode(dc, a, &at);
 		if (!p) {
@@ -1073,20 +1244,34 @@ static void blocksFlush(struct DC* dc) {
 		}
 	}
 	memset(B->used, 0, sizeof(B->used));
+	memset(B->entries, 0, sizeof(B->entries));
+	B->seenSpace = ~0u;  // (none: a state loaded has its own TLB)
 	memset(B->pages, 0, sizeof(B->pages));
 	memset(B->hash, 0, sizeof(B->hash));
 	B->opCount = B->blockCount = 0;
 	B->from = NULL;
 }
 
+// The TLB, PTEH or MMUCR was written, often with nothing in it that an entry found depends on
+static void blocksTlbChanged(struct DC* dc) {
+	struct Blocks* B = dc->blocks;
+	const struct SH4* S = &dc->cpu;
+	uint32_t const space = (S->pteh & 0xFF) | (S->mmucr & SH4_MMUCR_SV);
+	if (space != B->seenSpace || memcmp(S->utlb, B->seenTlb, sizeof(B->seenTlb))) {
+		B->seenSpace = space;
+		memcpy(B->seenTlb, S->utlb, sizeof(B->seenTlb));
+		memset(B->entries, 0, sizeof(B->entries));
+	}
+}
+
 static inline uint32_t blockHash(uint32_t pc, uint32_t mode) {
 	return ((pc >> 1) ^ (pc >> 17) ^ (mode >> 6) ^ mode) & (BLOCK_HASH - 1);
 }
 
-static __attribute__((noinline)) struct Block* blockMake(struct DC* dc, uint32_t pc, uint32_t mode) {
+static __attribute__((noinline)) struct Block* blockMake(struct DC* dc, uint32_t pc, uint32_t at, uint32_t mode) {
 	struct Blocks* B = dc->blocks;
 	uint32_t ramAt;
-	const uint8_t* code = blockCode(dc, pc, &ramAt);
+	const uint8_t* code = blockCode(dc, at, &ramAt);
 	if (!code) {
 		return NULL;
 	}
@@ -1094,10 +1279,17 @@ static __attribute__((noinline)) struct Block* blockMake(struct DC* dc, uint32_t
 		blocksFlush(dc);
 	}
 	bool const inRam = ramAt != ~0u;
-	uint32_t const room = (inRam ? dc->ramMask + 1 - ramAt : DC_BIOS_SIZE - (pc & 0x1FFFFFFF)) / 2;
-	struct BlockMaker K = { .dc = dc, .o = B->ops + B->opCount, .note = B->notes + B->opCount, .mode = mode, .pc = pc, .last = ramAt, .inRam = inRam };
+	bool const mapped = (mode & BLOCK_MODE_MMU) && sh4Translated(pc);
+	uint32_t room = (inRam ? dc->ramMask + 1 - ramAt : DC_BIOS_SIZE - (at & 0x1FFFFFFF)) / 2;
+	if (mapped && room > (0x400 - (pc & 0x3FF)) / 2) {
+		room = (0x400 - (pc & 0x3FF)) / 2;  // (the smallest page)
+	}
+	struct BlockMaker K = { .dc = dc, .o = B->ops + B->opCount, .note = B->notes + B->opCount, .mode = mode, .pc = pc, .last = ramAt, .inRam = inRam, .mapped = mapped };
 	const union BlockOp* first = K.o;
 	unsigned i = 0;
+	if (mapped) {
+		blockPut(&K, blockFetch, 0, 0, at & 0x1FFFFFFF);
+	}
 	for (;;) {
 		K.index = i;
 		if (i >= BLOCK_MAX || K.clocks >= BLOCK_CLOCKS || i + 2 > room) {
@@ -1128,6 +1320,13 @@ static __attribute__((noinline)) struct Block* blockMake(struct DC* dc, uint32_t
 			blockPut(&K, blockEndMode, K.clocks, 0, pc + 2 * i);
 			break;
 		}
+		if (id == SH4_OP_LDCSR && !(mode & BLOCK_MODE_USER)) {
+			blockPut(&K, blockLdcSr, (op >> 8) & 15, 0, 0);
+			K.clocks += sh4OpInfo[id].clocks;
+			K.index = ++i;
+			blockPut(&K, blockEndSr, K.clocks, (mode & BLOCK_MODE_NO_FPU) != 0, pc + 2 * i);
+			break;
+		}
 		unsigned extra;
 		K.at = K.clocks + sh4OpInfo[id].clocks;
 		if (!blockDecode(&K, pc + 2 * i, op, id, false, &extra)) {
@@ -1141,7 +1340,7 @@ static __attribute__((noinline)) struct Block* blockMake(struct DC* dc, uint32_t
 	*K.o++ = (union BlockOp) { .link = { NULL, NULL } };
 	B->opCount = (uint32_t) (K.o - B->ops);
 	struct Block* b = &B->blocks[B->blockCount++];
-	*b = (struct Block) { .pc = pc, .clocks = K.clocks, .ops = first, .mode = mode, .first = ramAt };
+	*b = (struct Block) { .pc = pc, .at = at, .clocks = K.clocks, .ops = first, .mode = mode, .first = ramAt };
 	struct Block** head = &B->hash[blockHash(pc, mode)];
 	b->hashNext = *head;
 	*head = b;
@@ -1191,18 +1390,12 @@ static __attribute__((noinline)) void blocksWritten(struct DC* dc, uint32_t addr
 	}
 }
 
-static inline struct Block* blockFind(struct DC* dc, uint32_t pc, uint32_t mode) {
+static inline struct Block* blockFind(struct DC* dc, uint32_t pc, uint32_t at, uint32_t mode) {
 	struct Block* b = dc->blocks->hash[blockHash(pc, mode)];
-	while (b && (b->pc != pc || b->mode != mode)) {
+	while (b && (b->pc != pc || b->mode != mode || b->at != at)) {
 		b = b->hashNext;
 	}
-	return b ? b : blockMake(dc, pc, mode);
-}
-
-// Whether an interrupt waits that SR lets in (sh4Interrupt()'s test, the CPU not asleep)
-static inline bool blockInterruptDue(const struct SH4* S) {
-	unsigned const level = S->interruptLevel;
-	return level && !(S->regs.sr & SH4_SR_BL) && (level > ((S->regs.sr >> 4) & 15) || level >= 16);
+	return b ? b : blockMake(dc, pc, at, mode);
 }
 
 // ---- Loops that wait
@@ -1337,20 +1530,16 @@ static void blocksRun(struct DC* dc, uint64_t fields) {
 	while (dc->holly.fields == fields && S->cycles < dc->limit) {
 		struct Block** from = B->from;
 		B->from = NULL;
-		if ((S->mmucr & SH4_MMUCR_AT) && S->regs.pc >> 30 != 2) {  // no blocks for code the MMU translates: on until it's left
-			do {
-				dcRun(dc);
-			} while (S->regs.pc >> 30 != 2 && dc->holly.fields == fields && S->cycles < dc->limit);
-			continue;
-		}
-		if (S->cycles < S->nextEvent && !S->sleeping && (S->regs.sr & SH4_SR_MD) && !blockInterruptDue(S)) {
+		if (S->cycles < S->nextEvent && !S->sleeping && ((S->regs.sr & SH4_SR_MD) || S->regs.pc < 0x80000000) && !blockTakes(S->interruptLevel, S->regs.sr)) {
 			if (dc->eventRuns != B->waitRuns) {
 				blockWait(dc);
 				continue;
 			}
 			uint32_t const made = B->blockCount;
-			dc->blockFloor = S->mmucr & SH4_MMUCR_AT ? 0x80000000 : 0;
-			struct Block* b = blockFind(dc, S->regs.pc, blockMode(S));
+			dc->blockFloor = !(S->regs.sr & SH4_SR_MD) ? 0xFFFFFFFF : S->mmucr & SH4_MMUCR_AT ? 0x80000000 : 0;
+			uint32_t const pc = S->regs.pc;
+			uint32_t at, offset, data;
+			struct Block* b = dcJitCodeAddress(dc, pc, &at, &offset, &data) ? blockFind(dc, pc, at, blockMode(S)) : NULL;
 			if (b && S->cycles + b->clocks < S->nextEvent) {
 				if (from && B->blockCount >= made) {  // (else all the blocks went, and the link with them)
 					*from = b;

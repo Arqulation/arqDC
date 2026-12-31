@@ -482,6 +482,7 @@ static inline uint32_t dcRead(struct DC* dc, uint32_t a, unsigned size) {
 // Blocks decoded from RAM that is written, and all of them (sh4/blocks.inc)
 static void blocksWritten(struct DC* dc, uint32_t address, uint32_t size);
 static void blocksFlush(struct DC* dc);
+static void blocksTlbChanged(struct DC* dc);
 static void blocksDeinit(struct DC* dc);
 // What a loop looked at for a wait does (the same)
 static void blockWaitSaw(struct DC* dc, uint32_t address, unsigned size, uint32_t value);
@@ -569,7 +570,7 @@ static void dcUtlbCatchUp(struct DC* dc) {
 }
 
 #define SH4_UTLB_CATCH_UP(S) dcUtlbCatchUp(DC_OF(S))
-#define SH4_TLB_CHANGED(S) (DC_OF(S)->jit ? jitTlbChanged(DC_OF(S)) : (void) 0)
+#define SH4_TLB_CHANGED(S) (DC_OF(S)->jit ? jitTlbChanged(DC_OF(S)) : DC_OF(S)->blocks ? blocksTlbChanged(DC_OF(S)) : (void) 0)
 #define SH4_FETCH(S, a) ((uint16_t) dcRead(DC_OF(S), a, 2))
 #define SH4_READ8(S, a) dcCpuRead(DC_OF(S), a, 1)
 #define SH4_READ16(S, a) dcCpuRead(DC_OF(S), a, 2)
@@ -1551,6 +1552,8 @@ bool dcStateLoad(struct DC* dc, const void* data, size_t size) {
 	if (dc->jit) {
 		jitTlbChanged(dc);
 		jitStateLoaded(dc);
+	} else if (dc->blocks) {
+		blocksTlbChanged(dc);
 	}
 	p += sizeof(clocks);
 	dc->frames = clocks.frames;
@@ -1903,6 +1906,8 @@ static inline void dcRun(struct DC* dc) {
 	dcEvents(dc);
 }
 
+// Where the code at a PC is, as it would be fetched now (below)
+bool dcJitCodeAddress(struct DC* dc, uint32_t pc, uint32_t* at, uint32_t* offset, uint32_t* data);
 #include "sh4/blocks.inc"
 
 void dcRunFrame(struct DC* dc) {
