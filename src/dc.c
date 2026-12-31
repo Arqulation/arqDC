@@ -570,7 +570,17 @@ static void dcUtlbCatchUp(struct DC* dc) {
 }
 
 #define SH4_UTLB_CATCH_UP(S) dcUtlbCatchUp(DC_OF(S))
-#define SH4_TLB_CHANGED(S) (DC_OF(S)->jit ? jitTlbChanged(DC_OF(S)) : DC_OF(S)->blocks ? blocksTlbChanged(DC_OF(S)) : (void) 0)
+static void dcTlbChanged(struct DC* dc) {
+	memset(&dc->tlbKept, 0, sizeof(dc->tlbKept));
+	if (dc->jit) {
+		jitTlbChanged(dc);
+	} else if (dc->blocks) {
+		blocksTlbChanged(dc);
+	}
+}
+
+#define SH4_TLB_CHANGED(S) dcTlbChanged(DC_OF(S))
+#define SH4_TLB_KEPT(S) (&DC_OF(S)->tlbKept)
 #define SH4_FETCH(S, a) ((uint16_t) dcRead(DC_OF(S), a, 2))
 #define SH4_READ8(S, a) dcCpuRead(DC_OF(S), a, 1)
 #define SH4_READ16(S, a) dcCpuRead(DC_OF(S), a, 2)
@@ -1549,11 +1559,9 @@ bool dcStateLoad(struct DC* dc, const void* data, size_t size) {
 	p += sizeof(dcStateTag);
 	p = dcTake(p, &dc->cpu, sizeof(dc->cpu));
 	dc->utlbSearches = 0;
+	dcTlbChanged(dc);
 	if (dc->jit) {
-		jitTlbChanged(dc);
 		jitStateLoaded(dc);
-	} else if (dc->blocks) {
-		blocksTlbChanged(dc);
 	}
 	p += sizeof(clocks);
 	dc->frames = clocks.frames;

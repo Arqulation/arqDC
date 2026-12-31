@@ -88,6 +88,20 @@ struct SH4Timer {
 	uint64_t since;
 };
 
+// What the searches of the TLBs found, for the next ones in the same page (sh4TlbKey()'s): for the UTLB the entry,
+// by the address's bits 17-10; for instruction fetches the last page alone, with its physical address and the
+// offset's bits. It's not part of the CPU's state: a machine keeps it beside it, and clears it when the TLBs,
+// PTEH or MMUCR may have changed.
+enum { SH4_TLB_KEPT_PAGES = 256 };
+struct SH4TlbKept {
+	struct {
+		uint32_t key, entry;
+	} utlb[SH4_TLB_KEPT_PAGES];
+	struct {
+		uint32_t key, page, offset;
+	} fetch;
+};
+
 // The CPU's state: one flat struct, saved and loaded as it stands.
 struct SH4 {
 	struct SH4Regs regs;

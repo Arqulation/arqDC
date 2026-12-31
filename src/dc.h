@@ -137,6 +137,8 @@ struct DC {
 	// An arcade board's coin inputs (bit 0 coin 1 and up, 1 while a coin goes in), as the frontend sets them
 	uint8_t coins;
 	uint32_t ramMask;  // the RAM's size less 1: 16 MB, a NAOMI's 32
+	// What the CPU's searches of its TLBs found (sh4.inc): not state
+	struct SH4TlbKept tlbKept;
 	uint32_t serialLength;
 	char serial[DC_SERIAL_KEPT];
 	uint32_t unmappedCount;

@@ -5,7 +5,8 @@
 // The interpreter's blocks (src/sh4/blocks.inc) against the interpreter an instruction at a time: random SH-4
 // programs, each run on two machines from the same state. After each, every register, the clock, the on-chip
 // modules, the store queues and the memory the program was in must be the same; all of RAM, video RAM and sound
-// RAM are compared as it goes. Usage: blockstest [first count [-v]] (-v tells how often each instruction ran).
+// RAM are compared as it goes. Then random searches of the TLBs (searches()). Usage: blockstest [first count [-v]]
+// (-v tells how often each instruction ran).
 
 #include "dc.c"
 
@@ -454,7 +455,8 @@ static uint64_t programs(uint64_t first, uint64_t count, bool waits, bool thread
 		}
 		S.sleeping = false;
 		both(0, &S, sizeof(S));
-		blocksTlbChanged(B);
+		SH4_TLB_CHANGED(&A->cpu);
+		SH4_TLB_CHANGED(&B->cpu);
 		bool lean = chance(50);
 		dcSetLeanFloat(A, lean);
 		dcSetLeanFloat(B, lean);
@@ -521,11 +523,126 @@ static uint64_t programs(uint64_t first, uint64_t count, bool waits, bool thread
 	return wrong;
 }
 
+// The UTLB's entry for an address, looked for one by one: the one that matched last, else the first that does
+static int slowSearch(const struct SH4* S, uint32_t va) {
+	static const uint32_t offsets[4] = { 0x3FF, 0xFFF, 0xFFFF, 0xFFFFF };
+	bool const single = (S->mmucr & 0x100) && (S->regs.sr & SH4_SR_MD);
+	for (int i = -1; i < 64; ++i) {
+		int const at = i < 0 ? (int) (S->utlbLast & 63) : i;
+		uint32_t const page = S->utlb[at].address, data = S->utlb[at].data;
+		uint32_t const offset = offsets[(data >> 6 & 2) | (data >> 4 & 1)];
+		if ((data & 0x100) && (page & 0xFFFFFC00 & ~offset) == (va & 0xFFFFFC00 & ~offset) && ((data & 2) || single || (page & 0xFF) == (S->pteh & 0xFF))) {
+			return at;
+		}
+	}
+	return -1;
+}
+
+// The searches of the UTLB with what they keep, against that one, and instruction fetches against ones with nothing
+// kept: entries written in every way a program has, pages of all sizes over each other, ASIDs, both modes, states
+// loaded and resets
+static uint64_t searches(uint64_t first, uint64_t count) {
+	static const uint32_t sizes[4] = { 0x00, 0x10, 0x80, 0x90 };
+	struct DC* dc = dcCreate();
+	size_t size = dc ? dcStateSize(dc) : 0;
+	void* state = malloc(size);
+	if (!dc || !state) {
+		puts("no memory");
+		return 1;
+	}
+	seed = first;
+	dcReset(dc);
+	dcStateSave(dc, state);
+	struct SH4 *S = &dc->cpu, before;
+	uint32_t lately[16] = { 0 };
+	unsigned quiet = 0;
+	uint64_t wrong = 0, hits = 0, several = 0, fetches = 0;
+	for (uint64_t n = 0; n < count && wrong < 5; ++n) {
+		// mostly an address like one of the last ones: the same page, or one close to it
+		uint32_t* const like = &lately[rnd() % 16];
+		*like = rnd() % 200 ? *like ^ (rnd() & (chance(70) ? 0x3FF : 0x1FFF)) : (chance(90) ? 0x00400000 : 0xC0400000) + rnd() % 0x2000000;
+		uint32_t const va = *like, entry = (va & 0xFFFFFC00) | (chance(80) ? 1 : rnd() & 3);
+		uint32_t const data = (rnd() & 0x1FFFFC00) | (chance(85) ? 0x100 : 0) | sizes[chance(90) ? rnd() % 2 : rnd() % 4] | (chance(20) ? 2 : 0) | (rnd() & 0x6C);
+		// (the writes are the operating system's: in privileged mode, whatever mode the searches are in)
+		uint32_t const mode = S->regs.sr & SH4_SR_MD;
+		sh4SetSR(S, S->regs.sr | SH4_SR_MD);
+		quiet -= quiet > 0;
+		switch (quiet ? 99 : rnd() % 100) {
+		case 0: case 1: case 2:
+			S->pteh = entry;
+			S->ptel = data;
+			sh4Execute(S, 0x8C000000, 0x0038, false);  // LDTLB
+			break;
+		case 3: sh4Wr32(S, 0xF6000000 | (rnd() & 0x3F00), entry | (data & 0x100)); break;
+		case 4: sh4Wr32(S, 0xF7000000 | (rnd() & 0x3F00), data); break;
+		case 5: sh4Wr32(S, 0xF6000080, entry | (chance(30) ? 0x100 : 0)); break;  // associative
+		case 6: sh4Wr32(S, 0xFF000000, entry); break;
+		case 7: sh4Wr32(S, 0xFF000010, (rnd() & 0xFCFCFE01) | (chance(50) ? 0x100 : 0) | (chance(5) ? 4 : 0)); break;
+		case 9: dc->utlbSearches += rnd() % 5; break;  // (compiled code's)
+		case 10:
+			if (rnd() % 200 == 0) {
+				chance(50) ? dcStateSave(dc, state) : chance(90) ? (void) dcStateLoad(dc, state, size) : dcReset(dc);
+				quiet = 40;  // (searches alone, for what a state left to be seen)
+			}
+			break;
+		case 11: sh4Wr32(S, 0xF2000000 | (rnd() & 0x300), entry | (data & 0x100)); break;
+		case 12: sh4Wr32(S, 0xF3000000 | (rnd() & 0x300), data); break;
+		case 13: sh4Wr32(S, 0xF2000080, entry | (chance(30) ? 0x100 : 0)); break;
+		}
+		// (without BL, which makes an exception a reset)
+		sh4SetSR(S, (S->regs.sr & ~(SH4_SR_MD | SH4_SR_BL)) | (chance(2) ? mode ^ SH4_SR_MD : mode));
+		memcpy(&before, S, sizeof(before));
+		if (chance(40)) {  // an instruction fetch, against one with nothing kept
+			static struct SH4 after;
+			static struct SH4TlbKept kept;
+			uint32_t pa = 0, slowPa = 0, ahead = dc->utlbSearches;
+			bool const ok = sh4ItlbAccess(S, va, 0x8C000000, &pa);
+			memcpy(&after, S, sizeof(after));
+			memcpy(S, &before, sizeof(before));
+			dc->utlbSearches = ahead;
+			kept = dc->tlbKept;
+			memset(&dc->tlbKept, 0, sizeof(dc->tlbKept));
+			bool const slowOk = sh4ItlbAccess(S, va, 0x8C000000, &slowPa);
+			if (ok != slowOk || pa != slowPa || memcmp(&after, S, sizeof(after))) {
+				printf("search %llu: fetch %08X gave %d %08X, not %d %08X\n", (unsigned long long) n, va, ok, pa, slowOk, slowPa);
+				++wrong;
+			}
+			dc->tlbKept = kept;
+			S->regs = before.regs;  // (no exception stays taken)
+			fetches += ok;
+			continue;
+		}
+		int const right = slowSearch(S, va);
+		bool const access = chance(60);
+		if (access) {
+			before.mmucr = dcUrcAfter(before.mmucr, dc->utlbSearches + 1);
+			before.utlbLast = right >= 0 ? (uint32_t) right : before.utlbLast;
+		}
+		int const got = access ? sh4UtlbFind(S, va) : sh4UtlbPeek(S, va);
+		if (got != right || memcmp(&before, S, sizeof(before))) {
+			printf("search %llu: %s %08X gave %d, not %d%s\n", (unsigned long long) n, access ? "access" : "look", va, got, right, got == right ? ", but the CPU differs" : "");
+			++wrong;
+		}
+		hits += right >= 0;
+		for (int i = right + 1; right >= 0 && i < 64; ++i) {
+			if (sh4TlbMatches(S, &S->utlb[i], va)) {
+				++several;
+				break;
+			}
+		}
+	}
+	printf("searches of the TLBs: %llu, %llu found, %llu with more than one entry, %llu fetches, %llu wrong\n", (unsigned long long) count, (unsigned long long) hits, (unsigned long long) several, (unsigned long long) fetches, (unsigned long long) wrong);
+	free(state);
+	dcDestroy(dc);
+	return wrong;
+}
+
 int main(int argc, char** argv) {
 	uint64_t first = argc > 1 ? strtoull(argv[1], NULL, 0) : 0, count = argc > 2 ? strtoull(argv[2], NULL, 0) : 20000;
 	uint64_t wrong = programs(first, count, false, false, false, argc > 3);
 	wrong += programs(first, count / 10, true, false, false, false);
 	wrong += programs(first + count, count / 4, false, true, false, false);
 	wrong += programs(first, count / 10, false, false, true, false);
+	wrong += searches(first, 100 * count);
 	return wrong != 0;
 }
