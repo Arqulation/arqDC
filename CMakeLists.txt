@@ -69,9 +69,9 @@ if(ARQ_DC_GPU)
 	target_link_libraries(arq_dc_gpu PUBLIC arq_dc arqulators-gfx Threads::Threads)
 	target_compile_options(arq_dc_gpu PRIVATE -O2)
 	target_compile_definitions(arq_dc_gpu PUBLIC ARQ_DC_GPU)
-	arqulators_spirv(arq_dc_gpu src/gpu/shaders/pvr.vert src/gpu/shaders/volume.frag src/gpu/shaders/over.vert src/gpu/shaders/over.frag)
+	arqulators_spirv(arq_dc_gpu src/gpu/shaders/pvr.vert src/gpu/shaders/volume.frag src/gpu/shaders/over.vert src/gpu/shaders/over.frag src/gpu/shaders/secondary.frag)
 	# the same with the depth from the corners (pvr.glsl), for a GPU with 32-bit float depth and stencil
-	arqulators_spirv(arq_dc_gpu src/gpu/shaders/pvr.vert src/gpu/shaders/volume.frag PREFIX linear_ DEFINES ARQ_DC_LINEAR_DEPTH)
+	arqulators_spirv(arq_dc_gpu src/gpu/shaders/pvr.vert src/gpu/shaders/volume.frag src/gpu/shaders/secondary.frag PREFIX linear_ DEFINES ARQ_DC_LINEAR_DEPTH)
 	# pvr.frag for each kind of polygon gpu.c draws (its variantOf(): bit 0 textured, 1 bilinear, 2 fogged, 3-4
 	# the texture's kind: 1 palette, 2 bump map), with both depths
 	foreach(variant 0 1 3 4 5 7 9 11 13 15 17 19 21 23)

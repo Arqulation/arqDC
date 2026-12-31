@@ -93,8 +93,7 @@ beside it that holds the other CRCs.
   and made again when that VRAM is written (4 KB pages, counted by render). A render into the frame
   buffer stays on the GPU and is shown when the output reads that frame buffer; a render to a texture is
   drawn at 1x and read back into VRAM. Still to do: the translucent modifier volumes, per-pixel sorting
-  of see-through pixels (an option for desktop GPUs), the secondary accumulation buffer, region arrays
-  that draw a tile in
+  of see-through pixels (an option for desktop GPUs), region arrays that draw a tile in
   several passes, and the shown frame buffer copied back for games that read it.
 - **Threads**: in RetroArch the GPU is ours only inside `retro_run`, so the emulation runs on a worker
   thread and `retro_run` draws the lists it hands over; the CPU waits for the renderer only when it

@@ -13,6 +13,7 @@
 #include <time.h>
 
 #include "linear_pvr.vert.h"
+#include "linear_secondary.frag.h"
 #include "linear_volume.frag.h"
 #include "over.frag.h"
 #include "over.vert.h"
@@ -73,6 +74,7 @@
 #include "f23_pvr.frag.h"
 #include "linear_f23_pvr.frag.h"
 #include "pvr.vert.h"
+#include "secondary.frag.h"
 #include "volume.frag.h"
 
 // The PowerVR2's registers read here, by their offsets (holly.inc and core.inc name them)
@@ -159,7 +161,8 @@ struct Frame {
 	uint32_t first, end, registers[DC_DRAWN_REGS];
 };
 
-enum { DRAW_POLYGONS, DRAW_VOLUMES };
+// (DRAW_TO_SECONDARY: polygons into the secondary accumulation buffer; DRAW_FROM_SECONDARY: with its colors)
+enum { DRAW_POLYGONS, DRAW_VOLUMES, DRAW_TO_SECONDARY, DRAW_FROM_SECONDARY };
 
 // pvr.frag's variants, by variantOf()
 enum { GPU_VARIANTS = 24 };
@@ -178,7 +181,7 @@ struct Batch {
 // A polygon's draw state, kept for the ones after it with the same words (a strip's triangles)
 struct Shade {
 	bool valid;
-	uint8_t list, shadow, volumes, pass, reference, variant;
+	uint8_t list, shadow, volumes, pass, reference, variant, kind;
 	uint32_t isp, tsp, tcw, sampling;
 	GfxTexture* texture;
 	struct GfxState state;
@@ -292,6 +295,11 @@ struct Gpu {
 	GfxTexture* over;
 	int overWidth, overHeight;
 	struct Tex *depth, *palette, *copy;
+	// the secondary accumulation buffer, once a scene draws into it or takes from it, and what draws from it
+	GfxTexture* secondary;
+	int secondaryWidth, secondaryHeight;
+	GfxProgram* fromSecondary;
+	bool secondaryUsed;
 	int depthWidth, depthHeight, pictureWidth, pictureHeight, copyWidth, copyHeight, smallWidth, smallHeight;
 	GfxReadback* readback;
 	size_t readbackSize;
@@ -470,12 +478,14 @@ static bool begin(struct Gpu* G, char* error, size_t errorSize) {
 	bool programs = polygonPrograms(device, G->linearDepth, G->polygons, G->fastPolygons);
 	G->volumes = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = vertex, .fragment = G->linearDepth ? (struct GfxCode) GFX_CODE(linear_volume_frag) : (struct GfxCode) GFX_CODE(volume_frag),
 	                                                              .constantBytes = sizeof(struct Constants), .name = "arqDC modifier volumes" });
+	G->fromSecondary = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = vertex, .fragment = G->linearDepth ? (struct GfxCode) GFX_CODE(linear_secondary_frag) : (struct GfxCode) GFX_CODE(secondary_frag),
+	                                                                    .bindings = { GFX_BIND_TEXTURE }, .constantBytes = sizeof(struct Constants), .name = "arqDC polygons from the secondary buffer" });
 	G->palette = calloc(1, sizeof(*G->palette));
 	if (G->palette) {
 		G->palette->gfx = makeTexture(G, 1024, 3, GFX_FORMAT_BGRA8, GFX_TEXTURE_SAMPLED);
 	}
 	G->blank = makeTexture(G, 1, 1, GFX_FORMAT_BGRA8, GFX_TEXTURE_SAMPLED);
-	if (!programs || !G->volumes || !G->palette || !G->palette->gfx || !G->blank) {
+	if (!programs || !G->volumes || !G->fromSecondary || !G->palette || !G->palette->gfx || !G->blank) {
 		snprintf(error, errorSize, "%s", gfxError(device));
 		return false;
 	}
@@ -518,6 +528,12 @@ static void end(struct Gpu* G) {
 	texFree(G, G->copy);
 	if (G->small) {
 		gfxDestroyTexture(D, G->small);
+	}
+	if (G->secondary) {
+		gfxDestroyTexture(D, G->secondary);
+	}
+	if (G->fromSecondary) {
+		gfxDestroyProgram(D, G->fromSecondary);
 	}
 	if (G->blank) {
 		gfxDestroyTexture(D, G->blank);
@@ -1198,9 +1214,15 @@ static void shadeFor(struct Gpu* G, const struct HollyScenePoly* P, unsigned pas
 	if (G->fogZero && ((tsp >> 22) & 3) == 0) {
 		variant &= (uint8_t) ~4u;
 	}
-	uint32_t sampling;
-	specialize(G, &state, &variant, isp, tsp, P->tcw[vol], flags, pass, &sampling);
-	G->shade = (struct Shade) { true, P->list, P->shadow, P->volumes, (uint8_t) pass, reference, variant, isp, tsp, P->tcw[vol], sampling, texture, state };
+	// (one that takes from the secondary buffer and draws into it too would need a copy of it: no game is known
+	// to, and it's drawn as if it only drew into it)
+	bool toSecondary = tsp & (1u << 24), fromSecondary = !toSecondary && (tsp & (1u << 25));
+	G->secondaryUsed |= toSecondary || fromSecondary;
+	uint32_t sampling = 0;
+	if (!fromSecondary) {
+		specialize(G, &state, &variant, isp, tsp, P->tcw[vol], flags, pass, &sampling);
+	}
+	G->shade = (struct Shade) { true, P->list, P->shadow, P->volumes, (uint8_t) pass, reference, variant, toSecondary ? DRAW_TO_SECONDARY : fromSecondary ? DRAW_FROM_SECONDARY : DRAW_POLYGONS, isp, tsp, P->tcw[vol], sampling, texture, state };
 }
 
 static void polygon(struct Gpu* G, const struct HollyScene* S, const struct HollyScenePoly* P, unsigned pass, bool stencil, bool preSort,
@@ -1228,7 +1250,7 @@ static void polygon(struct Gpu* G, const struct HollyScene* S, const struct Holl
 			B->count += G->indexCount - first;
 			return;
 		}
-		batch(G, DRAW_POLYGONS, (uint8_t) pass, H->reference, H->variant, H->sampling, H->texture, scissor, &H->state, first, G->indexCount - first);
+		batch(G, H->kind, (uint8_t) pass, H->reference, H->variant, H->sampling, H->texture, scissor, &H->state, first, G->indexCount - first);
 	} else {
 		G->shade.valid = false;
 	}
@@ -1386,6 +1408,9 @@ static int byDepth(const void* a, const void* b) {
 enum { PART_SOLID = 1, PART_SHEER = 2 };
 static unsigned partsOf(const struct HollyScene* S, const struct HollyScenePoly* P) {
 	uint32_t tsp = P->tsp[0], blend = tsp >> 26;
+	if (tsp & (3u << 24)) {
+		return PART_SHEER;  // (into or from the secondary buffer: nothing behind it is hidden)
+	}
 	bool flat = true;
 	for (unsigned k = 1; k < P->corners; ++k) {
 		flat = flat && S->vertices[P->at[k]].z == S->vertices[P->at[0]].z;
@@ -1423,6 +1448,7 @@ static void draws(struct Gpu* G, const struct HollyScene* S, int scale) {
 	const uint32_t* first = S->first;
 	bool stencil = first[HOLLY_SCENE_OPAQUE_MODIFIER] < first[HOLLY_SCENE_TRANSLUCENT];
 	G->indexCount = G->batchCount = 0;
+	G->secondaryUsed = false;
 	G->shade.valid = false;
 	G->whole[0] = G->whole[1] = 0;
 	G->whole[2] = (int) S->width * scale;
@@ -1575,14 +1601,34 @@ static float depthOf(float z) {
 	return v < 0 ? 0 : v > 1 ? 1 : v;
 }
 
-// The job's pass: G's vertices and draws into its target
+// The secondary accumulation buffer for a scene that uses it, empty. (The console's keeps what it had, tile to
+// tile, but a game draws into it before it takes from it.) False without the memory for it.
+static bool secondaryFor(struct Gpu* G, int width, int height) {
+	GfxDevice* D = G->device;
+	if (!G->secondary || G->secondaryWidth < width || G->secondaryHeight < height) {
+		if (G->secondary) {
+			gfxDestroyTexture(D, G->secondary);
+		}
+		G->secondaryWidth = width > G->secondaryWidth ? width : G->secondaryWidth;
+		G->secondaryHeight = height > G->secondaryHeight ? height : G->secondaryHeight;
+		G->secondary = makeTexture(G, G->secondaryWidth, G->secondaryHeight, GFX_FORMAT_RGBA8, GFX_TEXTURE_TARGET | GFX_TEXTURE_SAMPLED);
+	}
+	if (G->secondary) {
+		gfxClearTexture(D, G->secondary, (float[4]) { 0, 0, 0, 0 });
+	}
+	return G->secondary != NULL;
+}
+
+// The job's pass: G's vertices and draws into its target. With the secondary accumulation buffer it's in several,
+// a new one wherever the draws go over to the other buffer.
 static void drawPass(struct Gpu* G, const struct Job* J, int width, int height, GfxRef vertices, GfxRef indices, GfxRef uniforms) {
 	GfxDevice* D = G->device;
 	const struct HollyScene* S = &J->scene;
 	bool background = S->first[HOLLY_SCENE_OPAQUE] > S->first[HOLLY_SCENE_BACKGROUND];
+	bool secondary = G->secondaryUsed && secondaryFor(G, width, height), inSecondary = false;
 	gfxBeginPass(D, &(struct GfxPass) {
 		.colors = { { J->target->gfx, GFX_CLEAR, false, { 0, 0, 0, 0 } } },
-		.depth = { J->depth->gfx, GFX_CLEAR, true, { background ? (G->linearDepth || G->floatDepth ? linearDepthOf(S->backgroundDepth) : depthOf(S->backgroundDepth)) : 0, 0, 0, 0 } },
+		.depth = { J->depth->gfx, GFX_CLEAR, !secondary, { background ? (G->linearDepth || G->floatDepth ? linearDepthOf(S->backgroundDepth) : depthOf(S->backgroundDepth)) : 0, 0, 0, 0 } },
 		.area = { 0, 0, width, height },
 	});
 	gfxViewport(D, 0, 0, (float) width, (float) height);
@@ -1606,6 +1652,20 @@ static void drawPass(struct Gpu* G, const struct Job* J, int width, int height, 
 		if (x1 <= x0 || y1 <= y0) {
 			continue;
 		}
+		if (secondary && (B->kind == DRAW_TO_SECONDARY) != inSecondary) {
+			inSecondary = !inSecondary;
+			gfxEndPass(D);
+			gfxBeginPass(D, &(struct GfxPass) {
+				.colors = { { inSecondary ? G->secondary : J->target->gfx, GFX_LOAD, false, { 0, 0, 0, 0 } } },
+				.depth = { J->depth->gfx, GFX_LOAD, false, { 0, 0, 0, 0 } },
+				.area = { 0, 0, width, height },
+			});
+			gfxViewport(D, 0, 0, (float) width, (float) height);
+			gfxBindVertices(D, vertices);
+			gfxBindIndices(D, indices, true);
+			scissor[0] = -1;
+			sent = false;
+		}
 		int const to[4] = { x0, y0, x1 - x0, y1 - y0 };
 		if (memcmp(scissor, to, sizeof(scissor))) {
 			memcpy(scissor, to, sizeof(scissor));
@@ -1614,13 +1674,15 @@ static void drawPass(struct Gpu* G, const struct Job* J, int width, int height, 
 		if (B->state.stencil) {
 			gfxStencilReference(D, B->reference);
 		}
-		gfxUse(D, B->kind == DRAW_VOLUMES ? G->volumes : (G->fastShading ? G->fastPolygons : G->polygons)[B->variant], &B->state);
+		gfxUse(D, B->kind == DRAW_VOLUMES ? G->volumes : B->kind == DRAW_FROM_SECONDARY ? G->fromSecondary : (G->fastShading ? G->fastPolygons : G->polygons)[B->variant], &B->state);
 		if (!sent || k.pass != B->pass) {
 			k.pass = B->pass;
 			gfxConstants(D, &k, sizeof(k));
 			sent = true;
 		}
-		if (B->kind == DRAW_POLYGONS) {
+		if (B->kind == DRAW_FROM_SECONDARY) {
+			gfxBindTexture(D, 0, secondary ? G->secondary : G->blank, (struct GfxSampler) { 0 });
+		} else if (B->kind != DRAW_VOLUMES) {
 			struct GfxSampler sampler = { G->fastFiltering || G->fastShading ? GFX_LINEAR : GFX_NEAREST, GFX_CLAMP, GFX_CLAMP };
 			if (B->sampling) {
 				// Fast shading's specialized programs sample a texture without mipmaps through the GPU's own
