@@ -279,7 +279,7 @@ manual, with Flycast and MAME as places to look; what they don't settle is liste
      H'400, PT_ALPHA_REF H'FF, ISP_FEED_CFG with a translucent cache of H'100 vertices and punch-through
      chunks of H'200.
 
-20. **Disc images.** No manual says how an image keeps a GD-ROM; `src/disc/gdimage.c` reads them as
+20. **Disc images.** No manual says how an image keeps a GD-ROM; Arqulators' `disc/gdimage.c` reads them as
    their writers lay them out:
    - *.gdi*: the number of tracks, then a line each: number, first LBA, type (4 data, 0 audio), sector
      size, file (in quotes when it has spaces), and an offset that writers leave at 0 and arqDC

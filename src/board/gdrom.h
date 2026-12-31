@@ -13,7 +13,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// The program on the disc image at path (src/disc/gdimage.h's kinds), with the PIC's dump (the 16 KB
+// The program on the disc image at path (arqulators/disc/gdimage.h's kinds), with the PIC's dump (the 16 KB
 // binary, or the short form some sets have): the decrypted file in *rom (malloc'd, padded with zeros to
 // a power of two) and its size. False, with why in error, when it can't be had.
 bool gdromLoad(const char* path, const uint8_t* pic, size_t picSize, uint8_t** rom, size_t* size, char* error, size_t errorSize);

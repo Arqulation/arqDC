@@ -12,11 +12,11 @@ set(APP_BUILD_OPTION ARQ_DC_APP)
 set(APP_BUILD_TARGET arq_dc-app)
 # For the desktop: what it is, and the files it opens.
 set(APP_COMMENT "Sega Dreamcast emulator")
-set(APP_MIME application/x-chd application/x-cue application/zip)
+set(APP_MIME application/x-chd application/x-cue application/zip application/x-7z-compressed)
 # The console's screen: the window is a multiple of it before a game says its own.
 set(APP_WINDOW 640 480)
 # The game list's files (archives too), and what's looked for inside an archive.
-set(APP_EXTENSIONS chd gdi cdi cue iso ccd mds ecm m3u zip)
+set(APP_EXTENSIONS chd gdi cdi cue iso ccd mds ecm m3u zip 7z)
 set(APP_ARCHIVED gdi cdi cue)
 # The systems: each one's key (its folder setting is <key>_folder), name, and the folder names it's
 # found by in the Games folder (its key and these, any case).

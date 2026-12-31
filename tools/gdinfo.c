@@ -2,7 +2,7 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
-// gdinfo: what the GD-ROM drive reads from a disc image (src/disc/gdimage.h): its table of contents,
+// gdinfo: what the GD-ROM drive reads from a disc image (arqulators/disc/gdimage.h): its table of contents,
 // a sector's first bytes, and a hash of a run of sectors, to compare one image of a disc with another.
 //   gdinfo image                      the table of contents
 //   gdinfo image --sector FAD         and that sector's first 256 bytes and its header
@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "disc/gdimage.h"
+#include "gdimage.h"
 
 static const char* formatName(unsigned format) {
 	switch (format) {

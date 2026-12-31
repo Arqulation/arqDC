@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #include "board/gdrom.h"
 
-#include "disc/gdimage.h"
+#include "gdimage.h"
 
 #include <stdio.h>
 #include <stdlib.h>

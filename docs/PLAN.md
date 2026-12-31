@@ -110,9 +110,7 @@ beside it that holds the other CRCs.
   area from LBA 45000 and the BIOS's disc check.
 - **Discs**: `.gdi`, `.cdi`, and CHDs made from either (CHT2 metadata), MAME's GD-ROM CHDs for the NAOMI
   DIMM sets (CHGD), and `.m3u` for several discs. The Dreamcast sets here are CHGD CHDs. The GD-ROM's
-  layouts are in arqDC's `src/disc/` for now, on Arqulators' `disc/` (CDs), CHD reader and in-place zip
-  reading: only arqDC reads GD-ROMs, and Arqulators' `disc/` changes only when its other emulators come
-  out no slower. They move there if another emulator needs them.
+  layouts are in Arqulators' `disc/gdimage.c`, beside its CD images, CHD reader and archives.
 
 ## NAOMI, Atomiswave and NAOMI 2
 
@@ -178,7 +176,6 @@ discs and the recompiler don't depend on each other, so they can go to separate 
 ## What goes to Arqulators
 
 - The 315-5881, out of arqSAT, for both.
-- GD-ROM's formats in `disc/`, if another emulator needs them (they are in arqDC's `src/disc/` now).
 - Floating point in `emit/a64emit.h` and `emit/x64a64.h`.
 - The ARMv3 switch in `cpu/arm`.
 

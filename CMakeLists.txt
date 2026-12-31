@@ -47,9 +47,8 @@ else()
 	target_sources(arq_dc PRIVATE src/jit/nojit.c)
 endif()
 
-# Disc images (src/disc): GD-ROM and CD images, with Arqulators' disc library (CHDs with libchdr, zips
-# read in place, CD images)
-add_library(arq_dc_disc STATIC src/disc/gdimage.c src/board/romset.c src/board/gdrom.c)
+# Disc images: GD-ROM and CD images, with Arqulators' disc library, and the arcade's sets
+add_library(arq_dc_disc STATIC arqulators/disc/gdimage.c src/board/romset.c src/board/gdrom.c)
 target_include_directories(arq_dc_disc PUBLIC src)
 target_link_libraries(arq_dc_disc PUBLIC arqulators-disc miniz Threads::Threads)
 # (the arcade sets' zips are read with miniz)
@@ -220,7 +219,7 @@ if(ARQ_DC_APP)
 		list(APPEND APP_LIBS arq_dc_gpu)
 	endif()
 	arqulators_app(arq_dc-app DESCRIPTOR ${CMAKE_CURRENT_SOURCE_DIR}/app.cmake
-		SOURCES libretro/libretro.c libretro/controls.c libretro/vmu.c libretro/arcade.c app/hooks.c
+		SOURCES libretro/libretro.c libretro/controls.c libretro/vmu.c libretro/arcade.c app/hooks.c arqulators/app/hooks/gdreader.c
 		INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/libretro
 		LIBS ${APP_LIBS} VULKAN_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/arqulators/deps/vulkan/include)
 	set_target_properties(arq_dc-app PROPERTIES LINKER_LANGUAGE ${ARQ_DC_LINKER_LANGUAGE})

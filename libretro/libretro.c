@@ -4,7 +4,8 @@
 #include "arcade.h"
 #include "controls.h"
 #include "dc.h"
-#include "disc/gdimage.h"
+#include "archive.h"
+#include "gdimage.h"
 #include "files.h"
 #include "jit/jit.h"
 #include "libretro.h"
@@ -29,7 +30,7 @@
 // The libretro core. It boots the Dreamcast's BIOS from the system folder (dc/dc_boot.bin, and
 // dc/dc_flash.bin if it is there, or those files in the system folder itself), or arqDC's own, and runs the machine a frame at a time, with the devices the
 // frontend chose in the ports (controls.c) and the VMUs and vibration packs the options put in their
-// sockets (vmu.c keeps the VMUs' files), with the disc it was given in the drive (src/disc/gdimage.h's
+// sockets (vmu.c keeps the VMUs' files), with the disc it was given in the drive (Arqulators' disc/gdimage.h's
 // kinds; none: the BIOS's own screens). The picture is the framebuffer as it stands in video RAM, which
 // the software renderer draws, or with the Vulkan or OpenGL renderer the GPU's render of it (src/gpu) in
 // the frontend's own picture, at the resolution the options say; the first VMU's screen is on it or
@@ -60,6 +61,9 @@ static char gamePath[4096];
 static int discs, discIndex, listed;
 static char added[8][4096];
 static bool lidOpen;
+// The archive the disc is in, and its path: open until a disc of another archive goes in, or the game ends
+static struct Archive* archive;
+static char archivePath[4096];
 static uint32_t frame[DC_SHOT_MAX];
 static int16_t sound[2 * AICA_OUT_MAX];
 // The part of the frame's width the picture takes (for where the gun points), and the frame's shape
@@ -77,15 +81,54 @@ static bool readSector(void* image, uint32_t fad, uint8_t* sector) {
 
 // ---- Discs: an .m3u's, changed with the lid open
 
+const char* arqDcImage(const char* path) {
+	return archive && !strcmp(path, archivePath) ? archiveImage(archive) : path;
+}
+
+// A disc of the file at path, its archive opened as the Archives option says. An archive stays open for its
+// other discs and the achievements' reader, so it's unpacked once. told: the player reads what became of it.
+static struct GdImage* openImage(const char* path, int index, bool told, char* error, size_t size) {
+	if (archiveIs(path) && !(archive && !strcmp(path, archivePath))) {
+		static const struct OptionChoice modes[] = {
+			{ "In Place", ARCHIVE_IN_PLACE }, { "RAM", ARCHIVE_RAM }, { "RAM, compressed", ARCHIVE_RAM_COMPRESSED }, { "Storage", ARCHIVE_STORAGE },
+		};
+		const char* saves = NULL;
+		if (!environ_cb(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, &saves)) {
+			saves = NULL;
+		}
+		archiveClose(archive);
+		archive = archiveOpen(path, (enum ArchiveMode) optionChoice(environ_cb, "arq_dc_archives", modes, 4, ARCHIVE_IN_PLACE), saves, error, size);
+		if (!archive) {
+			return NULL;
+		}
+		snprintf(archivePath, sizeof(archivePath), "%s", path);
+		char text[512];
+		archiveDescribe(archive, text, sizeof(text));
+		if (log_cb) {
+			log_cb(RETRO_LOG_INFO, "arqDC: %s\n", text);
+		}
+		if (told && archiveMode(archive) != ARCHIVE_IN_PLACE) {
+			struct retro_message message = { text, 600 };
+			environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &message);
+		}
+	}
+	struct GdImage* image = gdImageOpenIndex(arqDcImage(path), index, error, size);
+	if (!image && told) {
+		archiveClose(archive);
+		archive = NULL;
+	}
+	return image;
+}
+
 // The disc chosen into the drive, the lid closed (none: the drive empty)
 static void closeLid(void) {
 	char error[512];
 	gdImageClose(disc);
 	disc = NULL;
 	if (discIndex < listed) {
-		disc = gdImageOpenIndex(gamePath, discIndex, error, sizeof(error));
+		disc = openImage(gamePath, discIndex, false, error, sizeof(error));
 	} else if (discIndex < discs && added[discIndex - listed][0]) {
-		disc = gdImageOpen(added[discIndex - listed], error, sizeof(error));
+		disc = openImage(added[discIndex - listed], 0, false, error, sizeof(error));
 	} else {
 		error[0] = 0;
 	}
@@ -93,8 +136,12 @@ static void closeLid(void) {
 		dcInsertDisc(dc, gdImageToc(disc), readSector, disc);
 	} else {
 		dcEjectDisc(dc);
-		if (error[0] && log_cb) {
-			log_cb(RETRO_LOG_ERROR, "arqDC: %s\n", error);
+		if (error[0]) {
+			struct retro_message message = { error, 600 };
+			environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &message);
+			if (log_cb) {
+				log_cb(RETRO_LOG_ERROR, "arqDC: %s\n", error);
+			}
 		}
 	}
 }
@@ -160,7 +207,7 @@ static struct retro_core_option_v2_category categories[] = {
 	{ "system_performance", "System: Performance", "How the emulation uses the host's processor cores." },
 	{ "video", "Video", "The renderer, the video cable and the VMU's screen." },
 	{ "input", "Input", "What is in the controllers' sockets." },
-	{ "media", "Media and Saves", "The VMUs' files." },
+	{ "media", "Media and Saves", "The VMUs' files, and how archives are read." },
 	{ NULL, NULL, NULL },
 };
 
@@ -245,6 +292,11 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"Shared keeps each socket's VMU in one file for every game, as the console's VMUs are: arqDC/vmu_A1.bin and so "
 		"on in the saves folder. Per Game gives each game a set of its own. Applies on Restart.",
 		NULL, "media", CHOICES({ "Shared", NULL }, { "Per Game", NULL }), "Shared" },
+	{ "arq_dc_archives", "Archives", NULL,
+		"How a disc in a .zip or .7z is read. In Place reads it from the archive as it is (a .7z, or a CHD inside, goes to "
+		"RAM). RAM refuses a disc it has no room for; Compressed RAM needs about a quarter less. Applies when a game next "
+		"starts.",
+		NULL, "media", { { "In Place", NULL }, { "RAM", NULL }, { "RAM, compressed", "Compressed RAM" }, { "Storage", NULL }, { NULL, NULL } }, "In Place" },
 	{ NULL, NULL, NULL, NULL, NULL, NULL, { { NULL, NULL } }, NULL },
 };
 static struct retro_core_options_v2 options = { categories, optionDefinitions };
@@ -880,9 +932,9 @@ void retro_get_system_info(struct retro_system_info* info) {
 	memset(info, 0, sizeof(*info));
 	info->library_name = "arqDC";
 	info->library_version = ARQ_DC_VERSION;
-	info->valid_extensions = "chd|gdi|cdi|zip|cue|iso|ccd|mds|ecm|m3u";
+	info->valid_extensions = "chd|gdi|cdi|cue|iso|ccd|mds|ecm|m3u|zip|7z";
 	info->need_fullpath = true;
-	info->block_extract = true;  // a zipped .gdi is read where it is
+	info->block_extract = true;  // archives are read here (arq_dc_archives)
 }
 
 void retro_get_system_av_info(struct retro_system_av_info* info) {
@@ -966,14 +1018,15 @@ bool retro_load_game(const struct retro_game_info* game) {
 	if (game && game->path && !arcade) {
 		char error[512];
 		snprintf(gamePath, sizeof(gamePath), "%s", game->path);
-		disc = gdImageOpenIndex(gamePath, 0, error, sizeof(error));
+		optionsRefresh(environ_cb);
+		disc = openImage(gamePath, 0, true, error, sizeof(error));
 		if (!disc) {
 			arqLoadError(environ_cb, log_cb, "arqDC", "%s", error);
 			dcDestroy(dc);
 			dc = NULL;
 			return false;
 		}
-		discs = listed = gdImageCount(gamePath);
+		discs = listed = gdImageCount(arqDcImage(gamePath));
 		dcInsertDisc(dc, gdImageToc(disc), readSector, disc);
 	}
 	readOptions();
@@ -1045,6 +1098,8 @@ void retro_unload_game(void) {
 	dc = NULL;
 	gdImageClose(disc);
 	disc = NULL;
+	archiveClose(archive);
+	archive = NULL;
 }
 
 unsigned retro_get_region(void) {

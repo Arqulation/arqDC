@@ -8,7 +8,7 @@
 //       [--gpu vulkan|gl] [--fast-gpu] [--fast-shading] [--lean-float] [--ta-thread] [--scale n] [--state-save frame:file] [--save-every n] [--state-load file] [--runahead] [--io-from frame]
 //       [--region auto|japan|usa|europe] [--tv auto|ntsc|pal] [--reset frame]
 // Runs the Dreamcast headless from its boot ROM (dc_boot.bin, and dc_flash.bin if it is there, in the
-// folder given), with a disc in the drive if one is given (src/disc/gdimage.h's kinds), and says where
+// folder given), with a disc in the drive if one is given (arqulators/disc/gdimage.h's kinds), and says where
 // the CPU got to: its registers, and the addresses it read or wrote that no part of the machine
 // answers yet. With --trace, the first n instructions as they run (--trace-regs: with the registers
 // before each); with --shot, the framebuffer at the end, as a PPM picture (--shots n: also every n
@@ -50,7 +50,7 @@
 
 #include "dc.h"
 #include "board/romset.h"
-#include "disc/gdimage.h"
+#include "gdimage.h"
 #ifdef ARQ_DC_GPU
 #include "gfx-egl.h"
 #include "gfx-vulkan.h"

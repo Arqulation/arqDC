@@ -25,10 +25,11 @@ Version 1.0 is its first release; `docs/PLAN.md` says what comes next. What ther
   takes its commands (AMD's), so the BIOS keeps its settings. The AICA's sound: its 64 slots (16- and
   8-bit PCM and ADPCM, the envelopes, the LFO, the filter), the DSP, the mix and the drive's CD-DA, with
   the G2 DMA that games feed it through.
-- **Disc images** (`src/disc/`): `.gdi` and DiscJuggler's `.cdi` (in a `.zip` too), GD-ROM and CD
-  `.chd`, a GD-ROM's split `.bin`/`.cue` as Redump writes it (its high-density area from LBA 45000),
-  the CD images Arqulators' disc library reads (`.cue`, `.iso`, `.ccd`, `.mds`, `.ecm`), and
-  `.m3u` for several discs, changed through the frontend's disk control.
+- **Disc images** (Arqulators' `disc/`): `.gdi` and DiscJuggler's `.cdi`, GD-ROM and CD `.chd`, a GD-ROM's
+  split `.bin`/`.cue` as Redump writes it (its high-density area from LBA 45000), the other CD images
+  (`.cue`, `.iso`, `.ccd`, `.mds`, `.ecm`), any of these in a `.zip` or `.7z`, and `.m3u` for several discs,
+  changed through the frontend's disk control. A `.zip` is read as it is and a `.7z` is unpacked into memory
+  first, unless the Archives option (Media and Saves) says otherwise.
 - **The Maple devices** (`src/maple/`), from Sega's specifications for each: the controller, the arcade
   stick, the twin stick, the racing controller (with or without its pedals), the fishing controller with
   its vibration, the gun, the mouse and the US keyboard in the ports; the VMU (its saves, its screen and

@@ -2,7 +2,7 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
-// gdimagetest folder: the disc image reader (src/disc/gdimage.h) with a GD-ROM it writes as a .gdi in
+// gdimagetest folder: the disc image reader (arqulators/disc/gdimage.h) with a GD-ROM it writes as a .gdi in
 // the folder given: a data track of whole 2352-byte sectors, an audio track (its file's name in quotes,
 // with a space), and a high-density track of 2048-byte sectors; then an .m3u naming it and a disc that
 // isn't there; and a CD in two sessions as a .cdi. Their tables of contents, their sectors with the
@@ -16,7 +16,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
-#include "disc/gdimage.h"
+#include "gdimage.h"
 
 static int checks, failures;
 
