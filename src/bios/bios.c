@@ -307,11 +307,12 @@ static int packetRun(void) {
 	}
 }
 
-// A request's routine goes on where it waited (the case it had reached)
+// A request's routine goes on where it waited (the case it had reached). The drive gets the packet in the
+// same call: a game that calls once a frame would lose a frame with each request
 #define WAIT_PACKET(on_fail) \
 	do { \
 		g.step = __LINE__; \
-		return; \
+		__attribute__((fallthrough)); \
 		case __LINE__: { \
 			int r = packetRun(); \
 			if (!r) { \
@@ -614,7 +615,8 @@ int gdrom(u32 a, u32 b, u32 which, u32 function) {
 	case 6:  // a stream's next part: where, how many bytes
 	case 12:
 		partEnd();  // (the next part may be asked for as soon as the last one is there)
-		if (!g.active || a != g.id || g.state != STREAMING || g.partLeft) {
+		// (nor is there one when all of a DMA stream has come: two games ask once more, and its DMA would never end)
+		if (!g.active || a != g.id || g.state != STREAMING || g.partLeft || (function == 6 && !g.streamLeft)) {
 			return -1;
 		}
 		g.part = ((u32*) b)[0];
