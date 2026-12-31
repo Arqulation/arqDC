@@ -97,7 +97,7 @@ static uint32_t firstSector(void* handle) {
 static struct rc_hash_cdreader cdreader = { openTrack, readSector, closeTrack, firstSector, NULL };
 
 // What Load New Disc lists: the images the core opens
-static const char* const discFiles[] = { ".chd", ".gdi", ".cdi", ".cue", ".m3u", ".zip", NULL };
+static const char* const discFiles[] = { ".chd", ".gdi", ".cdi", ".cue", ".iso", ".ccd", ".mds", ".ecm", ".m3u", ".zip", NULL };
 
 const struct AppHooks appHooks = {
 	.cheevosConsole = cheevosConsole,
