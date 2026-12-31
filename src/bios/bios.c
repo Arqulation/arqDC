@@ -614,7 +614,8 @@ int gdrom(u32 a, u32 b, u32 which, u32 function) {
 	case 6:  // a stream's next part: where, how many bytes
 	case 12:
 		partEnd();  // (the next part may be asked for as soon as the last one is there)
-		if (!g.active || a != g.id || g.state != STREAMING || g.partLeft) {
+		// (nor is there one when all of a DMA stream has come: two games ask once more, and its DMA would never end)
+		if (!g.active || a != g.id || g.state != STREAMING || g.partLeft || (function == 6 && !g.streamLeft)) {
 			return -1;
 		}
 		g.part = ((u32*) b)[0];
