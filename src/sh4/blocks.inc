@@ -101,16 +101,7 @@ struct BlockWait {
 	} seen[BLOCK_WAIT_SEEN];
 };
 
-// The UTLB's entry for a 1 KB page: its address, with bit 0 set and bit 1 in privileged mode
-enum { BLOCK_ENTRIES = 256 };
-struct BlockEntry {
-	uint32_t key, entry;
-};
-
 struct Blocks {
-	struct BlockEntry entries[BLOCK_ENTRIES];
-	struct SH4Tlb seenTlb[64];  // the UTLB they are from, and the ASID and MMUCR.SV
-	uint32_t seenSpace;
 	struct BlockWait waits[BLOCK_WAITS];  // by PC
 	struct BlockWait wait;  // the one being looked at
 	bool waitBad;  // it does something else
@@ -179,30 +170,12 @@ static inline bool blockMapped(const struct SH4* S, uint32_t a) {
 	return (S->mmucr & SH4_MMUCR_AT) && (a >> 26 == 0x38 || sh4Translated(a));
 }
 
-// The UTLB's entry for an address (sh4UtlbPeek()'s), from those found since the TLB last changed
-static inline int blockEntry(struct DC* dc, uint32_t a) {
-	struct SH4* S = &dc->cpu;
-	if (sh4TlbMatches(S, &S->utlb[S->utlbLast & 63], a)) {
-		return (int) (S->utlbLast & 63);
-	}
-	struct BlockEntry* e = &dc->blocks->entries[(a >> 10) % BLOCK_ENTRIES];
-	uint32_t const key = (a & 0xFFFFFC00) | (S->regs.sr & SH4_SR_MD ? 3 : 1);
-	if (e->key != key) {
-		int const i = sh4UtlbPeek(S, a);
-		if (i < 0) {
-			return i;
-		}
-		*e = (struct BlockEntry) { key, (uint32_t) i };
-	}
-	return (int) e->entry;
-}
-
 // The entry for a data access at an address of blockMapped()'s, and where it is; -1 when it takes an exception.
 // Nothing changes yet: what the access does change (the count in MMUCR) is blockCounted()'s, once it is known to
 // be done here.
 static inline int blockTranslate(struct DC* dc, uint32_t a, unsigned size, bool write, uint32_t* physical) {
 	struct SH4* S = &dc->cpu;
-	int const i = sh4DataFaults(S, a, size) ? -1 : blockEntry(dc, a);
+	int const i = sh4DataFaults(S, a, size) ? -1 : sh4UtlbPeek(S, a);
 	if (i < 0) {
 		return -1;
 	}
@@ -692,13 +665,14 @@ OP(Fetch) {
 	if (i < 4) {
 		e = &S->itlb[i];
 	} else {
-		int const entry = blockEntry(dc, pc);
+		int const entry = sh4UtlbPeek(S, pc);
 		e = entry < 0 ? NULL : &S->utlb[entry];
 	}
 	uint32_t const data = e ? e->data : 0, offset = sh4TlbOffset(data);
 	if (e && ((sr & SH4_SR_MD) || (data & 0x40)) && ((data & 0x1FFFFC00 & ~offset) | (pc & offset)) == IMM) {
 		if (i < 4) {
 			sh4ItlbUsed(S, i);
+			dc->tlbKept.fetch.key = 0;  // (the fetch before may be from another page)
 		} else {
 			uint32_t at;
 			sh4ItlbAccess(S, pc, pc, &at);  // (it can't fail)
@@ -1244,24 +1218,10 @@ static void blocksFlush(struct DC* dc) {
 		}
 	}
 	memset(B->used, 0, sizeof(B->used));
-	memset(B->entries, 0, sizeof(B->entries));
-	B->seenSpace = ~0u;  // (none: a state loaded has its own TLB)
 	memset(B->pages, 0, sizeof(B->pages));
 	memset(B->hash, 0, sizeof(B->hash));
 	B->opCount = B->blockCount = 0;
 	B->from = NULL;
-}
-
-// The TLB, PTEH or MMUCR was written, often with nothing in it that an entry found depends on
-static void blocksTlbChanged(struct DC* dc) {
-	struct Blocks* B = dc->blocks;
-	const struct SH4* S = &dc->cpu;
-	uint32_t const space = (S->pteh & 0xFF) | (S->mmucr & SH4_MMUCR_SV);
-	if (space != B->seenSpace || memcmp(S->utlb, B->seenTlb, sizeof(B->seenTlb))) {
-		B->seenSpace = space;
-		memcpy(B->seenTlb, S->utlb, sizeof(B->seenTlb));
-		memset(B->entries, 0, sizeof(B->entries));
-	}
 }
 
 static inline uint32_t blockHash(uint32_t pc, uint32_t mode) {

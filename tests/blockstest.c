@@ -289,6 +289,8 @@ static void remapping(struct SH4* S) {
 	static const uint16_t loop[] = { 0x2212, 0x213A, 0x0038, 0x0009, 0x6942, 0x6A62, 0x470B, 0x0009, 0x440B, 0x0009, 0x4510, 0x8BF3, 0xAFFE, 0x0009 };
 	// MOV.L R1,@R2 (PTEL); XOR R3,R1; LDTLB; MOV.L @R4,R9; MOV.L @R6,R10; JSR @R7; JSR @R4; DT R5; BF
 	for (unsigned i = 0; i < 14; ++i) put16(codeAt + 2 * i, loop[i]);
+	bool const stays = chance(40);  // the page stays where it is, and what the fetches found with it
+	if (stays) put16(codeAt + 4, 0x0009);
 	for (unsigned k = 0; k < 3; ++k) {
 		unsigned len = rnd() % 6;
 		for (unsigned i = 0; i < len; ++i) put16(at[k] + 2 * i, (uint16_t) (0x7000 | (8 + rnd() % 7) << 8 | (rnd() & 0xFF)));  // ADD
@@ -300,6 +302,7 @@ static void remapping(struct SH4* S) {
 	memset(S->utlb, 0, sizeof(S->utlb));
 	S->mmucr = SH4_MMUCR_AT | (rnd() % 60) << 10;
 	S->utlb[60 + rnd() % 4] = (struct SH4Tlb) { va + 0x1000, (0x0C000000 + at[2]) | 0x174, 0 };
+	if (stays) S->utlb[0] = (struct SH4Tlb) { va, (0x0C000000 + at[0]) | 0x174, 0 };
 	S->pteh = va;
 	S->regs.sr = SH4_SR_MD | (rnd() & 0x3F3);
 	S->regs.r[1] = (0x0C000000 + at[0]) | 0x174;

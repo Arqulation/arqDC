@@ -482,7 +482,6 @@ static inline uint32_t dcRead(struct DC* dc, uint32_t a, unsigned size) {
 // Blocks decoded from RAM that is written, and all of them (sh4/blocks.inc)
 static void blocksWritten(struct DC* dc, uint32_t address, uint32_t size);
 static void blocksFlush(struct DC* dc);
-static void blocksTlbChanged(struct DC* dc);
 static void blocksDeinit(struct DC* dc);
 // What a loop looked at for a wait does (the same)
 static void blockWaitSaw(struct DC* dc, uint32_t address, unsigned size, uint32_t value);
@@ -574,8 +573,6 @@ static void dcTlbChanged(struct DC* dc) {
 	memset(&dc->tlbKept, 0, sizeof(dc->tlbKept));
 	if (dc->jit) {
 		jitTlbChanged(dc);
-	} else if (dc->blocks) {
-		blocksTlbChanged(dc);
 	}
 }
 
