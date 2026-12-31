@@ -2345,6 +2345,7 @@ bool dcDrawnHere(const struct DC* dc, uint32_t first, uint32_t end) {
 void dcWriteDrawn(struct DC* dc, const uint32_t* pixels, unsigned width, unsigned height, const uint32_t* registers, uint32_t first, uint32_t end) {
 	uint32_t* at = &HOLLY_PVR(&dc->holly, PVR_FB_W_CTRL);
 	uint32_t now[DC_DRAWN_REGS], written[HOLLY_VRAM_MAX >> 12];
+	dcTaSync(dc);  // (what its thread has still to write there comes before the picture)
 	memcpy(now, at, sizeof(now));
 	memcpy(written, dc->core.written, sizeof(written));
 	memcpy(at, registers, sizeof(now));
