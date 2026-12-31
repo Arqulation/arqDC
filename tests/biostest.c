@@ -4,7 +4,7 @@
 
 // biostest: arqDC's own boot ROM (src/bios), as the machine uses it without a dc_boot.bin: its font is
 // unpacked where the ROM's service says, and with no disc it starts, sets the services' addresses in low
-// RAM and stays there. Then with a disc (its sectors made up here), a stream by DMA, its parts asked for as
+// RAM and shows its menu. Then with a disc (its sectors made up here), a stream by DMA, its parts asked for as
 // games ask for them.
 
 #include <stdio.h>
@@ -124,6 +124,52 @@ static void testStream(struct DC* dc) {
 	CHECK("the stream completes", until(dc, id, COMPLETE) == COMPLETE);
 }
 
+static void frames(struct DC* dc, int n) {
+	while (n--) {
+		dcRunFrame(dc);
+	}
+}
+
+static void press(struct DC* dc, uint16_t button) {
+	dcSetButtons(dc, 0, button);
+	frames(dc, 6);
+	dcSetButtons(dc, 0, 0);
+	frames(dc, 20);
+}
+
+// The menu's bar on a line, as its colour at the line's left edge
+static bool chosen(struct DC* dc, int line) {
+	return dcPeek(dc, 0xA5600000 + 2 * (640 * (108 + 28 * line) + 44)) == 0x1968;
+}
+
+static void testMenu(struct DC* dc) {
+	enum { SETTINGS = 0x1C000 };
+	CHECK("the menu shows without a disc", chosen(dc, 0) && !chosen(dc, 1));
+	press(dc, MAPLE_DOWN);
+	press(dc, MAPLE_DOWN);
+	CHECK("the last line is chosen", chosen(dc, 2) && !chosen(dc, 0));
+	press(dc, MAPLE_A);
+	press(dc, MAPLE_RIGHT);
+	press(dc, MAPLE_B);
+	const uint8_t* b = dc->flash + SETTINGS + 2 * 64;
+	CHECK("the settings are a new block, German", b[0] == 5 && b[7] == 2 && b[8] == 0 && dc->flash[SETTINGS + 0x3FC0] == 0x3F);
+	dcStampSettings(dc);
+	CHECK("its CRC is right", b[2] == (uint8_t) dc->aica.rtc);
+	// a game goes back to the menu with its disc in
+	dcInsertDisc(dc, &disc, readSector, NULL);
+	struct SH4Regs* r = &dc->cpu.regs;
+	r->r[4] = 1;
+	r->r[15] = 0x8CF00000;
+	r->pr = FROM;
+	r->pc = *word(dc, 0x8C0000E0);
+	frames(dc, 40);
+	CHECK("a game's call shows the menu", chosen(dc, 0) && !chosen(dc, 2));
+	press(dc, MAPLE_DOWN);
+	CHECK("the menu goes on with a disc in", chosen(dc, 1));
+	dcEjectDisc(dc);
+	frames(dc, 10);
+}
+
 int main(void) {
 	enum { NARROW = 36, WIDE = 72, WIDE_START = 288 * NARROW, SYMBOLS = WIDE_START + 7056 * WIDE };
 	struct DC* dc = dcCreate();
@@ -144,15 +190,15 @@ int main(void) {
 	for (int i = 0; i < 22; ++i) {
 		CHECK("a symbol is drawn", pixels(font, SYMBOLS + i * WIDE, WIDE) > 20);
 	}
+	dcSetDevice(dc, 0, MAPLE_CONTROLLER);
 	dcReset(dc);
-	for (int i = 0; i < 30; ++i) {
-		dcRunFrame(dc);
-	}
+	frames(dc, 40);
 	static const uint32_t vectors[] = { 0xB0, 0xB4, 0xB8, 0xBC, 0xC0, 0xE0 };
 	for (int i = 0; i < 6; ++i) {
 		uint32_t to = dcPeek(dc, 0x8C000000 + vectors[i]) | (uint32_t) dcPeek(dc, 0x8C000002 + vectors[i]) << 16;
 		CHECK("a service's address is in low RAM", to > 0x8C000100 && to < 0x8C004000);
 	}
+	testMenu(dc);
 	testStream(dc);
 	dcDestroy(dc);
 	printf("biostest: %d checks, %d failures\n", checks, failures);

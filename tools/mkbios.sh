@@ -13,11 +13,12 @@ T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 F="-m4-nofpu -ml -Os -ffreestanding -fno-builtin -fno-pic -fno-pie -fno-stack-protector -fno-asynchronous-unwind-tables -fno-tree-loop-distribute-patterns -nostdlib"
 "${P}gcc" $F -Wall -Wextra -c bios.c -o "$T/bios.o"
+"${P}gcc" $F -Wall -Wextra -c menu.c -o "$T/menu.o"
 "${P}as" --little --isa=sh4 start.s -o "$T/start.o"
-"${P}ld" -EL -T bios.ld "$T/start.o" "$T/bios.o" -o "$T/bios.elf"
+"${P}ld" -EL -T bios.ld "$T/start.o" "$T/bios.o" "$T/menu.o" -o "$T/bios.elf"
 "${P}objcopy" -O binary -j .boot -j .low "$T/bios.elf" "$T/bios.bin"
 {
-	echo "// Made by tools/mkbios.sh from bios.c and start.s: arqDC's own boot ROM"
+	echo "// Made by tools/mkbios.sh from bios.c, menu.c and start.s: arqDC's own boot ROM"
 	od -An -v -tx1 "$T/bios.bin" | sed 's/ \([0-9a-f][0-9a-f]\)/0x\1,/g; s/^/\t/'
 } > bios.inc
 "${P}size" -A "$T/bios.elf" | grep -E '^\.(boot|low|bss)'

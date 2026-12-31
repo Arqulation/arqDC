@@ -180,7 +180,8 @@ headers made for those that keep only the user data.
 ## biostest
 
 arqDC's own boot ROM (`src/bios`), used without a `dc_boot.bin`: its font is unpacked and drawn, and with
-no disc it starts and sets the addresses of the services games call. With a disc made up by the test, the
+no disc it starts, sets the addresses of the services games call and shows its menu, where a language is
+chosen that the flash then has, and which a game's call goes back to. With a disc made up by the test, the
 drive gets a request's command in the first service call after it, a stream by DMA comes part by part, and one
 more part than it has is refused. It needs nothing outside the repository.
 

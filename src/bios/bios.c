@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 // arqDC's own boot ROM, used when there is no dc_boot.bin: it starts the disc and answers the services
-// games call through the addresses in low RAM (H'8C0000B0 on). It has no menu and no logo of its own.
+// games call through the addresses in low RAM (H'8C0000B0 on). With no disc that starts it shows its menu (menu.c).
 //
 // Nothing of Sega's boot ROM is in it. Its code wasn't read either, but for one small routine that was
 // taken for the disc's own (the loader of Windows CE programs); this ROM loads those in another way, from
@@ -15,21 +15,15 @@
 //
 // It runs on arqDC. A real console needs its memory controller set up first, which this doesn't do.
 
-typedef unsigned char u8;
-typedef unsigned short u16;
-typedef unsigned u32;
+#include "bios.h"
 
 #define ROM __attribute__((section(".rom.text")))
-#define R8(a) (*(volatile u8*) (a))
-#define R16(a) (*(volatile u16*) (a))
-#define R32(a) (*(volatile u32*) (a))
 
 // The drive's registers (the SPI's chapter 3), and its DMA (the manual's G1 bus)
 #define GD_ALT 0xA05F7018
 #define GD_DATA 0xA05F7080
 #define GD_ERROR 0xA05F7084
 #define GD_REASON 0xA05F7088
-#define GD_SECTOR 0xA05F708C
 #define GD_COUNT_LOW 0xA05F7090
 #define GD_COUNT_HIGH 0xA05F7094
 #define GD_SELECT 0xA05F7098
@@ -659,11 +653,13 @@ int gdrom(u32 a, u32 b, u32 which, u32 function) {
 }
 
 // ---- The console's own calls (vector E0): 0 from the disc's startup code as its screen ends, 1 back
-// to the menu, which here starts the disc again
+// to the menu
+
+enum { TO_MENU = 0x4D454E55 };  // what the ROM's start is given for it
 
 int system(int function) {
 	if (function == 1) {
-		((void (*)(void)) 0xA0000000)();
+		((void (*)(u32)) 0xA0000000)(TO_MENU);
 	}
 	return 0;
 }
@@ -821,15 +817,18 @@ ROM static int program(u32 start, u32 base, int scrambled) {
 	return 0;
 }
 
-ROM void bios_main(void) {
-	sysinfo(0, 0, 0, 0);
-	hardware();
-	video();
+// The disc's startup code and its program read into RAM: 1, or 0 when that can't be
+ROM static int load(void) {
+	u32 since = R32(0xA0710004);
 	for (;;) {
+		u32 drive = R8(GD_SECTOR) & 15;
+		if (drive == 6 || drive == 7 || ((R32(0xA0710004) - since) & 0xFFFF) > 3) {
+			return 0;  // no disc, or three seconds without one that starts
+		}
 		g.packetStep = 1;  // whatever a game left the drive at is given up
 		initialize();
 		if (!ask(24, 0, 0, 0)) {
-			continue;  // no disc yet
+			continue;  // not ready yet
 		}
 		int gd = (R8(GD_SECTOR) & 0xF0) == 0x80;
 		u32 start = 45150, base = 150;
@@ -845,8 +844,30 @@ ROM void bios_main(void) {
 			continue;
 		}
 		if (program(start, base, !gd)) {
-			break;
+			return 1;
 		}
+	}
+}
+
+ROM void bios_main(u32 why) {
+	sysinfo(0, 0, 0, 0);
+	hardware();
+	video();
+	if (why == TO_MENU) {
+		// the game's sound: its ARM program stopped, and each slot's note ended
+		R32(0xA0702C00) = 1;
+		for (u32 slot = 0; slot < 64; ++slot) {
+			R32(0xA0700000 + 128 * slot) = 0x8000;
+		}
+	}
+	if (why == TO_MENU || !load()) {
+		int back = why == TO_MENU;
+		do {
+			menu(back);
+			video();
+			back = 1;  // a disc that doesn't start isn't tried again by itself
+		} while (!load());
+		hardware();
 	}
 	initialize();
 	R32(0x8C000048) = 1;  // the disc's startup code goes back to the menu when it finds 6, 7 or 9 here

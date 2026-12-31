@@ -158,8 +158,10 @@ then. dcrun reads the same two files from the folder it is given, or the flash f
 which it writes back when the console has changed it:
 
 Both are optional. Without `dc_boot.bin` arqDC uses a boot ROM of its own (`src/bios`), with a new flash:
-it starts the disc straight away, with no logo, menu, date screen or VMU file manager of its own, and
-answers the services games call, the font among them. Its characters are drawn from Noto Sans Mono CJK JP,
+it starts the disc straight away, with no logo before it, and answers the services games call, the font
+among them. With no disc, or when a game goes back to it, it shows a menu of its own: it starts the disc,
+copies and deletes the VMUs' files (not VMU games' copies), and sets the language and the sound. The date is
+the host's. Its characters are drawn from Noto Sans Mono CJK JP,
 so text in the console's font looks a little different, and the console's 32x32 VMU icons are blank.
 A `dc_boot.bin` is always used when there is one, and is still what games run most faithfully with.
 `tools/mkbios.sh` builds the ROM (it needs an SH-4 compiler) and `tools/mkfont.py` the font (Pillow and
