@@ -26,6 +26,9 @@
 //   SH4_UTLB_CATCH_UP(S)                        called before MMUCR's URC is read or moved on, for a
 //                                               recompiler that counts UTLB searches it made itself
 //   SH4_TLB_CHANGED(S)                          called after a TLB entry, PTEH or MMUCR is written
+//   SH4_TLB_KEPT(S)                             the struct SH4TlbKept where searches of the TLBs keep what they
+//                                               found, cleared by SH4_TLB_CHANGED(S) and when a state is
+//                                               loaded (default: NULL, each looks at the entries)
 //   SH4_FLAT                                    the bus sees every address as the program gives it: no
 //                                               P4, no masking to 29 bits, no alignment or user-mode checks
 //                                               (for the instruction tests, which model memory that way)
@@ -58,6 +61,9 @@
 #endif
 #ifndef SH4_TLB_CHANGED
 #define SH4_TLB_CHANGED(S) ((void) 0)
+#endif
+#ifndef SH4_TLB_KEPT
+#define SH4_TLB_KEPT(S) ((struct SH4TlbKept*) NULL)
 #endif
 
 // ---- The instructions' table
@@ -293,41 +299,56 @@ static inline bool sh4TlbMatches(const struct SH4* S, const struct SH4Tlb* e, ui
 	return !asid || ((e->address ^ S->pteh) & 0xFF) == 0;
 }
 
+// What sh4TlbMatches() goes by that changes without SH4_TLB_CHANGED(): the page (1 KB, the smallest) and the mode;
+// bit 0 set, for none to be 0
+static inline uint32_t sh4TlbKey(const struct SH4* S, uint32_t va) {
+	return (va & 0xFFFFFC00) | (S->regs.sr & SH4_SR_MD ? 2 : 0) | 1;
+}
+
+// sh4UtlbPeek() among the entries: the one that matched last if it matches again, else the first that does.
+// Only one that matches alone is kept, so which was last never matters to what is.
+static __attribute__((noinline)) int sh4UtlbSearchAll(const struct SH4* S, uint32_t va) {
+	int found = -1;
+	bool more = false;
+	for (int i = 0; i < 64 && !more; ++i) {
+		if (sh4TlbMatches(S, &S->utlb[i], va)) {
+			more = found >= 0;
+			found = more ? found : i;
+		}
+	}
+	struct SH4TlbKept* kept = SH4_TLB_KEPT(S);
+	if (kept && found >= 0 && !more) {
+		unsigned slot = (va >> 10) % SH4_TLB_KEPT_PAGES;
+		kept->utlb[slot].key = sh4TlbKey(S, va);
+		kept->utlb[slot].entry = (uint32_t) found;
+	}
+	return more && sh4TlbMatches(S, &S->utlb[S->utlbLast & 63], va) ? (int) (S->utlbLast & 63) : found;
+}
+
 // The UTLB's entry for a virtual address, or -1 (more than one matching, which the manual makes a reset,
-// gives the first). Each search moves URC on, back to 0 at URB when URB isn't 0.
+// gives the last one used or the first), without moving URC on
+static inline int sh4UtlbPeek(const struct SH4* S, uint32_t va) {
+	const struct SH4TlbKept* kept = SH4_TLB_KEPT(S);
+	unsigned slot = (va >> 10) % SH4_TLB_KEPT_PAGES;
+	return kept && kept->utlb[slot].key == sh4TlbKey(S, va) ? (int) kept->utlb[slot].entry : sh4UtlbSearchAll(S, va);
+}
+
+// The same for an access. Each search moves URC on, back to 0 at URB when URB isn't 0.
 static int sh4UtlbFind(struct SH4* S, uint32_t va) {
 	SH4_UTLB_CATCH_UP(S);
 	uint32_t urc = ((S->mmucr >> 10) + 1) & 63, urb = (S->mmucr >> 18) & 63;
 	S->mmucr = (S->mmucr & ~0xFC00u) | (urb && urc == urb ? 0 : urc) << 10;
-	if (sh4TlbMatches(S, &S->utlb[S->utlbLast & 63], va)) {
-		return (int) (S->utlbLast & 63);
+	int i = sh4UtlbPeek(S, va);
+	if (i >= 0) {
+		S->utlbLast = (uint32_t) i;
 	}
-	for (int i = 0; i < 64; ++i) {
-		if (sh4TlbMatches(S, &S->utlb[i], va)) {
-			S->utlbLast = (uint32_t) i;
-			return i;
-		}
-	}
-	return -1;
+	return i;
 }
 
 // The addresses the MMU translates while MMUCR.AT is set: P0 and U0 (but the operand cache's RAM at
 // H'7C000000-H'7FFFFFFF) and P3
 static inline bool sh4Translated(uint32_t va) {
 	return va < 0x7C000000 || (va >> 29) == 6;
-}
-
-// sh4UtlbFind()'s entry, without moving URC on or keeping the entry found
-static int sh4UtlbPeek(const struct SH4* S, uint32_t va) {
-	if (sh4TlbMatches(S, &S->utlb[S->utlbLast & 63], va)) {
-		return (int) (S->utlbLast & 63);
-	}
-	for (int i = 0; i < 64; ++i) {
-		if (sh4TlbMatches(S, &S->utlb[i], va)) {
-			return i;
-		}
-	}
-	return -1;
 }
 
 // Whether a data access would take an exception (sh4DataOk()'s), changing nothing
@@ -422,7 +443,11 @@ static void sh4UtlbReplaced(struct SH4* S, const struct SH4Tlb* old, const struc
 // nothing moves URC on, though the hardware's do each time: compiled code, which fetches nothing,
 // has then moved it as far as the exact CPU. (A miss must, or its page and the data's could replace
 // each other for ever.)
-static bool sh4ItlbAccess(struct SH4* S, uint32_t va, uint32_t spc, uint32_t* pa) {
+static __attribute__((noinline)) bool sh4ItlbSearch(struct SH4* S, uint32_t va, uint32_t spc, uint32_t* pa) {
+	struct SH4TlbKept* kept = SH4_TLB_KEPT(S);
+	if (kept) {
+		kept->fetch.key = 0;  // (another entry may be used now, though the fetch takes an exception)
+	}
 	int found = -1;
 	for (int i = 0; i < 4 && found < 0; ++i) {
 		found = sh4TlbMatches(S, &S->itlb[i], va) ? i : -1;
@@ -448,7 +473,23 @@ static bool sh4ItlbAccess(struct SH4* S, uint32_t va, uint32_t spc, uint32_t* pa
 	}
 	uint32_t offset = sh4TlbOffset(data);
 	*pa = (data & 0x1FFFFC00 & ~offset) | (va & offset);
+	if (kept) {
+		kept->fetch.key = sh4TlbKey(S, va);
+		kept->fetch.page = data & 0x1FFFFC00 & ~offset;
+		kept->fetch.offset = offset;
+	}
 	return true;
+}
+
+// The same for each fetch. One from the page of the fetch before it finds the same entry, and its use changes
+// LRUI no more.
+static inline bool sh4ItlbAccess(struct SH4* S, uint32_t va, uint32_t spc, uint32_t* pa) {
+	const struct SH4TlbKept* kept = SH4_TLB_KEPT(S);
+	if (kept && kept->fetch.key == sh4TlbKey(S, va)) {
+		*pa = kept->fetch.page | (va & kept->fetch.offset);
+		return true;
+	}
+	return sh4ItlbSearch(S, va, spc, pa);
 }
 
 // An instruction's address with MMUCR.AT set, translated where the MMU translates; false after the
