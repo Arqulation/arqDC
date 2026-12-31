@@ -307,11 +307,12 @@ static int packetRun(void) {
 	}
 }
 
-// A request's routine goes on where it waited (the case it had reached)
+// A request's routine goes on where it waited (the case it had reached). The drive gets the packet in the
+// same call: a game that calls once a frame would lose a frame with each request
 #define WAIT_PACKET(on_fail) \
 	do { \
 		g.step = __LINE__; \
-		return; \
+		__attribute__((fallthrough)); \
 		case __LINE__: { \
 			int r = packetRun(); \
 			if (!r) { \

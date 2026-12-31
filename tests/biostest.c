@@ -102,6 +102,8 @@ static void testStream(struct DC* dc) {
 	gdrom(dc, 0, 0, 3);
 	CHECK("the drive is set up", until(dc, ask(dc, 24, 0, 0), COMPLETE) == COMPLETE);
 	uint32_t id = ask(dc, 28, FAD, SECTORS);
+	gdrom(dc, 0, 0, 2);
+	CHECK("the drive gets a request's command in the first call", dc->gdrom.status & 0x88 || dc->gdrom.phase);
 	CHECK("a stream starts", until(dc, id, STREAMING) == STREAMING);
 	for (uint32_t i = 0; i < SECTORS; ++i) {
 		word(dc, ARGS)[0] = TO + i * 2048;
