@@ -243,9 +243,13 @@ With a keyboard in any port, Select on the RetroPad in port A opens one over the
 the twin stick, whose D is Select), and closes it again. Each stick moves over its half of the keys and L2
 and R2 type, or the D-pad and A do; Y holds a key down (Shift, say) until it's pressed again, X deletes,
 Start enters, and L and R change between the keys and the number pad. A touch screen's keys can be touched.
+Two quick taps on Shift, Ctrl or Alt hold it too.
 Two-Thumb Typing's Buttons is for a controller without sticks: the D-pad moves over the left half and the
 face buttons over the right, and L and R type. While it's open the pad types only: port A's controller, and
-any light gun and mouse, are at rest. On-Screen Keyboard (Input) turns it off.
+any light gun and mouse, are at rest. R3, or a touch on the arrow in its corner, moves it to the other end
+of the picture. Keyboard Typing Buttons says which pair types, L and R or L2 and R2; Keyboard Opacity says
+how much of the picture the keys hide (10% to 100%, 50% unless changed), and Keyboard Position where it
+opens, at the bottom or the top. On-Screen Keyboard (Input) turns it off.
 
 The core's options (Input) put a VMU, a vibration pack or nothing in each device's sockets: a VMU in the
 first and a vibration pack in the second to start with. A VMU is kept in the saves folder as

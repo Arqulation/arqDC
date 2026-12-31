@@ -288,6 +288,17 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"How two thumbs type on the on-screen keyboard. Buttons, for a controller without sticks: the D-pad moves over the "
 		"left half and A, B, X and Y over the right, and L and R type.",
 		NULL, "input", CHOICES({ "Sticks", NULL }, { "Buttons", NULL }), "Sticks" },
+	{ "arq_dc_osk_type", "Keyboard Typing Buttons", NULL,
+		"Which buttons type the highlighted keys. The other two change pages, or delete and hold with two thumbs on the "
+		"buttons. Auto is L2 and R2 with sticks, L and R without.",
+		NULL, "input", CHOICES({ "auto", "Auto" }, { "l_r", "L and R" }, { "l2_r2", "L2 and R2" }), "auto" },
+	{ "arq_dc_osk_opacity", "Keyboard Opacity", NULL,
+		"How much of the picture the on-screen keyboard's keys hide. At 100% nothing shows through.",
+		NULL, "input", CHOICES(OSK_OPACITY_VALUES), "50" },
+	{ "arq_dc_osk_place", "Keyboard Position", NULL,
+		"Where the on-screen keyboard opens. Top is for games that show what is typed at the bottom. R3, or a touch on the "
+		"arrow in its corner, moves it to the other end.",
+		NULL, "input", CHOICES({ "bottom", "Bottom" }, { "top", "Top" }), "bottom" },
 	{ "arq_dc_vmu_files", "VMU Files", NULL,
 		"Shared keeps each socket's VMU in one file for every game, as the console's VMUs are: arqDC/vmu_A1.bin and so "
 		"on in the saves folder. Per Game gives each game a set of its own. Applies on Restart.",
@@ -359,6 +370,11 @@ static void readOptions(void) {
 	vmuPlace = (unsigned) optionChoice(environ_cb, "arq_dc_vmu_screen", places, 6, VMU_SCREEN_OFF);
 	vmuSize = (unsigned) optionChoice(environ_cb, "arq_dc_vmu_screen_size", sizes, 3, VMU_SCREEN_MEDIUM);
 	controlsScreenKeyboard(dc && !arcadeLoaded() && !optionIs(environ_cb, "arq_dc_osk", "Off"), optionIs(environ_cb, "arq_dc_osk_thumbs", "Buttons"));
+	static const struct OptionChoice typing[] = { { "auto", OSK_TYPE_AUTO }, { "l_r", OSK_TYPE_L_R }, { "l2_r2", OSK_TYPE_L2_R2 } };
+	oskTypeWith((enum OskType) optionChoice(environ_cb, "arq_dc_osk_type", typing, 3, OSK_TYPE_AUTO));
+	const char* percent = optionValue(environ_cb, "arq_dc_osk_opacity");
+	oskOpacity(percent ? (unsigned) atoi(percent) : 50);
+	oskAtTop(optionIs(environ_cb, "arq_dc_osk_place", "top"));
 }
 
 // The Mode's parts: Balanced and Fast work floats in the host's; Fast filters and shades in the GPU's own
@@ -1174,14 +1190,16 @@ static void keyboardOver(GfxTexture* target, unsigned width, unsigned height) {
 		on[i] = 0xFF000000;
 		white[i] = 0xFFFFFFFF;
 	}
-	unsigned top = oskDraw32(on, width, width, height);
+	// (its rows: down to the one given at the top of the picture, from it on at the bottom)
+	unsigned edge = oskDraw32(on, width, width, height);
 	oskDraw32(white, width, width, height);
-	for (size_t i = (size_t) top * width; i < count; ++i) {
+	unsigned first = oskIsAtTop() ? 0 : edge, rows = oskIsAtTop() ? edge : height - edge;
+	for (size_t i = (size_t) first * width; i < (size_t) (first + rows) * width; ++i) {
 		int through = (int) (white[i] >> 8 & 255) - (int) (on[i] >> 8 & 255);
 		on[i] = (uint32_t) (255 - (through > 0 ? through : 0)) << 24 | (on[i] & 0xFFFFFF);
 	}
-	if (top < height) {
-		gpuOver(gpu, target, on + (size_t) top * width, width, height - top, (const int[4]) { 0, (int) top * scale, (int) width * scale, (int) (height - top) * scale });
+	if (rows) {
+		gpuOver(gpu, target, on + (size_t) first * width, width, rows, (const int[4]) { 0, (int) first * scale, (int) width * scale, (int) rows * scale });
 	}
 }
 #endif
