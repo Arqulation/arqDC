@@ -157,15 +157,15 @@ new one; 30 days after, it asks), so the real date set once holds while the core
 then. dcrun reads the same two files from the folder it is given, or the flash from `--flash <file>`,
 which it writes back when the console has changed it:
 
-Both are optional. Without `dc_boot.bin` arqDC uses a boot ROM of its own (`src/bios`), with a new flash:
-it starts the disc straight away, with no logo before it, and answers the services games call, the font
-among them. With no disc, or when a game goes back to it, it shows a menu of its own: it starts the disc,
-copies and deletes the VMUs' files (not VMU games' copies), and sets the language and the sound. The date is
-the host's. Its characters are drawn from Noto Sans Mono CJK JP,
-so text in the console's font looks a little different, and the console's 32x32 VMU icons are blank.
-A `dc_boot.bin` is always used when there is one, and is still what games run most faithfully with.
-`tools/mkbios.sh` builds the ROM (it needs an SH-4 compiler) and `tools/mkfont.py` the font (Pillow and
-the font's file); both results are kept in `src/bios`, so building arqDC needs neither.
+Both are optional. Without `dc_boot.bin` arqDC uses a boot ROM of its own (`src/bios`), with a new flash: it
+shows its own logo while the disc is read, starts it, and answers the services games call, the font among
+them. With no disc, or when a game goes back to it, it shows a menu of its own: it starts the disc, shows
+the VMUs' files with their icons, copies and deletes them (but doesn't copy VMU games), and sets the
+language and the sound. The date is the host's. Its characters are drawn from Noto Sans Mono CJK JP, so text
+in the console's font looks a little different, and the console's 32x32 VMU icons are blank. A `dc_boot.bin`
+is always used when there is one, and is still what games run most faithfully with. `tools/mkbios.sh` builds
+the ROM (it needs an SH-4 compiler) and `tools/mkfont.py` the font (Pillow and the font's file); both
+results are kept in `src/bios`, so building arqDC needs neither.
 
 The console's region and TV standard are in the flash too. A console starts only the discs made for its
 region (the disc's IP.BIN says which), and shows its standard's video. The core's System options set

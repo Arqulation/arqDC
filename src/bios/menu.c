@@ -2,9 +2,10 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
-// arqDC's own boot ROM, its menu: shown when no disc is in that starts, or when a game goes back to it. It
-// starts the disc, lists, copies and deletes the VMUs' files, and sets the language and the sound, which
-// games read from the flash. All of it runs from the ROM and keeps nothing in low RAM.
+// arqDC's own boot ROM, what it shows: its logo while a disc is read, and its menu when no disc is in that
+// starts, or when a game goes back to it. The menu starts the disc, lists, copies and deletes the VMUs' files,
+// and sets the language and the sound, which games read from the flash. All of it runs from the ROM and
+// keeps nothing in low RAM.
 //
 // Written from Sega's Maple bus and VMU specifications (the packets, the VMU's file system) and from what
 // KallistiOS documents of the flash's settings block. The look is arqDC's own.
@@ -76,16 +77,33 @@ static void page(const char* title, const char* help) {
 	text(48, 424, help, DIM, 1);
 }
 
-static void line(int row, const char* left, const char* right, int chosen) {
+// The logo while the disc is read: drawn at step 0, its line longer at each one to LOGO_STEPS, gone at -1
+void logo(int step) {
+	enum { X = 140, Y = 150, WIDTH = 360 };
+	if (step < 0) {
+		fill(X, Y, WIDTH, 164, 0);
+	} else if (!step) {
+		text(text(X, Y, "arq", INK, 6), Y, "DC", ACCENT, 6);
+	} else {
+		fill(X + (step - 1) * (WIDTH / LOGO_STEPS), Y + 160, WIDTH / LOGO_STEPS, 4, ACCENT);
+	}
+}
+
+// A list's line, as far as the column end
+static void lineTo(int end, int row, const char* left, const char* right, int chosen) {
 	int y = 104 + 28 * row, w = 0;
-	fill(40, y, 560, 26, chosen ? BAR : BACK);
+	fill(40, y, end - 40, 26, chosen ? BAR : BACK);
 	text(56, y + 1, left, INK, 1);
 	while (right && right[w]) {
 		++w;
 	}
 	if (w) {
-		text(584 - 12 * w, y + 1, right, chosen ? INK : DIM, 1);
+		text(end - 16 - 12 * w, y + 1, right, chosen ? INK : DIM, 1);
 	}
+}
+
+static void line(int row, const char* left, const char* right, int chosen) {
+	lineTo(600, row, left, right, chosen);
 }
 
 // ---- The Maple bus: one packet to a device, its answer awaited
@@ -164,6 +182,7 @@ struct Card {
 };
 #define CARDS ((struct Card*) 0x8CE81000)  // the one looked at, and the one copied to
 #define BLOCK ((u32*) 0x8CE88000)
+#define HEADER ((u8*) 0x8CE88200)  // a file's first 128 bytes, then its icon's 512
 
 static u32 blockWord(u32 block, u32 phase) {
 	return (block & 0xFF) << 24 | (block >> 8) << 16 | phase << 8;
@@ -331,6 +350,70 @@ static const char* fileCopy(const struct Card* from, const u8* entry, struct Car
 	return entryWrite(to, place) ? 0 : "The other card can't be written";
 }
 
+// n bytes of a file from the byte at on
+static int fileRead(const struct Card* c, const u8* entry, u32 at, u8* to, u32 n) {
+	u32 block = entry[2] | (u32) entry[3] << 8;
+	for (; at >= 512 && block < 256; at -= 512) {
+		block = c->table[block];
+	}
+	for (; n; block = c->table[block], at = 0) {
+		u32 part = 512 - at < n ? 512 - at : n;
+		if (block > 255 || !blockRead(c, block, BLOCK)) {
+			return 0;
+		}
+		memcpy(to, (const u8*) BLOCK + at, part);
+		to += part;
+		n -= part;
+	}
+	return 1;
+}
+
+// A file's icon, 32x32 in 16 colours, twice as large beside the list; and what the file says it is, or ""
+static void fileShow(const struct Card* c, const u8* entry, char* says) {
+	enum { X = 528, Y = 106 };
+	const u8* h = HEADER;
+	u8* bits = HEADER + 128;
+	u32 start = (entry[0x1A] | (u32) entry[0x1B] << 8) * 512, colors = 0x60;
+	u16 palette[16];
+	fill(X, Y, 64, 64, BACK);
+	says[0] = 0;
+	if (!fileRead(c, entry, start, HEADER, 128)) {
+		return;
+	}
+	int i = 0;
+	while (i < 12 && entry[4 + i] == (u8) "ICONDATA_VMS"[i]) {
+		++i;
+	}
+	if (i == 12) {
+		colors = *(const u32*) (h + 0x14);  // the card's own icon, in place of a file's header
+		if (!colors || colors > 0x10000) {
+			return;
+		}
+	} else if (!h[0x40] || h[0x40] > 3 || h[0x41]) {
+		return;  // no header
+	} else {
+		// the text for the console's file list, when it is all in the narrow letters
+		for (i = 0; i < 32 && h[0x10 + i] >= ' ' && h[0x10 + i] < 127; ++i) {
+			says[i] = (char) h[0x10 + i];
+		}
+		says[i < 32 && h[0x10 + i] ? 0 : i] = 0;
+	}
+	if (!fileRead(c, entry, start + colors, (u8*) palette, 32) || !fileRead(c, entry, start + colors + 32, bits, 512)) {
+		return;
+	}
+	for (i = 0; i < 16; ++i) {
+		// 4 bits each of opacity, red, green and blue, over the page's colour
+		u32 v = palette[i], a = v >> 12, b = 15 - a;
+		u32 red = ((v >> 8 & 15) * 31 * a / 15 + (BACK >> 11) * b) / 15;
+		u32 green = ((v >> 4 & 15) * 63 * a / 15 + (BACK >> 5 & 63) * b) / 15;
+		u32 blue = ((v & 15) * 31 * a / 15 + (BACK & 31) * b) / 15;
+		palette[i] = (u16) (red << 11 | green << 5 | blue);
+	}
+	for (i = 0; i < 1024; ++i) {
+		fill(X + i % 32 * 2, Y + i / 32 * 2, 2, 2, palette[bits[i >> 1] >> (i & 1 ? 0 : 4) & 15]);
+	}
+}
+
 static void cardName(char* to, int port, int unit) {
 	to = put(to, "VMU A1");
 	to[-2] = (char) ('A' + port);
@@ -348,9 +431,13 @@ static int cardsFind(int* found, int except) {
 	return n;
 }
 
-static void note(const char* s) {
+static void noteIn(const char* s, u32 color) {
 	fill(48, 392, 544, 26, BACK);
-	text(48, 393, s, ACCENT, 1);
+	text(48, 393, s, color, 1);
+}
+
+static void note(const char* s) {
+	noteIn(s, ACCENT);
 }
 
 // A card chosen from those there are, or -1
@@ -408,12 +495,18 @@ static void files(int card, u32* was) {
 					put(count(right, e[0x18] | (u32) e[0x19] << 8), " blocks");
 				}
 				if (n) {
-					line(i, name, right, e && top + i == at);
+					lineTo(512, i, name, right, e && top + i == at);
 				}
+			}
+			char says[33] = "";
+			if (n) {
+				fileShow(c, cardFile(c, at), says);
 			}
 			if (said) {
 				note(said);
 				said = 0;
+			} else {
+				noteIn(says, DIM);
 			}
 			u32 hit;
 			while (!(hit = pressed(was))) {

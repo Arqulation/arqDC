@@ -23,3 +23,7 @@ u32 romfont(u32 function);
 
 // Until the disc is to be started. back: a game went back to it, so a disc that is in doesn't start by itself
 void menu(int back);
+
+// The logo while a disc is read (menu.c says what each step does)
+enum { LOGO_STEPS = 40 };
+void logo(int step);

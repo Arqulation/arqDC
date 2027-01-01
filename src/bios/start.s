@@ -54,6 +54,11 @@ fpscr_start:	.long 0x00040001
 main:		.long bios_main
 ip:		.long 0xAC008300
 
+	! one game reads its controller's kind through a pointer that is still H'44C, so out of this ROM, and
+	! without bit 0 takes it that there is none, and then calls through an empty pointer: the ROM again
+	.org	0x44C
+	.long	1
+
 	.section .low, "ax"
 	! an end-of-file character before anything here: one game puts what it takes for a text file in lower
 	! case up to the first one, with a pointer that has run past the end of RAM and so comes round to here

@@ -666,10 +666,22 @@ int system(int function) {
 
 // ---- Starting the disc
 
+// The logo's next step, once a frame
+static u32 logoStep, logoBlank;
+
+ROM static void logoFrame(void) {
+	u32 blank = R32(0xA05F810C) & 0x2000;
+	if (blank && !logoBlank && logoStep && logoStep <= LOGO_STEPS) {
+		logo((int) logoStep++);
+	}
+	logoBlank = blank;
+}
+
 ROM static int ask(u32 command, u32 a, u32 b, u32 c) {
 	u32 args[4] = { a, b, c, 0 }, status[4];
 	int id = request(command, args), s;
 	do {
+		logoFrame();
 		server();
 		s = check((u32) id, status);
 	} while (s == WORKING);
@@ -820,10 +832,15 @@ ROM static int program(u32 start, u32 base, int scrambled) {
 // The disc's startup code and its program read into RAM: 1, or 0 when that can't be
 ROM static int load(void) {
 	u32 since = R32(0xA0710004);
+	logoStep = 0;
 	for (;;) {
 		u32 drive = R8(GD_SECTOR) & 15;
 		if (drive == 6 || drive == 7 || ((R32(0xA0710004) - since) & 0xFFFF) > 3) {
 			return 0;  // no disc, or three seconds without one that starts
+		}
+		if (!logoStep) {
+			logo(0);
+			logoStep = 1;
 		}
 		g.packetStep = 1;  // whatever a game left the drive at is given up
 		initialize();
@@ -844,6 +861,7 @@ ROM static int load(void) {
 			continue;
 		}
 		if (program(start, base, !gd)) {
+			logo(-1);  // games find the screen black
 			return 1;
 		}
 	}

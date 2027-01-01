@@ -170,6 +170,30 @@ static void testMenu(struct DC* dc) {
 	frames(dc, 10);
 }
 
+// How long the line below the logo is
+static int logoLine(struct DC* dc) {
+	int n = 0;
+	while (n < 360 && dcPeek(dc, 0xA5600000 + 2 * (640 * 311 + 140 + n)) == 0x3E1C) {
+		++n;
+	}
+	return n;
+}
+
+// A disc that can't start: the logo while it is tried, then the menu
+static void testLogo(struct DC* dc) {
+	dcInsertDisc(dc, &disc, readSector, NULL);
+	dcReset(dc);
+	frames(dc, 20);
+	int early = logoLine(dc);
+	CHECK("the logo shows while the disc is read", early > 0 && early < 360);
+	frames(dc, 10);
+	CHECK("its line grows", logoLine(dc) > early);
+	frames(dc, 300);
+	CHECK("the menu follows a disc that doesn't start", chosen(dc, 0) && !logoLine(dc));
+	dcEjectDisc(dc);
+	frames(dc, 10);
+}
+
 int main(void) {
 	enum { NARROW = 36, WIDE = 72, WIDE_START = 288 * NARROW, SYMBOLS = WIDE_START + 7056 * WIDE };
 	struct DC* dc = dcCreate();
@@ -179,6 +203,7 @@ int main(void) {
 	}
 	dcOwnBios(dc);
 	dcNewFlash(dc);
+	CHECK("the word a game reads out of the ROM", dc->bios[0x44C] & 1);
 	const uint8_t* font = dc->bios + 0x100020;
 	for (int c = 33; c < 127; ++c) {
 		CHECK("a letter is drawn", pixels(font, (c - 32) * NARROW, NARROW) > 3);
@@ -200,6 +225,7 @@ int main(void) {
 	}
 	testMenu(dc);
 	testStream(dc);
+	testLogo(dc);
 	dcDestroy(dc);
 	printf("biostest: %d checks, %d failures\n", checks, failures);
 	return failures != 0;
