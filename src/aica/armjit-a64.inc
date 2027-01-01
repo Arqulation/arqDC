@@ -44,6 +44,8 @@ static uint32_t aicaJitSlow(struct AICA* A, struct AicaJit* J, const struct Inst
 		J->keep[0] = aicaJitWord(A, a + 4);
 		J->keep[1] = aicaJitWord(A, a + 8);
 		J->keptAt = a;
+	} else {
+		J->keptAt = ~0u;  // (one from an earlier run isn't this run's)
 	}
 	if (in->cond == COND_AL || aicaArm_passes(cpu->cpsr, in->cond)) {
 		aicaArm_stepExecute(A, in);
