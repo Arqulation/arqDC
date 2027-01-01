@@ -1526,6 +1526,7 @@ static void emitAlu(struct Compiler* c, const struct Inst* in, int index) {
 		return;
 	}
 	default:
+		noCode(in);
 		return;
 	}
 }

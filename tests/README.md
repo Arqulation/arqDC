@@ -51,6 +51,14 @@ interrupts and exceptions, and have the MMU on for some; then loops that wait fo
 the tile accelerator on its thread. Last, random searches of the MMU's TLBs against ones that look at the entries
 one by one. `blockstest <first> <count>` runs others than ctest's 20000. It needs nothing outside the repository.
 
+## jittest
+
+The recompilers against the interpreters, as blockstest doesn't run them: the SH-4's instructions that work on
+registers alone, each in programs of its own and then mixed, and random programs for the sound ARM. Its build
+stops when the recompiler has no code for such an instruction (`ARQ_DC_JIT_CHECK`). `jittest <SH-4 programs>
+<sound ARM programs>` runs more than ctest does. It tests the host's own recompiler, so an AArch64 machine is
+needed for that one.
+
 ## fscatest
 
 FSCA (`src/sh4/sh4fipr.h`) against the sines a console's FSCA gives: `fscatest <file>`, the file being 32768

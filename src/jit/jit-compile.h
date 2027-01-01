@@ -39,6 +39,17 @@ static bool isTerminator(const struct Inst* in) {
 #define JIT_FPU_STATIC(c, in) false
 #endif
 
+// An instruction jitDecode() gives a backend that has no code for it, which would do nothing: the tests' builds
+// stop there.
+static void noCode(const struct Inst* in) {
+#ifdef ARQ_DC_JIT_CHECK
+	fprintf(stderr, "recompiler: no code for %04X\n", in->opcode);
+	abort();
+#else
+	(void) in;
+#endif
+}
+
 // Instructions whose effects the compiler can't see: compiled code checks for events after them.
 static bool isDynamic(struct Compiler* c, const struct Inst* in) {
 	switch (in->kind) {
