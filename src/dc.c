@@ -1189,7 +1189,7 @@ static const uint8_t dcOwnRom[] = {
 };
 
 // its font, deflated (tools/mkfont.py), at the place the ROM's font service gives
-enum { DC_OWN_FONT = 0x100020, DC_OWN_FONT_SIZE = 288 * 36 + 7078 * 72 };
+enum { DC_OWN_FONT = 0x100020, DC_OWN_FONT_SIZE = 288 * 36 + 7078 * 72 + 129 * 128 };
 static const uint8_t dcOwnFont[] = {
 #include "bios/font.inc"
 };

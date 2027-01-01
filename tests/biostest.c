@@ -215,6 +215,15 @@ int main(void) {
 	for (int i = 0; i < 22; ++i) {
 		CHECK("a symbol is drawn", pixels(font, SYMBOLS + i * WIDE, WIDE) > 20);
 	}
+	const int vmu = SYMBOLS + 22 * WIDE;  // 32x32 each; the first isn't one
+	CHECK("a VMU symbol that isn't one is blank", !pixels(font, vmu, 128));
+	for (int i = 1; i < 129; ++i) {
+		int n = pixels(font, vmu + i * 128, 128);
+		CHECK("a VMU symbol is drawn", n > 80 && n < 900);
+	}
+	// the letter T is upside down: its bar is in the last rows
+	CHECK("the VMU symbols are turned around", pixels(font, vmu + 0x73 * 128 + 96, 32) > pixels(font, vmu + 0x73 * 128, 32));
+	CHECK("nothing follows the font", !pixels(font, vmu + 129 * 128, 1024));
 	dcSetDevice(dc, 0, MAPLE_CONTROLLER);
 	dcReset(dc);
 	frames(dc, 40);

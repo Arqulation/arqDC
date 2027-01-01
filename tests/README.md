@@ -179,7 +179,7 @@ headers made for those that keep only the user data.
 
 ## biostest
 
-arqDC's own boot ROM (`src/bios`), used without a `dc_boot.bin`: its font is unpacked and drawn, a word one
+arqDC's own boot ROM (`src/bios`), used without a `dc_boot.bin`: its font and the VMU's symbols are unpacked and drawn, a word one
 game reads out of it is in its place, and with no disc it starts, sets the addresses of the services games
 call and shows its menu, where a language is chosen that the flash then has, and which a game's call goes
 back to. With a disc made up by the test, the drive gets a request's command in the first service call after

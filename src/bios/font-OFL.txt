@@ -1,6 +1,9 @@
-src/bios/font.inc is made from Noto Sans Mono CJK JP by tools/mkfont.py.
+src/bios/font.inc is made from Noto Sans Mono CJK JP, Noto Color Emoji and Noto Music by
+tools/mkfont.py.
 
-Copyright 2014-2021 Adobe (http://www.adobe.com/).
+Noto Sans Mono CJK JP: Copyright 2014-2021 Adobe (http://www.adobe.com/).
+Noto Color Emoji: Copyright 2022 Google Inc.
+Noto Music: Copyright 2018 Google Inc. All Rights Reserved.
 Noto is a trademark of Google Inc.
 
 This Font Software is licensed under the SIL Open Font License,
