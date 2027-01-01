@@ -38,7 +38,7 @@
 // (arcade.c), its BIOS from its zip.
 
 #ifndef ARQ_DC_VERSION
-#define ARQ_DC_VERSION "1.1"
+#define ARQ_DC_VERSION "1.2"
 #endif
 
 // The picture: 640 by 480 until the BIOS sets its own, at most 640 by 576 (PAL interlaced); the frame
