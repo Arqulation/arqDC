@@ -1457,6 +1457,7 @@ static void emitAlu(struct Compiler* c, const struct Inst* in, int index) {
 		aBfi(e, 16, 2, 8, 1);
 		storeField(e, 16, OFF(cpu.regs.sr), 4);
 		return;
+	case SH4_OP_SHAL:
 	case SH4_OP_SHLL:
 		if (tLive(c, index)) {
 			aLsrImm(e, R_T, rn, 31);
