@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #include "../jit-internal.h"
 #include "a64/emit.h"
+#include "codemem.h"
 
 #include <stddef.h>
 #include <stdio.h>
@@ -100,19 +101,23 @@ static void takeFr(struct Emitter* e) {
 // Tells the host about code that was written or changed; otherwise it may run what was there
 // before.
 static void flushCode(void* start, void* end) {
-	__builtin___clear_cache((char*) start, (char*) end);
+	codeMemFlush((char*) start, (char*) end);
 }
 
 // Points the branch at site somewhere else. This is how blocks are linked and unlinked.
 void backendPatchJump(uint8_t* site, const void* target) {
+	codeMemWrite();
 	patchBranch(site, target);
+	codeMemRun();
 	flushCode(site, site + 4);
 }
 
 // The fast map's access becomes a branch to its way through the memory routine.
 uint8_t* backendFastPatch(uint8_t* access, uint8_t* slow) {
 	uint32_t const b = 0x14000000 | ((uint32_t) ((slow - access) >> 2) & 0x3FFFFFF);
+	codeMemWrite();
 	memcpy(access, &b, 4);
+	codeMemRun();
 	flushCode(access, access + 4);
 	return slow;
 }
@@ -768,6 +773,7 @@ static void emitSend(struct Jit* jit, struct Emitter* e) {
 // emitted once and sit before the first block.
 bool backendInit(struct Jit* jit) {
 	struct Emitter e = { .start = jit->codeNext, .p = jit->codeNext, .end = jit->codeEnd };
+	codeMemWrite();
 	jit->spillRoutine = e.p;
 	emitSpill(&e);
 	jit->reloadRoutine = e.p;
@@ -800,6 +806,7 @@ bool backendInit(struct Jit* jit) {
 	for (int kind = 0; kind < 6; ++kind) {
 		jit->mmuUserMemRoutines[kind] = emitMmuRoutine(jit, &e, kind, true);
 	}
+	codeMemRun();
 	if (e.p > e.end) {
 		return false;
 	}

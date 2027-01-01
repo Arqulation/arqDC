@@ -30,6 +30,7 @@ struct AicaDspJit {
 #if defined(__aarch64__) && !defined(ARQDC_NO_A64_DSPJIT)
 #include "a64/emit.h"
 #include <sys/mman.h>
+#include "codemem.h"
 
 enum {
 	AICA_DSPJIT_CODE = 128u << 10,  // more than a program's code may take
@@ -81,6 +82,7 @@ static void aicaDspCall(struct Emitter* e, const void* fn) {
 static bool aicaDspJitEmit(struct AicaDspJit* J, const struct AicaDsp* D) {
 	struct Emitter em = { J->code, J->code, J->code + AICA_DSPJIT_CODE };
 	struct Emitter* e = &em;
+	codeMemWrite();
 	aPush(e, 29, 30, 128);
 	aStp(e, 19, 20, 16);
 	aStp(e, 21, 22, 32);
@@ -290,10 +292,11 @@ static bool aicaDspJitEmit(struct AicaDspJit* J, const struct AicaDsp* D) {
 	aLdp(e, 27, 28, 80);
 	aPop(e, 29, 30, 128);
 	aRet(e);
+	codeMemRun();
 	if (e->p > e->end) {
 		return false;
 	}
-	__builtin___clear_cache((char*) J->code, (char*) e->p);
+	codeMemFlush((char*) J->code, (char*) e->p);
 	J->run = (void (*)(struct AicaDsp*, uint8_t*, const uint8_t*, const uint32_t*, struct AICA*, const uint32_t*))
 		(void*) J->code;
 	return true;
@@ -306,7 +309,7 @@ static struct AicaDspJit* aicaDspJitCreate(void) {
 		return NULL;
 	}
 	J->off = getenv("ARQDC_NO_DSPJIT") != NULL;
-	void* m = mmap(NULL, AICA_DSPJIT_CODE, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	void* m = mmap(NULL, AICA_DSPJIT_CODE, PROT_READ | PROT_WRITE | PROT_EXEC, CODEMEM_FLAGS, -1, 0);
 	if (m == MAP_FAILED) {
 		J->off = true;
 	} else {

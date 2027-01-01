@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/mman.h>
+#include "codemem.h"
 
 #define LARGE_PAGE ((size_t) 2 << 20)
 
@@ -16,6 +17,9 @@
 // NULL if it can't. PROT_NONE takes the addresses alone.
 static inline uint8_t* mapAligned(size_t size, int prot) {
 	int flags = MAP_PRIVATE | MAP_ANONYMOUS | (prot == PROT_NONE ? MAP_NORESERVE : 0);
+	if (prot & PROT_EXEC) {
+		flags = CODEMEM_FLAGS;
+	}
 	uint8_t* map = mmap(NULL, size + LARGE_PAGE, prot, flags, -1, 0);
 	if (map == MAP_FAILED) {
 		return NULL;
