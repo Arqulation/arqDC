@@ -22,6 +22,7 @@
 
 #include "a64/emit.h"
 #include <sys/mman.h>
+#include "codemem.h"
 
 enum {
 	AICA_ARMJIT_CODE = 4u << 20,
@@ -563,6 +564,7 @@ static void aicaJitMem(struct Emitter* e, struct AicaJit* J, const struct Inst* 
 static void aicaJitTrampoline(struct AicaJit* J, struct AICA* A) {
 	struct Emitter em = { J->code, J->code, J->code + AICA_ARMJIT_ROOM };
 	struct Emitter* e = &em;
+	codeMemWrite();
 	J->enter = (uint32_t (*)(struct AICA*, struct AicaJit*, uint64_t, const void*)) (void*) e->p;
 	aPush(e, 29, 30, 96);
 	aStp(e, 19, 20, 16);
@@ -593,12 +595,13 @@ static void aicaJitTrampoline(struct AicaJit* J, struct AICA* A) {
 	aRet(e);
 	J->codeBase = e->p;
 	J->codeAt = e->p;
-	__builtin___clear_cache((char*) J->code, (char*) e->p);
+	codeMemRun();
+	codeMemFlush((char*) J->code, (char*) e->p);
 	(void) A;
 }
 
 static bool aicaJitCodeCreate(struct AicaJit* J, struct AICA* A) {
-	void* m = mmap(NULL, AICA_ARMJIT_CODE, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	void* m = mmap(NULL, AICA_ARMJIT_CODE, PROT_READ | PROT_WRITE | PROT_EXEC, CODEMEM_FLAGS, -1, 0);
 	if (m == MAP_FAILED) {
 		return false;
 	}
@@ -621,6 +624,7 @@ static bool aicaJitEmit(struct AicaJit* J, const struct AICA* A, struct AicaJitB
 	struct Emitter em = { J->codeAt, J->codeAt, J->codeAt + AICA_ARMJIT_ROOM };
 	struct Emitter* e = &em;
 	b->code = e->p;
+	codeMemWrite();
 	for (int i = 0; i < b->count; ++i) {
 		const struct Inst* in = &b->inst[i];
 		uint32_t a = b->start + 4u * (uint32_t) i;
@@ -696,10 +700,11 @@ static bool aicaJitEmit(struct AicaJit* J, const struct AICA* A, struct AicaJitB
 	} else {
 		aicaJitLeave(e, J, end | 1);
 	}
+	codeMemRun();
 	if (e->p > e->end) {
 		return false;
 	}
-	__builtin___clear_cache((char*) b->code, (char*) e->p);
+	codeMemFlush((char*) b->code, (char*) e->p);
 	J->codeAt = e->p;
 	struct AicaJitEntry* t = &J->table[(b->start >> 2) & (AICA_ARMJIT_TABLE - 1)];
 	t->pc = b->start;
