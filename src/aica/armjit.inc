@@ -300,7 +300,10 @@ static struct AicaJitBlock* aicaJitCompile(struct AicaJit* J, struct AICA* A, ui
 		b->pageNext[1] = J->pages[last];
 		J->pages[last] = b;
 	}
-	for (int i = 0; i < n; ++i) {
+	// (a store two instructions before the block's end may write the word after it, which the pipeline then has
+	// as it was: that ends the run too, where the last instruction may go on to it)
+	bool const after = n >= 2 && b->stores[n - 2] && !(b->inst[n - 1].cond == COND_AL && b->inst[n - 1].kind == I_B);
+	for (int i = 0; i < n + after; ++i) {
 		uint32_t w = (pc >> 2) + (uint32_t) i;
 		J->words[w >> 5] |= 1u << (w & 31);
 	}
