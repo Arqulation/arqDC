@@ -1269,6 +1269,8 @@ static void dcResetParts(struct DC* dc) {
 }
 
 void dcReset(struct DC* dc) {
+	dcTaSync(dc);
+	dcSoundSync(dc);  // (its ARM's MIDI goes to an arcade board)
 	memset(dc->ram, 0, sizeof(dc->ram));
 	if (dc->blocks) {
 		blocksFlush(dc);
