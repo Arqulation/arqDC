@@ -156,6 +156,7 @@ static void dcArmRegStored(struct AICA* A);
 #define AICA_ARM_REG_STORED(A) dcArmRegStored(A)
 static bool dcDspRun(struct AICA* A, uint32_t ringMask, uint32_t base);
 static void dcDspDecoded(struct AICA* A);
+#define AICA_NO_EFFECTS(A) (DC_OF_AICA(A)->noEffects)
 #define AICA_DSP_RUN(A, ringMask, base) dcDspRun(A, ringMask, base)
 #define AICA_DSP_DECODED(A) dcDspDecoded(A)
 #include "aica/aica.inc"
@@ -1969,6 +1970,11 @@ double dcFieldRate(const struct DC* dc) {
 		lines /= 2;  // interlaced: the frame's lines shared by its two fields
 	}
 	return (double) DC_CPU_HZ * 27 / ((double) hollyLineLength(H) * lines);
+}
+
+void dcSetSoundEffects(struct DC* dc, bool on) {
+	AICA_SYNC(&dc->aica);
+	dc->noEffects = !on;
 }
 
 void dcSetLeanFloat(struct DC* dc, bool on) {

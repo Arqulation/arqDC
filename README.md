@@ -84,7 +84,7 @@ How fast it is (9 December, the Retroid Pocket Nova's Cortex-X3 with Vulkan, 120
 in play): a 3D fighting game at 52 frames a second, another game at 118; with Balanced float, 98 and
 209.
 
-The core's System: Mode option picks Fast (the default), Balanced or Exact. Exact works the floating
+The core's System: Mode option picks Turbo, Fast (the default), Balanced or Exact. Exact works the floating
 point as the console's chip does (its rounding, FIPR and FTRV bit for bit, its exception flags) and
 draws every pixel as the console does. Balanced works single precision in the host's own float: much
 faster, a hair different in the last bits, with no exception flags; double precision stays exact. Fast
@@ -103,6 +103,8 @@ drawing of pictures (`dcSetFrameSkip()`): a set number after each one shown, or 
 sound is about to run short. The console runs the same with either. A picture is never left out with
 run-ahead, when it's drawn to a texture, or for a while after a state is loaded or when a game keeps
 reading them back from the GPU (`dcrun --frame-skip`).
+Turbo is Fast with the AICA's effects, its DSP's echo and reverb, left out (`dcSetSoundEffects()`,
+`dcrun --no-effects`), for a device that can't keep up.
 The sound side has a thread too (`src/aica/aica-thread.inc`), which the CPU waits for whenever it
 reaches the AICA: its sound is the same sample for sample.
 

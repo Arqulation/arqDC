@@ -226,8 +226,9 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"Exact works the floating point as the console's chip does, bit for bit, and draws every pixel as the console "
 		"does. Balanced works single precision in the host's own floating point: much faster, a hair different in "
 		"the last bits, which few games show. Fast adds the GPU's own texture filtering and shading on the Vulkan and "
-		"OpenGL renderers, lighter on handheld GPUs and now and then a shade different. Applies on Restart.",
-		NULL, "system", CHOICES({ "Fast", NULL }, { "Balanced", NULL }, { "Exact", NULL }), "Fast" },
+		"OpenGL renderers, lighter on handheld GPUs and now and then a shade different. "
+		"Turbo is Fast without the sound chip's effects (echo, reverb), for a device that can't keep up: some sounds are missing or plainer. Applies on Restart.",
+		NULL, "system", CHOICES({ "Turbo", NULL }, { "Fast", NULL }, { "Balanced", NULL }, { "Exact", NULL }), "Fast" },
 	{ "arq_dc_region", "Region", NULL,
 		"A console starts only the discs made for its own region. Auto keeps the flash's region when the disc is made for "
 		"it, and otherwise takes one the disc is made for. Applies on Restart.",
@@ -266,14 +267,15 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		CHOICES({ "1x", NULL }, { "2x", NULL }, { "3x", NULL }, { "4x", NULL }, { "5x", NULL }, { "6x", NULL }, { "7x", NULL }, { "8x", NULL }), "1x" },
 	{ "arq_dc_texture_filtering", "Texture Filtering", NULL,
 		"Exact blends a smooth texture's texels as the console does, to the last bit. Fast lets the GPU blend them, "
-		"which is quicker on handheld GPUs and now and then a shade different. Auto follows the Mode (Fast in Fast). "
+		"which is quicker on handheld GPUs and now and then a shade different. Auto follows the "
+		"Mode (Fast in Fast and Turbo). "
 		"For the Vulkan and OpenGL renderers.",
 		NULL, "video", CHOICES({ "Auto", NULL }, { "Exact", NULL }, { "Fast", NULL }), "Auto" },
 	{ "arq_dc_shading", "Shading", NULL,
 		"Exact shades every pixel as the console does, to the last bit. Fast shades in the GPU's own arithmetic and "
 		"blends smooth textures with its filter: much lighter on handheld GPUs, which the exact shading keeps busy in "
-		"some games, and now and then a shade different. Auto follows the Mode (Fast in Fast). For the Vulkan and "
-		"OpenGL renderers.",
+		"some games, and now and then a shade different. Auto follows the Mode (Fast in Fast "
+		"and Turbo). For the Vulkan and OpenGL renderers.",
 		NULL, "video", CHOICES({ "Auto", NULL }, { "Exact", NULL }, { "Fast", NULL }), "Auto" },
 	{ "arq_dc_cable", "Video Cable", NULL,
 		"What the console is connected to the screen with. Every game plays over Composite and RGB; VGA gives a sharper "
@@ -392,8 +394,13 @@ static bool modeIs(const char* mode) {
 	return optionIs(environ_cb, "arq_dc_mode", mode) || (!strcmp(mode, "Fast") && !optionValue(environ_cb, "arq_dc_mode"));
 }
 
+// Turbo is Fast and more
+static bool fastMode(void) {
+	return modeIs("Fast") || modeIs("Turbo");
+}
+
 static bool fastGpuOption(const char* key) {
-	return optionIs(environ_cb, key, "Fast") || (!optionIs(environ_cb, key, "Exact") && modeIs("Fast"));
+	return optionIs(environ_cb, key, "Fast") || (!optionIs(environ_cb, key, "Exact") && fastMode());
 }
 
 // The VMU screen's size shows only while the screen is on, the resolution and texture filtering only
@@ -1060,9 +1067,10 @@ bool retro_load_game(const struct retro_game_info* game) {
 	readSockets(false);
 	dc->cable = (uint8_t) cableOption();
 	dcSetLeanFloat(dc, !modeIs("Exact"));
-	dcSetTaThread(dc, modeIs("Fast") && !getenv("ARQDC_NOTATHREAD"));
-	dcSetSoundThread(dc, modeIs("Fast") && !getenv("ARQDC_NOSOUNDTHREAD"));
-	dcSetRenderThreads(dc, modeIs("Fast") && !getenv("ARQDC_NORENDERTHREADS") ? 2 : 0);  // (the software renderer's tiles)
+	dcSetSoundEffects(dc, !modeIs("Turbo"));
+	dcSetTaThread(dc, fastMode() && !getenv("ARQDC_NOTATHREAD"));
+	dcSetSoundThread(dc, fastMode() && !getenv("ARQDC_NOSOUNDTHREAD"));
+	dcSetRenderThreads(dc, fastMode() && !getenv("ARQDC_NORENDERTHREADS") ? 2 : 0);  // (the software renderer's tiles)
 	if (!optionIs(environ_cb, "arq_dc_cpu", "Interpreter") && !dcSetRecompiler(dc, true)) {
 		bool blocks = dcSetBlocks(dc, true);
 		if (log_cb) {

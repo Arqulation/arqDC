@@ -511,6 +511,10 @@ static inline int32_t aicaDspShift(int32_t acc, unsigned shift) {
 // step's work: none of them writes, and only the last's accumulator is left for the next sample.
 static void aicaDspRun(struct AICA* A) {
 	struct AicaDsp* D = &A->dsp;
+	if (AICA_NO_EFFECTS(A)) {
+		memset(D->efreg, 0, sizeof(D->efreg));
+		return;
+	}
 	if (D->changed) {
 		aicaDspDecode(A);
 	}

@@ -48,6 +48,10 @@
 #ifndef AICA_ARM_RUN
 #define AICA_ARM_RUN(A, stop) false
 #endif
+// The DSP left out (dcSetSoundEffects())
+#ifndef AICA_NO_EFFECTS
+#define AICA_NO_EFFECTS(A) false
+#endif
 // The DSP's steps for a sample run elsewhere (true), and MPRO decoded again
 #ifndef AICA_DSP_RUN
 #define AICA_DSP_RUN(A, ringMask, base) false

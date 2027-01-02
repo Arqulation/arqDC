@@ -107,6 +107,8 @@ struct DC {
 	bool jitFault;
 	// Balanced float (dcSetLeanFloat()): single precision in the host's. Not machine state.
 	bool leanFloat;
+	// The AICA's effects (its DSP) left out (dcSetSoundEffects()). Not machine state.
+	bool noEffects;
 	// The tile accelerator's thread (dcSetTaThread(); NULL for none), a struct DcTaQueue first
 	struct DcTaThread* taThread;
 	// The CPU's renderer's threads, when dcSetRenderThreads() turned them on (holly/core-thread.inc)
@@ -375,6 +377,9 @@ bool dcSetRenderThreads(struct DC* dc, unsigned threads);
 // point, fast but not as the chip rounds them and without its exception flags, by the interpreter and the
 // recompiler alike. It starts off (exact).
 void dcSetLeanFloat(struct DC* dc, bool on);
+// The AICA's DSP run or not (on at first): off is faster, without the echoes and the like it makes, and with
+// nothing of what it leaves in the sound RAM. What the slots and the disc send straight out stays.
+void dcSetSoundEffects(struct DC* dc, bool on);
 // The tile accelerator on a thread of its own (src/holly/ta-thread.inc), for a host with a core to spare.
 // Its errors' interrupts come later than without it. Not machine state. False if it can't be had.
 bool dcSetTaThread(struct DC* dc, bool on);
