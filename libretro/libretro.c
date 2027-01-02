@@ -245,6 +245,15 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"context, on the emulation's thread, for a frontend whose shared contexts misbehave. Applies when a game next "
 		"starts.",
 		NULL, "system_performance", CHOICES({ "Off", NULL }, { "On", NULL }), "On" },
+	{ "arq_dc_frame_late", "One Frame Late", NULL,
+		"Faster when drawing is what slows the game down, for one frame more input lag: each picture is shown a frame "
+		"after it was made. Auto does it only while the game runs too slowly or fast-forwards. Not with run-ahead. Needs "
+		"the OpenGL Renderer Thread.",
+		NULL, "system_performance", CHOICES({ "Auto", NULL }, { "Off", NULL }, { "On", NULL }), "Auto" },
+	{ "arq_dc_frame_skip", "Frame Skip", NULL,
+		"Leaves out drawing pictures to keep up: Auto when sound is about to run short, or this many after each picture "
+		"shown. The game itself runs the same. Not with run-ahead.",
+		NULL, "system_performance", CHOICES({ "Off", NULL }, { "Auto", NULL }, { "1", NULL }, { "2", NULL }, { "3", NULL }), "Off" },
 	{ "arq_dc_renderer", "Renderer", NULL,
 		"Auto draws on the GPU with whatever the frontend draws with (Vulkan or OpenGL), else on the CPU. Software "
 		"draws on the CPU. Vulkan and OpenGL draw on the GPU, at the Resolution below, and leave the CPU much "
@@ -400,6 +409,8 @@ static bool showOptions(void) {
 	environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &shading);
 	struct retro_core_option_display thread = { "arq_dc_gl_thread", !optionIs(environ_cb, "arq_dc_renderer", "Software") && !optionIs(environ_cb, "arq_dc_renderer", "Vulkan") };
 	environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &thread);
+	struct retro_core_option_display late = { "arq_dc_frame_late", thread.visible && !optionIs(environ_cb, "arq_dc_gl_thread", "Off") };
+	environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &late);
 	return true;
 }
 
@@ -1124,7 +1135,6 @@ unsigned retro_get_region(void) {
 
 static void cheatsApply(void);
 
-#ifdef ARQ_DC_GPU
 static double secondsNow(void) {
 	struct timespec now;
 	clock_gettime(CLOCK_MONOTONIC, &now);
@@ -1136,9 +1146,35 @@ static bool behind;
 // Frames left until the last one the frontend ran without showing it is a second ago
 static unsigned hiddenFrames;
 
-// Whether pictures are shown a frame late, for speed: while the frontend goes fast forward, or the console's
-// frames have taken this device longer than the console over the last second. Not while the frontend
-// runs frames it doesn't show (run-ahead), which are there to take a frame's delay away.
+// How full the frontend's sound buffer is, as it reports it while Frame Skip is on Auto
+static bool soundActive, soundShort;
+static unsigned soundFull;
+
+static void soundBufferStatus(bool active, unsigned occupancy, bool underrunLikely) {
+	soundActive = active;
+	soundFull = occupancy;
+	soundShort = underrunLikely;
+}
+
+// Frame Skip for the next frame: with Auto while the sound is about to run short (without a frontend that says
+// so, while the console's frames take too long), at most two pictures in a row
+static void frameSkip(void) {
+	static const struct OptionChoice skips[] = { { "Auto", -1 }, { "1", 1 }, { "2", 2 }, { "3", 3 } };
+	static int asked;
+	int const skip = (int) optionChoice(environ_cb, "arq_dc_frame_skip", skips, 4, 0);
+	if ((skip < 0) != (asked < 0)) {
+		struct retro_audio_buffer_status_callback status = { skip < 0 ? soundBufferStatus : NULL };
+		environ_cb(RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK, &status);
+		soundActive = false;
+	}
+	asked = skip;
+	bool const low = soundActive ? soundShort || soundFull <= 33 : behind;
+	dcSetFrameSkip(dc, hiddenFrames || oskOpen() ? 0 : skip < 0 ? (low ? 2 : 0) : (unsigned) skip);
+}
+
+// Whether pictures are shown a frame late, for speed (One Frame Late): on Auto while the frontend goes fast
+// forward, or the console's frames have taken this device longer than the console over the last second. Not
+// while the frontend runs frames it doesn't show (run-ahead), which are there to take a frame's delay away.
 static bool showLater(double seconds) {
 	static double spent;
 	static unsigned frames;
@@ -1156,14 +1192,18 @@ static bool showLater(double seconds) {
 		spent = 0;
 		frames = 0;
 	}
-	return !hiddenFrames && (behind || (environ_cb(RETRO_ENVIRONMENT_GET_FASTFORWARDING, &fast) && fast));
+	if (hiddenFrames || optionIs(environ_cb, "arq_dc_frame_late", "Off")) {
+		return false;
+	}
+	return optionIs(environ_cb, "arq_dc_frame_late", "On") || (behind || (environ_cb(RETRO_ENVIRONMENT_GET_FASTFORWARDING, &fast) && fast));
 }
 
+#ifdef ARQ_DC_GPU
 // The same for the pictures read back. Most of a frame's time may be the wait for its picture, which is gone
 // while they're late, so once behind they stay late for the rest of the game.
 static void ownLate(bool later) {
 	own.stays |= behind;
-	own.late = later || (own.stays && !hiddenFrames);
+	own.late = later || (own.stays && !hiddenFrames && !optionIs(environ_cb, "arq_dc_frame_late", "Off"));
 }
 #endif
 
@@ -1209,8 +1249,8 @@ static unsigned runs;
 
 void retro_run(void) {
 	++runs;
-#ifdef ARQ_DC_GPU
 	double began = secondsNow();
+#ifdef ARQ_DC_GPU
 	if (own.wanted && dc) {
 		ownStart();
 	}
@@ -1222,6 +1262,7 @@ void retro_run(void) {
 		controlsRead(dc, input_state_cb, shown);
 		arcadeRead(dc, input_state_cb);
 		cheatsApply();
+		frameSkip();
 		dcRunFrame(dc);
 		followRate();
 		controlsRumble(dc);
@@ -1242,15 +1283,15 @@ void retro_run(void) {
 #else
 	bool onGpu = false;
 #endif
-	// (on the GPU, the picture is drawn there: here only its size)
-	bool on = false;
+	// (on the GPU, the picture is drawn there: here only its size; and of one left out too)
+	bool on = false, again = dc && dcFrameLeftOut(dc);
 #ifdef ARQ_DC_GPU
-	if (dc && own.on) {
+	if (dc && own.on && !again) {
 		on = ownPicture(&width, &height);
 		ownLate(showLater(secondsNow() - began));
 	} else
 #endif
-	on = dc && dcFramebuffer(dc, onGpu ? NULL : frame, &width, &height) && width <= MAX_WIDTH && height <= MAX_HEIGHT;
+	on = dc && dcFramebuffer(dc, onGpu || again ? NULL : frame, &width, &height) && width <= MAX_WIDTH && height <= MAX_HEIGHT;
 	if (!on) {
 		// the output off, or a size the frontend wasn't told of: black
 		width = WIDTH;
@@ -1262,7 +1303,7 @@ void retro_run(void) {
 	const uint8_t* lcd = shownVmu();
 	unsigned place = lcd ? vmuPlace : VMU_SCREEN_OFF;
 	unsigned frameWidth = vmuFrameWidth(place, vmuSize, width, height);
-	if (frameWidth != width && !onGpu) {
+	if (frameWidth != width && !onGpu && !again) {
 		for (unsigned y = height; y-- > 0;) {
 			memmove(&frame[(size_t) y * frameWidth], &frame[(size_t) y * width], width * sizeof(frame[0]));
 		}
@@ -1274,6 +1315,11 @@ void retro_run(void) {
 		aspect = wanted;
 		struct retro_game_geometry geometry = { frameWidth * scale, height * scale, MAX_FRAME_WIDTH * scale, MAX_HEIGHT * scale, aspect };
 		environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &geometry);
+	}
+	if (again) {
+		showLater(secondsNow() - began);
+		video_cb(NULL, frameWidth * scale, height * scale, onGpu ? 0 : frameWidth * sizeof(frame[0]));
+		goto shownAgain;
 	}
 #ifdef ARQ_DC_GPU
 	GfxTexture* target = onGpu ? pictureTarget((int) frameWidth * scale, (int) height * scale) : NULL;
@@ -1297,8 +1343,15 @@ void retro_run(void) {
 #endif
 	{
 		oskDraw32(frame, frameWidth, frameWidth, height);
+#ifdef ARQ_DC_GPU
+		if (!own.on)
+#endif
+		if (dc) {
+			showLater(secondsNow() - began);  // (for Frame Skip, whether the console's frames take too long)
+		}
 		video_cb(frame, frameWidth, height, frameWidth * sizeof(frame[0]));
 	}
+shownAgain:;
 	size_t samples = dcTakeAudio(dc, sound, AICA_OUT_MAX);
 	if (samples) {
 		audio_batch_cb(sound, samples);

@@ -98,6 +98,11 @@ its lists from video RAM as they are made may find them unfinished.
 With the OpenGL renderer's thread, the core shows each picture a frame late while the frontend goes fast
 forward, or while the device can't keep up with the console, so that the emulation doesn't wait for a
 picture to be drawn (`gpuSetShowLater()`). At full speed, and with run-ahead, pictures come at once.
+System: Performance: One Frame Late makes that always or never. Frame Skip, off at first, leaves out the
+drawing of pictures (`dcSetFrameSkip()`): a set number after each one shown, or on Auto up to two while
+sound is about to run short. The console runs the same with either. A picture is never left out with
+run-ahead, when it's drawn to a texture, or for a while after a state is loaded or when a game keeps
+reading them back from the GPU (`dcrun --frame-skip`).
 The sound side has a thread too (`src/aica/aica-thread.inc`), which the CPU waits for whenever it
 reaches the AICA: its sound is the same sample for sample.
 

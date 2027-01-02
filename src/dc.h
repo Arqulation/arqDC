@@ -185,6 +185,25 @@ struct DC {
 	} late;
 	bool (*renderer)(void* user, struct DC* dc);
 	void* rendererUser;
+	// Renders to the screen left out (dcSetFrameSkip()): how many in a row may be, how many have been, how many
+	// to come are all to be drawn, the render after which the console last read one back, and whether an
+	// interlaced frame's other field is to come, which goes as the first did (1 or 2: the field that was).
+	// Not machine state
+	struct {
+		unsigned most, run, keep, field;
+		uint32_t fetched;
+		// The newest render of each frame buffer: where it goes in video RAM, and whether it was left out. If so,
+		// whether it can still be drawn (its lists are still there), and the registers it had
+		struct {
+			uint32_t address, end, render;
+			bool left, ready;
+			uint32_t pvr[0x800];
+		} last[8];
+		unsigned at, ready;  // the newest one's place, and how many are ready
+		uint8_t here[HOLLY_VRAM_MAX >> 11];  // each 2 KB's place in last[] plus 1, if that one is ready
+		uint32_t shown;  // the one shown instead of which the picture before stays, and for how many frames
+		unsigned still;
+	} skip;
 	// Its renders that are still only on the GPU (dcDrawn()): for each 2 KB of video RAM by its 32-bit path
 	// offset, 1 for one there, 2 for one that has been written here since; and the CPU's clocks at both
 	void (*rendererFetch)(void* user, struct DC* dc);
@@ -395,6 +414,15 @@ void dcTextureLevel(const struct DC* dc, uint32_t tcw, uint32_t tsp, unsigned le
 void dcTextureSpan(const struct DC* dc, uint32_t tcw, uint32_t tsp, uint32_t* first, uint32_t* end);
 bool dcVramWrittenSince(const struct DC* dc, uint32_t first, uint32_t end, uint32_t render);
 bool dcFramebufferWrittenSince(const struct DC* dc, uint32_t render);
+// Frame skip: after each render to the screen that is drawn, up to most are left out (0: none), though they end
+// when they would have, so the console runs the same. Their frame buffers keep an older picture:
+// dcFrameLeftOut() says when the one the video output reads is such, for the picture before to stay. One that no
+// other follows for a while is drawn then, so that a game that stops drawing doesn't stay a picture behind, and
+// one the console is about to write over or read at once. Renders
+// to textures are always drawn, and all are for a while when the console keeps reading
+// them back from the GPU.
+void dcSetFrameSkip(struct DC* dc, unsigned most);
+bool dcFrameLeftOut(const struct DC* dc);
 void dcPalette(const struct DC* dc, uint32_t* out);
 // A render to the screen stays on the GPU, and video RAM has it only once something of the console's reads
 // or writes there. dcDrawn() says where one is (32-bit path offsets, first and end). At the first such

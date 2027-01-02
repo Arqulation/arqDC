@@ -77,6 +77,8 @@ static void dcCh2Dma(struct DC* dc);
 static uint64_t dcMapleDma(struct DC* dc);
 #define HOLLY_RENDER(H) dcRender(DC_OF_HOLLY(H))
 static void dcRender(struct DC* dc);
+static void dcRenderLeft(struct DC* dc, unsigned at);
+static void dcSkipStill(struct DC* dc);
 static inline void dcVramWritten(struct DC* dc, uint32_t at);
 // The tile accelerator on a thread of its own (dcSetTaThread()): what it is given, waiting for it, and
 // the interrupts it raises
@@ -93,7 +95,9 @@ static inline struct TaLater* dcTaLater(struct DC* dc);
 static void dcTaReg(struct DC* dc, uint32_t r, uint32_t v);
 static void dcTaStrobe(struct DC* dc, uint32_t r);
 #define HOLLY_TA_REG(H, r, v) dcTaReg(DC_OF_HOLLY(H), r, v)
-#define HOLLY_TA_STROBE(H, r) dcTaStrobe(DC_OF_HOLLY(H), r)
+#define HOLLY_TA_STROBE(H, r) (dcSkipOver(DC_OF_HOLLY(H), r), dcTaStrobe(DC_OF_HOLLY(H), r))
+static void dcSkipOver(struct DC* dc, uint32_t r);
+static void dcSkipForget(struct DC* dc);
 #define HOLLY_TA_REGS(H) (DC_OF_HOLLY(H)->taRegs)
 #define HOLLY_VRAM_WRITTEN(H, at) dcVramWritten(DC_OF_HOLLY(H), at)
 // Words that follow each other on the 32-bit path (offsets, in one bank) about to be written, all told at once: false
@@ -233,6 +237,11 @@ static inline uint32_t dcRead(struct DC* dc, uint32_t a, unsigned size);
 // there first
 static __attribute__((noinline, cold)) void dcFetchDrawn(struct DC* dc) {
 	if (dc->rendererFetch) {
+		// (a game that does so again and again wants the real picture; once may only be it clearing the memory)
+		if (dc->core.renders - dc->skip.fetched < 120) {
+			dc->skip.keep = 600;
+		}
+		dc->skip.fetched = dc->core.renders;
 		dc->rendererFetch(dc->rendererUser, dc);
 	}
 	// (what is left had no picture any more)
@@ -269,6 +278,9 @@ static inline uint8_t* dcMemory(struct DC* dc, uint32_t a, bool write) {
 		uint8_t* vram = (a & 0x02000000) && dc->holly.vramB ? dc->holly.vramB : dc->holly.vram;
 		bool path32 = (a >> 24) & 1;
 		uint32_t at = path32 ? offset : (offset & 0x800000) | (offset & 4) << 20 | ((offset >> 1) & 0x3FFFFC);
+		if (dc->skip.ready && dc->skip.here[at >> 11] && vram == dc->holly.vram) {
+			dcRenderLeft(dc, dc->skip.here[at >> 11] - 1);  // (to be read, or written over)
+		}
 		if (dc->drawn[at >> 11] == 1 && vram == dc->holly.vram) {
 			dcFetchDrawn(dc);
 		}
@@ -1252,6 +1264,7 @@ static void dcResetParts(struct DC* dc) {
 	memset(dc->drawnBack, 0, sizeof(dc->drawnBack));
 	memset(dc->drawnLost, 0, sizeof(dc->drawnLost));
 	hollyTaRunsDrop(&dc->taRuns);
+	dcSkipForget(dc);
 }
 
 void dcReset(struct DC* dc) {
@@ -1404,7 +1417,11 @@ static bool dcCopyDrawn(struct DC* dc, const uint8_t* before) {
 	uint64_t fetchedAt[sizeof(dc->fetchedAt) / sizeof(dc->fetchedAt[0])];
 	memcpy(drawn, dc->drawn, sizeof(drawn));
 	memcpy(fetchedAt, dc->fetchedAt, sizeof(fetchedAt));
+	unsigned const keep = dc->skip.keep;
+	uint32_t const fetched = dc->skip.fetched;
 	dcFetchDrawn(dc);
+	dc->skip.keep = keep;  // (it isn't the console that reads them)
+	dc->skip.fetched = fetched;
 	for (uint32_t page = 0; page < (dc->holly.vramMask + 1) >> 12; ++page) {
 		uint8_t* now = dc->holly.vram + (page << 12);
 		for (uint32_t half = 0, i = dcDrawnHalf(page); half < 2; ++half, i += 0x800) {
@@ -1523,6 +1540,7 @@ static void dcTakeHolly(struct DC* dc, const uint8_t* from) {
 	dc->holly.vramB = vramB;
 	dcTaRegsTaken(dc);
 	hollyTaRunsDrop(&dc->taRuns);
+	dcSkipForget(dc);
 }
 
 // Whether a card or the flash a state brings differs from what is there: then it is written again
@@ -1935,6 +1953,7 @@ void dcRunFrame(struct DC* dc) {
 	dcSoundSync(dc);  // (here whether or not a state is saved now)
 	dcSchedule(dc);
 	++dc->frames;
+	dcSkipStill(dc);
 	if (dc->cart.dimm) {
 		dimmFrame(dc);
 	}
@@ -2301,9 +2320,77 @@ void dcFramebufferSpan(const struct DC* dc, unsigned field, uint32_t* first, uin
 
 // ---- A renderer of the frontend's
 
+// A render left out is drawn after all, or can't be any more
+static void dcSkipUnready(struct DC* dc, unsigned at) {
+	if (dc->skip.last[at].ready) {
+		dc->skip.last[at].ready = false;
+		--dc->skip.ready;
+		for (uint32_t page = dc->skip.last[at].address >> 11; page <= (dc->skip.last[at].end - 1) >> 11; ++page) {
+			uint8_t* here = &dc->skip.here[page & (dc->holly.vramMask >> 11)];
+			*here = *here == at + 1 ? 0 : *here;
+		}
+	}
+}
+
+// The console started again, or a state loaded: nothing of the renders before counts, and the next are drawn (all
+// of them where a state is loaded every frame)
+static void dcSkipForget(struct DC* dc) {
+	memset(dc->skip.last, 0, sizeof(dc->skip.last));
+	memset(dc->skip.here, 0, sizeof(dc->skip.here));
+	dc->skip.ready = dc->skip.still = dc->skip.run = dc->skip.field = 0;
+	dc->skip.keep = dc->skip.keep > 60 ? dc->skip.keep : 60;
+}
+
+// Whether the render starting now is left out (dcSetFrameSkip())
+static bool dcLeaveOut(struct DC* dc) {
+	const struct Holly* H = &dc->holly;
+	if (HOLLY_PVR(H, PVR_FB_W_SOF1) & 0x01000000) {
+		return false;  // to a texture
+	}
+	// An interlaced frame's two fields, each a render of its own, go together
+	uint32_t const scaler = HOLLY_PVR(H, PVR_SCALER_CTL);
+	unsigned const field = scaler & 0x20000 ? (scaler & 0x40000 ? 2 : 1) : 0;
+	bool const second = field && dc->skip.field && dc->skip.field != field;
+	bool left = second && dc->skip.last[dc->skip.at].left;
+	if (!second) {
+		left = dc->skip.run < dc->skip.most && !dc->skip.keep;
+		dc->skip.run = left ? dc->skip.run + 1 : 0;
+		dc->skip.keep -= dc->skip.keep > 0;
+	}
+	dc->skip.field = second ? 0 : field;
+	if (!left && !dc->skip.most && !dc->skip.last[dc->skip.at].render) {
+		return false;
+	}
+	// (one place for each frame buffer, the oldest's for a new one)
+	uint32_t const address = HOLLY_PVR(H, field == 2 ? PVR_FB_W_SOF2 : PVR_FB_W_SOF1) & H->vramMask;
+	unsigned at = (dc->skip.at + 1) % 8;
+	for (unsigned i = 0; i < 8; ++i) {
+		at = dc->skip.last[i].render && dc->skip.last[i].address == address ? i : at;
+	}
+	dcSkipUnready(dc, at);
+	dc->skip.at = at;
+	dc->skip.last[at].address = address;
+	dc->skip.last[at].render = dc->core.renders;
+	dc->skip.last[at].left = left;
+	uint32_t const lines = ((HOLLY_PVR(H, PVR_FB_Y_CLIP) >> 16) & 0x3FF) + 1, most = field ? 240 : 480;
+	dc->skip.last[at].end = address + (lines < most ? lines : most) * (HOLLY_PVR(H, PVR_FB_W_LINESTRIDE) & 0x1FF) * 8;
+	if (left && dc->skip.last[at].end > address) {
+		dc->skip.last[at].ready = true;
+		++dc->skip.ready;
+		memcpy(dc->skip.last[at].pvr, H->pvr, sizeof(H->pvr));
+		for (uint32_t page = address >> 11; page <= (dc->skip.last[at].end - 1) >> 11; ++page) {
+			dc->skip.here[page & (H->vramMask >> 11)] = (uint8_t) (at + 1);
+		}
+	}
+	return left;
+}
+
 // STARTRENDER: the frontend's renderer if it takes the render, else the CPU's
 static void dcRender(struct DC* dc) {
 	++dc->core.renders;
+	if (dcLeaveOut(dc)) {
+		return;
+	}
 	if (dc->renderer && dc->rendererLate && dcTaLate(dc)) {
 		bool given = dc->renderer(dc->rendererUser, dc);
 		dc->late.on = false;
@@ -2321,6 +2408,91 @@ static void dcRender(struct DC* dc) {
 	if (!dcRenderTiles(dc)) {
 		hollyRender(&dc->holly, &dc->core);
 	}
+	if (dc->skip.most) {
+		// What it wrote isn't over a frame buffer left out, which may share its pages from the other bank: and
+		// what the console writes after it gets a number of its own
+		for (uint32_t page = 0; page <= dc->holly.vramMask >> 12; ++page) {
+			if (dc->core.written[page] == dc->core.renders) {
+				dc->drawnBack[page] = dc->core.renders;
+			}
+		}
+		++dc->core.renders;
+	}
+}
+
+// A strobe of the tile accelerator: new lists may go over those of a render left out
+static void dcSkipOver(struct DC* dc, uint32_t r) {
+	for (unsigned i = 0; r == PVR_TA_LIST_INIT && dc->skip.ready && i < 8; ++i) {
+		if (!((HOLLY_PVR(&dc->holly, PVR_TA_ISP_BASE) ^ dc->skip.last[i].pvr[PVR_PARAM_BASE >> 2]) & 0xF00000)) {
+			dcSkipUnready(dc, i);
+		}
+	}
+}
+
+// Draws the render left out at this place in skip.last[], if it's ready
+static __attribute__((noinline, cold)) void dcRenderLeft(struct DC* dc, unsigned at) {
+	if (!dc->skip.last[at].ready) {
+		return;
+	}
+	bool const late = dc->rendererLate;
+	unsigned const run = dc->skip.run, field = dc->skip.field, newest = dc->skip.at;
+	uint32_t now[0x800];
+	dcTaSync(dc);
+	memcpy(now, dc->holly.pvr, sizeof(now));
+	memcpy(dc->holly.pvr, dc->skip.last[at].pvr, sizeof(now));
+	dc->rendererLate = false;
+	dc->skip.run = dc->skip.most;  // (not left out again)
+	dc->skip.field = 0;
+	dcRender(dc);
+	dc->skip.run = run;
+	dc->skip.field = field;
+	dc->skip.at = newest;
+	dc->rendererLate = late;
+	memcpy(dc->holly.pvr, now, sizeof(now));
+}
+
+// The place in skip.last[] of the newest render to a field's frame buffer that the video output reads, or -1
+static int dcSkipShown(const struct DC* dc, unsigned field) {
+	uint32_t first, end;
+	dcFramebufferSpan(dc, field, &first, &end);
+	for (int i = 0; i < 8; ++i) {
+		if (dc->skip.last[i].render && dc->skip.last[i].address == first) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+// After a frame: one left out that would have been shown for a while now isn't followed by another
+static void dcSkipStill(struct DC* dc) {
+	if (!dc->skip.ready) {
+		return;
+	}
+	int const at[2] = { dcSkipShown(dc, 1), dcSkipShown(dc, 0) };
+	int const shown = at[1] >= 0 ? at[1] : at[0];
+	if (shown < 0) {
+		return;
+	}
+	dc->skip.still = dc->skip.shown == dc->skip.last[shown].render ? dc->skip.still + 1 : 0;
+	dc->skip.shown = dc->skip.last[shown].render;
+	for (unsigned i = 0; i < 2 && dc->skip.still >= 5; ++i) {
+		if (at[i] >= 0 && (i || HOLLY_PVR(&dc->holly, PVR_SPG_CONTROL) & 0x10)) {
+			dcRenderLeft(dc, (unsigned) at[i]);
+		}
+	}
+}
+
+void dcSetFrameSkip(struct DC* dc, unsigned most) {
+	dc->skip.most = most;
+}
+
+bool dcFrameLeftOut(const struct DC* dc) {
+	// (as gpuShow() finds the picture: in an interlaced mode either field's, the later one)
+	int at = dcSkipShown(dc, 0), other = HOLLY_PVR(&dc->holly, PVR_SPG_CONTROL) & 0x10 ? dcSkipShown(dc, 1) : -1;
+	if (at < 0 || (other >= 0 && (int32_t) (dc->skip.last[other].render - dc->skip.last[at].render) > 0)) {
+		at = other;
+	}
+	return at >= 0 && dc->skip.last[at].left && !dcBlanked(dc) && !dcFramebufferWrittenSince(dc, dc->skip.last[at].render);
 }
 
 void dcSetRenderer(struct DC* dc, bool (*draw)(void* user, struct DC* dc), void* user) {

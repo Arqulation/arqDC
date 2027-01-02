@@ -5,7 +5,7 @@
 // dcrun --bios folder [--disc image] [--frames n] [--trace n] [--trace-regs n] [--shot file.ppm] [--packets]
 //       [--press button@frame ...] [--clock now|seconds] [--device port=kind ...] [--socket A1=kind ...]
 //       [--vmu A1=file ...] [--lcd] [--flash file] [--wav file.wav] [--aica-writes n] [--jit] [--hashes n]
-//       [--gpu vulkan|gl] [--fast-gpu] [--fast-shading] [--lean-float] [--ta-thread] [--scale n] [--state-save frame:file] [--save-every n] [--state-load file] [--runahead] [--io-from frame]
+//       [--gpu vulkan|gl] [--fast-gpu] [--fast-shading] [--lean-float] [--frame-skip n] [--ta-thread] [--scale n] [--state-save frame:file] [--save-every n] [--state-load file] [--runahead] [--io-from frame]
 //       [--region auto|japan|usa|europe] [--tv auto|ntsc|pal] [--reset frame]
 // Runs the Dreamcast headless from its boot ROM (dc_boot.bin, and dc_flash.bin if it is there, in the
 // folder given), with a disc in the drive if one is given (arqulators/disc/gdimage.h's kinds), and says where
@@ -404,6 +404,7 @@ int main(int argc, char** argv) {
 	long traceUntil = -1;  // --trace-until: the trace stops at this PC, only its last lines printed
 	bool lcd = false;
 	bool jit = false, noBlocks = false;
+	unsigned frameSkip = 0;
 	bool leanFloat = false, taThread = false, fastGpu = false, fastShading = false;
 	long hashes = 0;
 	const char* gpuName = NULL;
@@ -455,6 +456,8 @@ int main(int argc, char** argv) {
 			fastGpu = true;
 		} else if (!strcmp(argv[i], "--fast-shading")) {
 			fastShading = true;
+		} else if (!strcmp(argv[i], "--frame-skip") && i + 1 < argc) {
+			frameSkip = (unsigned) strtoul(argv[++i], NULL, 0);
 		} else if (!strcmp(argv[i], "--lean-float")) {
 			leanFloat = true;
 		} else if (!strcmp(argv[i], "--ta-thread")) {
@@ -510,7 +513,7 @@ int main(int argc, char** argv) {
 		fprintf(stderr, "usage: dcrun --bios folder [--disc image] [--frames n] [--trace n] [--trace-regs n] [--shot file.ppm] [--packets] [--press button@frame ...] [--clock now|seconds]\n"
 			"             [--device A=controller|arcade|twin|racing|pedals|fishing|gun|mouse|keyboard|none ...] [--socket A1=vmu|pack|empty ...] [--vmu A1=file ...] [--lcd] [--flash file] [--wav file.wav] [--aica-writes n] [--jit] [--no-blocks] [--hashes n]\n"
 			"             [--region auto|japan|usa|europe] [--tv auto|ntsc|pal] [--reset frame]\n"
-			"             [--gpu vulkan|gl] [--fast-gpu] [--fast-shading] [--lean-float] [--scale n] [--state-save frame:file] [--save-every n] [--state-load file] [--runahead] [--io-from frame]\n");
+			"             [--gpu vulkan|gl] [--fast-gpu] [--fast-shading] [--lean-float] [--frame-skip n] [--scale n] [--state-save frame:file] [--save-every n] [--state-load file] [--runahead] [--io-from frame]\n");
 		return 2;
 	}
 	struct DC* dc = dcCreate();
@@ -634,6 +637,7 @@ int main(int argc, char** argv) {
 		dcDiscRegions(dc) & 1 ? " Japan" : "", dcDiscRegions(dc) & 2 ? " the USA" : "", dcDiscRegions(dc) & 4 ? " Europe" : "");
 	dcReset(dc);
 	dcSetLeanFloat(dc, leanFloat);
+	dcSetFrameSkip(dc, frameSkip);
 	dcSetTaThread(dc, taThread);
 	dcSetRendererLate(dc, taThread);  // (its polygons are made ahead then, as the libretro core's are)
 	if (jit && !dcSetRecompiler(dc, true)) {
@@ -990,6 +994,9 @@ int main(int argc, char** argv) {
 		showTally(dc->io, dc->ioCount, "accesses to the machine's registers");
 	}
 #ifdef ARQ_DC_GPU
+	if (dcFrameLeftOut(dc)) {
+		printf("picture: left out\n");
+	}
 	if (shot && gpu) {
 		gpuShot(device, gpu, dc, scale, shot);
 		shot = NULL;
