@@ -779,6 +779,11 @@ static GfxTexture* pictureTarget(int w, int h) {
 	return gfxGlScreen(device, (unsigned) hw.get_current_framebuffer(), w, h);
 }
 
+// Whether the frontend's OpenGL context is drawn in, here or for its picture: between frames it's the frontend's
+static bool sharesGl(void) {
+	return gpu && hw.context_type != RETRO_HW_CONTEXT_NONE && hw.context_type != RETRO_HW_CONTEXT_VULKAN;
+}
+
 static void pictureGiven(GfxTexture* picture) {
 	if (hw.context_type == RETRO_HW_CONTEXT_VULKAN) {
 		gfxVkShow(device, picture);
@@ -1262,6 +1267,9 @@ void retro_run(void) {
 	if (own.wanted && dc) {
 		ownStart();
 	}
+	if (sharesGl()) {
+		gfxGlForget(device);  // (the frontend has drawn since)
+	}
 #endif
 	input_poll_cb();
 	if (dc) {
@@ -1326,6 +1334,11 @@ void retro_run(void) {
 	}
 	if (again) {
 		showLater(secondsNow() - began);
+#ifdef ARQ_DC_GPU
+		if (sharesGl()) {
+			gfxGlPresent(device);  // (it draws the last picture again)
+		}
+#endif
 		video_cb(NULL, frameWidth * scale, height * scale, onGpu ? 0 : frameWidth * sizeof(frame[0]));
 		goto shownAgain;
 	}
@@ -1346,6 +1359,9 @@ void retro_run(void) {
 		pictureGiven(target);
 		video_cb(RETRO_HW_FRAME_BUFFER_VALID, frameWidth * scale, height * scale, 0);
 	} else if (onGpu) {
+		if (sharesGl()) {
+			gfxGlPresent(device);
+		}
 		video_cb(NULL, frameWidth * scale, height * scale, 0);  // (the last picture again)
 	} else
 #endif
@@ -1392,9 +1408,14 @@ bool retro_serialize(void* data, size_t size) {
 	}
 	oskSave((uint8_t*) data + dcStateSize(dc));
 	if (wholeState()) {
+#ifdef ARQ_DC_GPU
+		if (sharesGl()) {
+			gfxGlForget(device);
+		}
+#endif
 		dcStateSaveWhole(dc, data);
 #ifdef ARQ_DC_GPU
-		if (gpu && !egl && hw.context_type != RETRO_HW_CONTEXT_VULKAN) {
+		if (sharesGl()) {
 			gfxGlPresent(device);  // (the frontend's context is its own again)
 		}
 #endif
